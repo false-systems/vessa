@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "4777ff1463515d0f252eff6ae15948e5b54d95cd",
+  "head": "015bda0b90dad1c60d1cf213a862f1ac12512785",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:121: Filtering whole families drops an in-repository subagent when its parent is outside the repository, so its usage is silently omitted unless previously shared alone, contrary to the documented behavior."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:213: Comparing a subagent’s latest timestamp against the whole family’s latest timestamp can silently discard newly read usage dated before the parent’s last request while still reporting complete evidence and exit 0."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794391760,
+  "overruled": null
+}
