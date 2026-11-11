@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "19a3778c4d74f5bc6c8a4aa05b30000ce95603b7",
+  "head": "541520980524e04e3345c01123650de200490e74",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:166: If a subagent was shared while its parent transcript was absent, sharing again after the parent appears retains the old standalone subagent record and adds the parent’s totals including that subagent, double-counting its tokens."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794390587,
+  "overruled": null
+}
