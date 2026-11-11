@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "896158da48820c52fb7b66c4b261a81f4d5935bf",
+  "head": "8e1a3f3280909519228bf596c714c26573ebe4c7",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:237 A change in source warnings alone creates no share, so a newly unreadable source can leave `team` reporting complete evidence and exit 0, while resolved warnings remain stuck until session data changes."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:1363 A standalone subagent record is discarded whenever a parent names it, even if it contains newer usage than the parent's embedded snapshot, silently losing those additional tokens and potentially reporting complete evidence."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794395542,
+  "overruled": null
+}
