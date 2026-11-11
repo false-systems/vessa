@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8bf7d087d42718d40aed176d04cbefb09b7693f7",
+  "head": "e3ab2a9245be7e2d0de671a92f41c9b93970ea03",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:243: A first share containing only source warnings is treated as “nothing new,” so unreadable or withheld sessions leave no shared warning and `team` can report complete evidence."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:1389: Folding a standalone subagent discards its latest limitations when its token counts match the parent’s saved counts, so a newly malformed or unreadable record can incorrectly produce complete team usage and exit 0."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794395730,
+  "overruled": null
+}
