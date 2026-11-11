@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "a946ca8805c1e3d33b17258368abf5fff3658b2f",
+  "head": "206f03ea8c9eea2ee43ab0fe2c00c6992ea04b03",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:134: Selection checks only the parent’s initial cwd, so sessions working inside the repository through a later turn’s cwd or a subagent’s cwd are silently omitted when their shell calls have no explicit workdir."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794396181,
+  "overruled": null
+}
