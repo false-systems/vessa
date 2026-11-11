@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "3ddcda6944693874a6601ab929a36583a50825c5",
+  "head": "022c204ad361760088784c1b89a2e7ed5dcd0d19",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:180: Any previously shared parent causes its standalone subagents to be skipped, silently discarding newly discovered usage or increased token counts even when the parent's saved record never included them."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:197: Retained shares lose their previous source warnings because only the current scan's warnings are saved, allowing incomplete historical coverage to become a complete-looking result with exit code 0."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794390736,
+  "overruled": null
+}
