@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "2ed75fe8769c9908f48addf842948139c2daaa0a",
+  "head": "942bcdafe0a7bab24867bc6314d40ccf3aad1b38",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/opencode.rs:258: Calling `json_type(c.value)` on a string element such as `\"hello\"` in a content array raises SQLite’s `malformed JSON` error, causing every session’s usage in that store to become unreadable, including for existing commands."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794395844,
+  "overruled": null
+}
