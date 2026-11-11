@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "4f013fa80fcad8044c7b11577ad78bc93317ff32",
+  "head": "417d51bd1b7802a2eabb6d17430df35e95e28bbe",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:190 Replacing a previously shared parent with its current record discards its previously counted subagents when their transcripts disappear, losing recorded usage instead of retaining it."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:215 When merging divergent shares, a standalone subagent with newer numbers is discarded without marking its parent partial if that subagent is no longer readable locally, silently omitting known usage while reporting complete coverage."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794392122,
+  "overruled": null
+}
