@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "b9cf9105e46094a0e90afbd05b3ed95601e91c47",
+  "head": "c43da76ed608c873b50ad0b5ceb4d5760674e016",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:702: Folder selection ignores opencode subagents’ `cwd` because their `touched` set contains only tool paths, so a parent outside this repository whose subagent works inside it without structured file calls is silently omitted from sharing."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794396310,
+  "overruled": null
+}
