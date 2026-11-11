@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "15b09bbd1876e6790b52284d1cccd5568211e290",
+  "head": "a227e3528f9fc72affc80928d345d46a27321216",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:133: Distinct session IDs scrubbed to the same `[redacted]` or `[path]` key overwrite each other, losing usage and potentially underflowing the subsequent `kept` calculation."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:858: Both fetch commands omit `--no-tags`, allowing git’s automatic tag following or `remote.<name>.tagOpt=--tags` to fetch unrelated refs despite AGENTS.md restricting network operations to `refs/vessa/usage/*`."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794390148,
+  "overruled": null
+}
