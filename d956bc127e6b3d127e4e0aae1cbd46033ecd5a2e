@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "d956bc127e6b3d127e4e0aae1cbd46033ecd5a2e",
+  "head": "ac4d3ac30db9789176a12e4da3870ae0ff19455c",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:186: Merging divergent shares can retain both a standalone subagent and a parent record already including it, because deduplication checks only currently read families and never removes the retained standalone record, double-counting its tokens."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:347: Relative file paths such as `models/private.gguf` pass through unchanged and are pushed in model names or session IDs, violating the repository’s promise that shares contain no paths."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794391268,
+  "overruled": null
+}
