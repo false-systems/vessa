@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "76e5077b56d341c52377daf3c7cd7e7f23cc5b77",
+  "head": "26cd82efdca29b8b5431271c80af317429b9f991",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/team.rs:193 A stale transcript copied to another clone is treated as changed usage and supersedes a newer, fuller share, so sharing it can silently reduce team totals; this conflict case has no test."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794396523,
+  "overruled": null
+}
