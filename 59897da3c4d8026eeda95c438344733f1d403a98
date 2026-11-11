@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "59897da3c4d8026eeda95c438344733f1d403a98",
+  "head": "1f4532923227ab7fd13689345363f1b42b97865b",
+  "base": "5cc6b92beed823feefaecef3390b635d5f0d0e2f",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/team.rs:198: When a parent transcript is gone but its subagent continues recording usage, this drops the newly read subagent in favor of the parent's retained totals, silently losing the additional tokens."
+    },
+    {
+      "level": "blocking",
+      "text": "src/team.rs:180: `absorbed` includes subagents of families outside this repository or withheld from sharing, so reading such a family deletes a previously shared standalone subagent without adding any replacement."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794391594,
+  "overruled": null
+}
