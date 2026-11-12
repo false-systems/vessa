@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "77a02f907ba73ea9e39790bce3c1987f360a3ba8",
+  "head": "1316579b86fb246eb4dd612dcdb41393885f8311",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/import.rs:2707: Undated human messages are excluded without marking the conversation limited, so the hook can write an exact `0 messages` trailer despite unknown coverage, violating the repository’s rule against turning missing data into zero."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794446161,
+  "overruled": null
+}
