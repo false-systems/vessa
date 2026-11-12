@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "4c2c8d033c94e6363858054fe8d97b92b6727c9a",
+  "head": "ddbe233fbcf82bfbbcb3be5d374661aa1da63ce2",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:368: Restricting message inputs to active selected sessions omits an available Codex fork’s inactive parent transcript, causing the reader to exclude the fork’s new messages alongside its copied history and write an incorrect “at least 0 messages” pointer."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794446029,
+  "overruled": null
+}
