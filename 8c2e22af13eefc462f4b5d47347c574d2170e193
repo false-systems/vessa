@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "8c2e22af13eefc462f4b5d47347c574d2170e193",
+  "head": "f6ae0777b1cba81d85acb3b052a289eb183b01ee",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:435: When only a subagent’s transcript is available, the hook names its missing parent but can report an exact `0 messages`, concealing unknown parent coverage instead of marking the count as partial."
+    },
+    {
+      "level": "look",
+      "text": "src/hook.rs:323: Concluding `git merge --squash` with `git commit -m` skips copying the squashed commits’ pointers because Git reports source `message`, contrary to the documented squash behavior."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794446282,
+  "overruled": null
+}
