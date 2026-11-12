@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "fc8133ccd317698c2dc6483b19200286e72c3b90",
+  "head": "3b7dab747df83cf762efdf28a36f9af198fa3842",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:116: Accepting `source=message` without checking the message’s contents lets trailers turn `git commit -m \"\"` or an empty `-F` file into a successful commit that Git would otherwise abort."
+    },
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:329: Filtering out an unchanged parent transcript before grouping sessions loses its repository context, so an active subagent working elsewhere can silently receive no pointer even though its parent belongs to this clone."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794445553,
+  "overruled": null
+}
