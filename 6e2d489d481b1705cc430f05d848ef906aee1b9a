@@ -1,0 +1,28 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "6e2d489d481b1705cc430f05d848ef906aee1b9a",
+  "head": "2312ce4c8fb69a7dc26feafe5eddf8f1dc6a3110",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/main.rs:890: Commit session agents and IDs are printed without redaction, so a secret-shaped value in an existing trailer leaks through both JSON and plain output without `--raw`."
+    },
+    {
+      "level": "blocking",
+      "text": "src/import.rs:254: Filtering opencode stores by the database file’s modification time silently misses recent messages held in SQLite’s WAL when the database itself predates the parent commit."
+    },
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:176: The final `git interpret-trailers` runs outside the timeout and can execute configured trailer commands indefinitely, violating the hook’s promise to give up after three seconds."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794445094,
+  "overruled": null
+}
