@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "60006139cb4228a01101d623e592c2f160ebb639",
+  "head": "48f02dc882b46e68ffb47e1a30556e6a09cf943f",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:454: When multiple subagents share a missing parent transcript, each forms a separate family, but this check discards all after the first instead of combining their known message counts and activity times into the session’s single trailer."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794446421,
+  "overruled": null
+}
