@@ -1,0 +1,24 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "44107d7ed8eae0b7cb3b4e4d3938878c9f157c55",
+  "head": "380b3b40af7c9e76df5575c4990086f4b676ca43",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:281: Completing a merge with `git commit -m` gives the hook source `message`, so it ignores `MERGE_HEAD`, counts sessions before the newest parent, and disagrees with the window `messages --commit` later reads."
+    },
+    {
+      "level": "blocking",
+      "text": "src/hook.rs:157: Writing directly to the message file truncates it before writing succeeds, so a disk-full or other write failure can destroy the person's commit message despite the guarantee that errors leave it unchanged."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794445406,
+  "overruled": null
+}
