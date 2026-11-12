@@ -1,0 +1,20 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "80c2822b6ac6196527f803714eeac8fe9b21256f",
+  "head": "883b996705b9960dfa0e61669c071d88e6919554",
+  "base": "9eb9a3797c50f5a4cb21bbb70a599f47309d7b75",
+  "level": "look",
+  "findings": [
+    {
+      "level": "look",
+      "text": "src/import.rs:533 The opencode activity span includes only the newest message and assistant responses, so earlier harness or subagent prompts disappear from the trailer’s advertised first activity time."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1794446566,
+  "overruled": null
+}
