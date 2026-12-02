@@ -563,7 +563,7 @@ vessa digest --json         # the vessa-digest.v1 record, nothing kept
 ```
 
 `collect` writes one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-(`vessa-collected.v1`): every session of the last seven days with its
+(`vessa-collected.v2`): every session of the last seven days with its
 subagents, its summed usage (an entry lacking a category makes the
 category unknown, never zero) and the last time a record names, plus the
 sources' warnings and how many sessions no record places in time. One
@@ -1476,5 +1476,5 @@ The exports use these schemas: `vessa-usage.v2`, `vessa-status.v2`,
 `vessa-statistics.v2`, `vessa-session-headers.v1`, `vessa-messages.v1`,
 `vessa-digest.v1`, `vessa-line.v1`, `vessa-backup.v1`,
 `vessa-team-usage.v1`, `vessa-team.v1` and `agent-usage.v1`. vessa's own
-state uses `vessa-collected.v1`, `vessa-digest-cursor.v1` and
+state uses `vessa-collected.v2`, `vessa-digest-cursor.v1` and
 `vessa-line-cursor.v1`. Consumers must check the schema.

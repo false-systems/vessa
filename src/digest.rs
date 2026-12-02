@@ -4,7 +4,7 @@
 //! The human view ohjaa once kept moved here with its 0.9.0 cut, as its
 //! step 5 names vessa the home. `collect` gathers what a digest wants into
 //! one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-//! (`vessa-collected.v1`), under `collect.lock`, one collect at a time: the
+//! (`vessa-collected.v2`), under `collect.lock`, one collect at a time: the
 //! sessions of the last seven days, each with its subagents, its usage and
 //! the last time a record names, and the sources' warnings. Beyond the
 //! session folders every vessa command reads, it asks other programs for
@@ -40,7 +40,10 @@ use serde::{Deserialize, Serialize};
 use crate::line;
 use crate::model;
 
-const COLLECTED_SCHEMA: &str = "vessa-collected.v1";
+/// v2 since the work became one row per clone judged at the remote's
+/// default branch, and what waits unknown when not counted: a v1 snapshot
+/// followed other rules, so it is not read as this one.
+const COLLECTED_SCHEMA: &str = "vessa-collected.v2";
 const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
 /// A digest starts a collect past this age of the snapshot.
 const COLLECTS_AFTER_SECS: i64 = 5 * 60;

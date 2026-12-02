@@ -135,7 +135,7 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
             .unwrap();
-    assert_eq!(snapshot["schema"], "vessa-collected.v1");
+    assert_eq!(snapshot["schema"], "vessa-collected.v2");
     assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(snapshot["unplaced"], 0);
 
@@ -306,7 +306,7 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v1",
+            "schema": "vessa-collected.v2",
             "at": chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0)
                 .unwrap()
                 .to_rfc3339(),
@@ -363,7 +363,7 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v1", "at": an_hour_ago,
+            "schema": "vessa-collected.v2", "at": an_hour_ago,
             "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0
         }))
         .unwrap(),
@@ -388,6 +388,39 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collect_pending"], false, "{record}");
     assert!(record["snapshot_age_seconds"].as_i64().unwrap() >= 3_600);
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// A snapshot an older vessa wrote is not shown as this one's: its counts
+/// followed other rules (what waits was zero when it could not be read,
+/// the proof was a local branch's). The digest collects instead, or, told
+/// not to, says nothing was collected.
+#[test]
+fn an_older_snapshot_is_not_shown_as_current() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(state.join("vessa")).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    std::fs::write(
+        state.join("vessa/collected.json"),
+        serde_json::to_string(&serde_json::json!({
+            "schema": "vessa-collected.v1", "at": now().to_rfc3339(),
+            "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0,
+            "repos": [{"name": "widget", "root": "/work/widget", "proof": "proven",
+                       "ahead": 0, "behind": 22, "warning": null}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = vessa(
+        &["digest", "--no-collect", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["collected"], false, "{record}");
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
