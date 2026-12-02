@@ -1,0 +1,766 @@
+{
+  "schema": "sykli-receipt.v1",
+  "contract_hash": "02c996f1f913b82b62e2b5fd96a3ea69d34c3640bddb8abf10a7414c1c1f650e",
+  "lock_digest": "7ff3950a36454efe2904a21663534088bb9b3d24127c0eab437ea7dabe62b18e",
+  "started_at_ms": 1796179802081,
+  "subject": {
+    "repository": "/Users/yair/projects/_worktrees/vessa-truth",
+    "tree_oid": "730c3cd209e185948488760609e65b8d6c2dd833",
+    "inputs_digest": "e65a0e9f684aba1af7d6cd47bd0c43ebc7e67616d047d8d246555d4fb754b0f9",
+    "head_tree_oid": "730c3cd209e185948488760609e65b8d6c2dd833",
+    "dirty": false
+  },
+  "tasks": [
+    {
+      "name": "fmt",
+      "command": "cargo fmt --check",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:f86467ca2c40add47d13e37a4dddd22d24e5b87b332f7195f5041af05b4d51b6:rust:sha256:0271f1bb56b66f188d8f1bb3b634b44d5a7aa99bb25773dfd4c5fc735b6b06d5",
+      "exit_code": 0,
+      "started_at_ms": 1796179802253,
+      "duration_ms": 170,
+      "stdout": "",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        ".github/workflows/ci.yml": {
+          "sha256": "41a42f4bdbbdf70a03971d2407a8e225c485043818033472745d8ab7a49d5bed",
+          "mode": 0,
+          "object": "100644 1cfc8b76aea0744c9826a2954c0f9bc5ff74c902"
+        },
+        ".github/workflows/release.yml": {
+          "sha256": "0116faa037fdcc60864fcf61e7e18c77c4ae19830436b5762e3f31b4e79b0fc0",
+          "mode": 0,
+          "object": "100644 106c0217688b602f436cc9a0af69ff4d4133be41"
+        },
+        ".gitignore": {
+          "sha256": "c03f95d1c938d2569fe53933921ed21f70482a48dc4243dbf9b6530a772d2705",
+          "mode": 0,
+          "object": "100644 c68a5c7741e45f0d88769aa4163863f5e84def3c"
+        },
+        ".toimija/repo.yaml": {
+          "sha256": "17668cab3cb5c2b96c03d8123ed4c74261875898090d74757ae23ed9050fc361",
+          "mode": 0,
+          "object": "100644 825597c42339570be8e79434a8dc2e3a43f3c865"
+        },
+        "AGENTS.md": {
+          "sha256": "1618dd6b91959931e1d86f7655442af402c71501e9c6ce35afdf6b1cf7eaa87a",
+          "mode": 0,
+          "object": "100644 3a9b90d488510421c5b398fa315edc0d072b5a5c"
+        },
+        "Cargo.lock": {
+          "sha256": "d22adb38ec46be1be855f6ce8eabb16b06c6d19b1a40893b86bf81e9d2008d7e",
+          "mode": 0,
+          "object": "100644 8e9421a0a3d2b8da61a3773b8bdf7902a98c9036"
+        },
+        "Cargo.toml": {
+          "sha256": "c5a44cf16d7a25c31655488f1a969183b20cf908ef0e4decf48710e1a6acf654",
+          "mode": 0,
+          "object": "100644 9262dfe93a7f50a1fd6a2206f0429876f9657fdf"
+        },
+        "LICENSE": {
+          "sha256": "58785fba262d6b8f74f7f0ed9a3c94769bd75d9f88a20d6223977134cf118efc",
+          "mode": 0,
+          "object": "100644 bc7b079a19756d059329c94f45b32f63555b4141"
+        },
+        "README.md": {
+          "sha256": "c42fe97dc9d5b3bda7f6d1e5386c1e11be24bbeb7b6785a1182e60afdc175151",
+          "mode": 0,
+          "object": "100644 118f26acd87f1dfe6c6fe3340713b800b3da646e"
+        },
+        "docs/assets/loop.svg": {
+          "sha256": "ba14c803158df3ba91ee562f144e8ad8b3b0a2a727b715d8b69a7a53b9b778d8",
+          "mode": 0,
+          "object": "100644 e4b7dcd2f103b3b2a98650dcf35279db1d50850d"
+        },
+        "docs/assets/see-it.svg": {
+          "sha256": "420fbf4fd60359c38f1355fd7a48aa6d977d44b671cb5a33fe3b059229d6a3a9",
+          "mode": 0,
+          "object": "100644 6d078410e4b05e070043fe4dfab29b212cd98fe5"
+        },
+        "docs/assets/vessa.svg": {
+          "sha256": "d477d6a1fe22392079cdc14e293541cd75b5fabb30c009866011556db20eaa62",
+          "mode": 0,
+          "object": "100644 9b448f907ccb0c5a54725dbf0b43ac6afc305229"
+        },
+        "docs/reference.md": {
+          "sha256": "3801ec7554424673162e7053467305ee680ec826ef07dd74528e1f937dda3205",
+          "mode": 0,
+          "object": "100644 751da16bb3d4709df23985bca105746c4b59fd74"
+        },
+        "examples/claude-subagent.jsonl": {
+          "sha256": "8b367343aabd39c4da2ad42fbefcb76966d94352d6f65385a194b44ce38e3104",
+          "mode": 0,
+          "object": "100644 1573eb2fb9538f331bc08cea6498ab29d2338f38"
+        },
+        "examples/claude.jsonl": {
+          "sha256": "098a090473955e1cb58bfe4d8ea589ed464c5ac7a327929a84880c1478e10d8b",
+          "mode": 0,
+          "object": "100644 11c52f5c9f13d86ea5ad519d7075c01d4d23d592"
+        },
+        "examples/codex.jsonl": {
+          "sha256": "57dbd75dad9acfb4e249f715088c28491ff47201e118a11eab78203434d8a06d",
+          "mode": 0,
+          "object": "100644 443d96480f6d13ea15349523ab84a98ddf4b9fbb"
+        },
+        "examples/pi.jsonl": {
+          "sha256": "77ed33b492461afa1df66c846c25723cba7d4630df6e5e11c0fa6dec2c2d5cd3",
+          "mode": 0,
+          "object": "100644 1efe6d4d438b2c409cefd6c241ec59ba3d0269ca"
+        },
+        "examples/work.jsonl": {
+          "sha256": "188722373a9dca7d006a161473041570a3d0f7889cdbffcd0bf56ab5f834116e",
+          "mode": 0,
+          "object": "100644 f5ea5b2c84f6aa498d6af870ad24c648aa9edea4"
+        },
+        "install.sh": {
+          "sha256": "294d6f4b9dbea1ce3c134ce7a3bf65c7be6eb4b9279096a359b26d0c49e2b1c2",
+          "mode": 73,
+          "object": "100755 d6fad2451772a52a51f6023ec9373d79f01407cf"
+        },
+        "installer/test.sh": {
+          "sha256": "97965bc93d2bf755bfeecb15b47d959b8fedde8e253d26670f3707671adb359f",
+          "mode": 0,
+          "object": "100644 d7d9cb912a679c25bb3dd3727b4bbe6dba4d68ec"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "65bbb4ce11e08541b3f86e650602a9b3996dadaa5722822dcd7ae5c6c2af806b",
+          "mode": 0,
+          "object": "100644 ec7f985f520283460045dfc58ec8001d72dc1efa"
+        },
+        "src/digest.rs": {
+          "sha256": "53197da43b69950c8e8daed2a73f67e293e89324a5a9f3737df3948c371f6d9e",
+          "mode": 0,
+          "object": "100644 ff86b8cf4cce62a04d7d2c638938c2d519248880"
+        },
+        "src/hook.rs": {
+          "sha256": "53217f99ff64fb4fb7c592f696b46484b3a1448066a0378fd1054d82fcbe1340",
+          "mode": 0,
+          "object": "100644 257ba0dcc00fe89503e46fc636a8223a1d542afc"
+        },
+        "src/import.rs": {
+          "sha256": "8bf61c34fd53c338bb1d38516b99643485d1223ba76581affef8bf4f069d746f",
+          "mode": 0,
+          "object": "100644 bcca51f99157fedb77f376a10f965747b1dad917"
+        },
+        "src/imported.rs": {
+          "sha256": "2647f7ea31d85328ad3b8f2b1a697a74492542e45b191784acf103540e89b937",
+          "mode": 0,
+          "object": "100644 cd8b190eebb923300be8efc401af4411fec9a037"
+        },
+        "src/line.rs": {
+          "sha256": "12456cf8567ef14bc32dd2b2345ce450043b5f97d7ad23de235faddd67ec17a4",
+          "mode": 0,
+          "object": "100644 c6447a5586002b6ad01a48f0bdd639a89a891fb8"
+        },
+        "src/main.rs": {
+          "sha256": "27003c387317e53a81c86ab316a4380438bfedc7fee0659c82dca6db84ce17ef",
+          "mode": 0,
+          "object": "100644 211938d289bc2d55a457a7da6deb0ec3bb093aa2"
+        },
+        "src/metrics.rs": {
+          "sha256": "de42f255cf6f44ffa23be133f650baad3b2f5b5329d388f272a90d16448eaac9",
+          "mode": 0,
+          "object": "100644 bb1fd76be208adf6b8f184e41aa92ccec01991a9"
+        },
+        "src/model.rs": {
+          "sha256": "45cc5d71784e3be39a7fe61bf26745c34884ca4ef21c067f17478eacde76b6b7",
+          "mode": 0,
+          "object": "100644 024765e9e779149536ce994edd6f30b077d6a0ee"
+        },
+        "src/opencode.rs": {
+          "sha256": "6cf72b2e459020333464b70d5df7be54b020b357730538ca4d7f51df29d1db5d",
+          "mode": 0,
+          "object": "100644 a9bf2329e22aa7034a1df0bfde737488d9ca48cc"
+        },
+        "src/render.rs": {
+          "sha256": "38d119bdc02e9eec88fb2fecd57e9bae493a2ea9640423502c60a8957a1cdf80",
+          "mode": 0,
+          "object": "100644 cc2d8604ae1d156f53613218ef01e4bae3e46eea"
+        },
+        "src/scrub.rs": {
+          "sha256": "3684771e6e5b2d49a16861af78efdcb4bac63ccd3dfb9b5b28d37a8c20b67f31",
+          "mode": 0,
+          "object": "100644 706b5dfab8f192857354c2d03ba54d5a3cc575b8"
+        },
+        "src/team.rs": {
+          "sha256": "77baf6bf5452846df941809ce0df5d9fba847ef6c2a46a41704295fe7f39b8a4",
+          "mode": 0,
+          "object": "100644 5e1c090c9ffa13bd01bc1701a2589cdc922b7d3a"
+        },
+        "src/work.rs": {
+          "sha256": "d743403ac09faec0d425ac70d717faf78e38a18c104674fb12a92f04c9cce593",
+          "mode": 0,
+          "object": "100644 55d29e6c33c74e6f18a5a2b4884616ee59541ca6"
+        },
+        "tests/cli.rs": {
+          "sha256": "7c9b9a670dfa7feea99fa4396029ed41e96b8c0fcc3c43cb2fa3b79c75064733",
+          "mode": 0,
+          "object": "100644 edb8b1515a6fd6b2afc097eb7aa0fa34707569f5"
+        },
+        "tests/digest.rs": {
+          "sha256": "2a5c4f57f0dd38803d925f3efff148e01345e38cfe6aa6ca29aab4183e2eeed9",
+          "mode": 0,
+          "object": "100644 c36ea8853e65bcc2eb4db7a2879dbef679c225fa"
+        },
+        "tests/hook.rs": {
+          "sha256": "e4249729ba407987396acdac30746628dc23691656358019cdb583721d3dc093",
+          "mode": 0,
+          "object": "100644 6495d2bfa3d162a3db5825fe9855ecc9d30ae51d"
+        },
+        "tests/imported.rs": {
+          "sha256": "8063093e77505ea8b3ecd75349b43a2a0954655d32a76cde3a7682b1853128f4",
+          "mode": 0,
+          "object": "100644 b3ad5abe9622f29d871f26c359808089abed72d6"
+        },
+        "tests/instructions.rs": {
+          "sha256": "e48f6daafc6fd17ebca51ac623fd8dc6632ccd29753e67c1a5fdbed25cf3daa2",
+          "mode": 0,
+          "object": "100644 afb7eb5867bf97a66edc33b76f3c2dced420d063"
+        },
+        "tests/line.rs": {
+          "sha256": "43fa750cf3662845cad3fa69b5ef79c3ec7968d365126588372f571dc13aaf75",
+          "mode": 0,
+          "object": "100644 17b696f2d4365fdd22af45597b76da097b29b416"
+        },
+        "tests/support/mod.rs": {
+          "sha256": "c91f48ee815d32de16bc3d20d3aab867a96387b2389f5695db90969be08d6b1e",
+          "mode": 0,
+          "object": "100644 e8c52480d48e29d3969e303b6b91792d4900358a"
+        },
+        "tests/team.rs": {
+          "sha256": "6cd2b6c2d7bb46d2d76ef657ac4dc7e081b582bcda9b0f511e27cb1ec2e8bebf",
+          "mode": 0,
+          "object": "100644 61a043cf188b42a44fa3ddf89cc82ccdeb9ac307"
+        }
+      }
+    },
+    {
+      "name": "clippy",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:f86467ca2c40add47d13e37a4dddd22d24e5b87b332f7195f5041af05b4d51b6:rust:sha256:0271f1bb56b66f188d8f1bb3b634b44d5a7aa99bb25773dfd4c5fc735b6b06d5",
+      "exit_code": 0,
+      "started_at_ms": 1796179802437,
+      "duration_ms": 1507,
+      "stdout": "",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "    Blocking waiting for file lock on build directory\n    Checking vessa v0.9.0 (/Users/yair/projects/_worktrees/vessa-truth)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.44s\n",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_digest": "cb8288b411e465d1adc9b8af723485ad4a1940b5d969eaca641a139694b42578",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        ".github/workflows/ci.yml": {
+          "sha256": "41a42f4bdbbdf70a03971d2407a8e225c485043818033472745d8ab7a49d5bed",
+          "mode": 0,
+          "object": "100644 1cfc8b76aea0744c9826a2954c0f9bc5ff74c902"
+        },
+        ".github/workflows/release.yml": {
+          "sha256": "0116faa037fdcc60864fcf61e7e18c77c4ae19830436b5762e3f31b4e79b0fc0",
+          "mode": 0,
+          "object": "100644 106c0217688b602f436cc9a0af69ff4d4133be41"
+        },
+        ".gitignore": {
+          "sha256": "c03f95d1c938d2569fe53933921ed21f70482a48dc4243dbf9b6530a772d2705",
+          "mode": 0,
+          "object": "100644 c68a5c7741e45f0d88769aa4163863f5e84def3c"
+        },
+        ".toimija/repo.yaml": {
+          "sha256": "17668cab3cb5c2b96c03d8123ed4c74261875898090d74757ae23ed9050fc361",
+          "mode": 0,
+          "object": "100644 825597c42339570be8e79434a8dc2e3a43f3c865"
+        },
+        "AGENTS.md": {
+          "sha256": "1618dd6b91959931e1d86f7655442af402c71501e9c6ce35afdf6b1cf7eaa87a",
+          "mode": 0,
+          "object": "100644 3a9b90d488510421c5b398fa315edc0d072b5a5c"
+        },
+        "Cargo.lock": {
+          "sha256": "d22adb38ec46be1be855f6ce8eabb16b06c6d19b1a40893b86bf81e9d2008d7e",
+          "mode": 0,
+          "object": "100644 8e9421a0a3d2b8da61a3773b8bdf7902a98c9036"
+        },
+        "Cargo.toml": {
+          "sha256": "c5a44cf16d7a25c31655488f1a969183b20cf908ef0e4decf48710e1a6acf654",
+          "mode": 0,
+          "object": "100644 9262dfe93a7f50a1fd6a2206f0429876f9657fdf"
+        },
+        "LICENSE": {
+          "sha256": "58785fba262d6b8f74f7f0ed9a3c94769bd75d9f88a20d6223977134cf118efc",
+          "mode": 0,
+          "object": "100644 bc7b079a19756d059329c94f45b32f63555b4141"
+        },
+        "README.md": {
+          "sha256": "c42fe97dc9d5b3bda7f6d1e5386c1e11be24bbeb7b6785a1182e60afdc175151",
+          "mode": 0,
+          "object": "100644 118f26acd87f1dfe6c6fe3340713b800b3da646e"
+        },
+        "docs/assets/loop.svg": {
+          "sha256": "ba14c803158df3ba91ee562f144e8ad8b3b0a2a727b715d8b69a7a53b9b778d8",
+          "mode": 0,
+          "object": "100644 e4b7dcd2f103b3b2a98650dcf35279db1d50850d"
+        },
+        "docs/assets/see-it.svg": {
+          "sha256": "420fbf4fd60359c38f1355fd7a48aa6d977d44b671cb5a33fe3b059229d6a3a9",
+          "mode": 0,
+          "object": "100644 6d078410e4b05e070043fe4dfab29b212cd98fe5"
+        },
+        "docs/assets/vessa.svg": {
+          "sha256": "d477d6a1fe22392079cdc14e293541cd75b5fabb30c009866011556db20eaa62",
+          "mode": 0,
+          "object": "100644 9b448f907ccb0c5a54725dbf0b43ac6afc305229"
+        },
+        "docs/reference.md": {
+          "sha256": "3801ec7554424673162e7053467305ee680ec826ef07dd74528e1f937dda3205",
+          "mode": 0,
+          "object": "100644 751da16bb3d4709df23985bca105746c4b59fd74"
+        },
+        "examples/claude-subagent.jsonl": {
+          "sha256": "8b367343aabd39c4da2ad42fbefcb76966d94352d6f65385a194b44ce38e3104",
+          "mode": 0,
+          "object": "100644 1573eb2fb9538f331bc08cea6498ab29d2338f38"
+        },
+        "examples/claude.jsonl": {
+          "sha256": "098a090473955e1cb58bfe4d8ea589ed464c5ac7a327929a84880c1478e10d8b",
+          "mode": 0,
+          "object": "100644 11c52f5c9f13d86ea5ad519d7075c01d4d23d592"
+        },
+        "examples/codex.jsonl": {
+          "sha256": "57dbd75dad9acfb4e249f715088c28491ff47201e118a11eab78203434d8a06d",
+          "mode": 0,
+          "object": "100644 443d96480f6d13ea15349523ab84a98ddf4b9fbb"
+        },
+        "examples/pi.jsonl": {
+          "sha256": "77ed33b492461afa1df66c846c25723cba7d4630df6e5e11c0fa6dec2c2d5cd3",
+          "mode": 0,
+          "object": "100644 1efe6d4d438b2c409cefd6c241ec59ba3d0269ca"
+        },
+        "examples/work.jsonl": {
+          "sha256": "188722373a9dca7d006a161473041570a3d0f7889cdbffcd0bf56ab5f834116e",
+          "mode": 0,
+          "object": "100644 f5ea5b2c84f6aa498d6af870ad24c648aa9edea4"
+        },
+        "install.sh": {
+          "sha256": "294d6f4b9dbea1ce3c134ce7a3bf65c7be6eb4b9279096a359b26d0c49e2b1c2",
+          "mode": 73,
+          "object": "100755 d6fad2451772a52a51f6023ec9373d79f01407cf"
+        },
+        "installer/test.sh": {
+          "sha256": "97965bc93d2bf755bfeecb15b47d959b8fedde8e253d26670f3707671adb359f",
+          "mode": 0,
+          "object": "100644 d7d9cb912a679c25bb3dd3727b4bbe6dba4d68ec"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "65bbb4ce11e08541b3f86e650602a9b3996dadaa5722822dcd7ae5c6c2af806b",
+          "mode": 0,
+          "object": "100644 ec7f985f520283460045dfc58ec8001d72dc1efa"
+        },
+        "src/digest.rs": {
+          "sha256": "53197da43b69950c8e8daed2a73f67e293e89324a5a9f3737df3948c371f6d9e",
+          "mode": 0,
+          "object": "100644 ff86b8cf4cce62a04d7d2c638938c2d519248880"
+        },
+        "src/hook.rs": {
+          "sha256": "53217f99ff64fb4fb7c592f696b46484b3a1448066a0378fd1054d82fcbe1340",
+          "mode": 0,
+          "object": "100644 257ba0dcc00fe89503e46fc636a8223a1d542afc"
+        },
+        "src/import.rs": {
+          "sha256": "8bf61c34fd53c338bb1d38516b99643485d1223ba76581affef8bf4f069d746f",
+          "mode": 0,
+          "object": "100644 bcca51f99157fedb77f376a10f965747b1dad917"
+        },
+        "src/imported.rs": {
+          "sha256": "2647f7ea31d85328ad3b8f2b1a697a74492542e45b191784acf103540e89b937",
+          "mode": 0,
+          "object": "100644 cd8b190eebb923300be8efc401af4411fec9a037"
+        },
+        "src/line.rs": {
+          "sha256": "12456cf8567ef14bc32dd2b2345ce450043b5f97d7ad23de235faddd67ec17a4",
+          "mode": 0,
+          "object": "100644 c6447a5586002b6ad01a48f0bdd639a89a891fb8"
+        },
+        "src/main.rs": {
+          "sha256": "27003c387317e53a81c86ab316a4380438bfedc7fee0659c82dca6db84ce17ef",
+          "mode": 0,
+          "object": "100644 211938d289bc2d55a457a7da6deb0ec3bb093aa2"
+        },
+        "src/metrics.rs": {
+          "sha256": "de42f255cf6f44ffa23be133f650baad3b2f5b5329d388f272a90d16448eaac9",
+          "mode": 0,
+          "object": "100644 bb1fd76be208adf6b8f184e41aa92ccec01991a9"
+        },
+        "src/model.rs": {
+          "sha256": "45cc5d71784e3be39a7fe61bf26745c34884ca4ef21c067f17478eacde76b6b7",
+          "mode": 0,
+          "object": "100644 024765e9e779149536ce994edd6f30b077d6a0ee"
+        },
+        "src/opencode.rs": {
+          "sha256": "6cf72b2e459020333464b70d5df7be54b020b357730538ca4d7f51df29d1db5d",
+          "mode": 0,
+          "object": "100644 a9bf2329e22aa7034a1df0bfde737488d9ca48cc"
+        },
+        "src/render.rs": {
+          "sha256": "38d119bdc02e9eec88fb2fecd57e9bae493a2ea9640423502c60a8957a1cdf80",
+          "mode": 0,
+          "object": "100644 cc2d8604ae1d156f53613218ef01e4bae3e46eea"
+        },
+        "src/scrub.rs": {
+          "sha256": "3684771e6e5b2d49a16861af78efdcb4bac63ccd3dfb9b5b28d37a8c20b67f31",
+          "mode": 0,
+          "object": "100644 706b5dfab8f192857354c2d03ba54d5a3cc575b8"
+        },
+        "src/team.rs": {
+          "sha256": "77baf6bf5452846df941809ce0df5d9fba847ef6c2a46a41704295fe7f39b8a4",
+          "mode": 0,
+          "object": "100644 5e1c090c9ffa13bd01bc1701a2589cdc922b7d3a"
+        },
+        "src/work.rs": {
+          "sha256": "d743403ac09faec0d425ac70d717faf78e38a18c104674fb12a92f04c9cce593",
+          "mode": 0,
+          "object": "100644 55d29e6c33c74e6f18a5a2b4884616ee59541ca6"
+        },
+        "tests/cli.rs": {
+          "sha256": "7c9b9a670dfa7feea99fa4396029ed41e96b8c0fcc3c43cb2fa3b79c75064733",
+          "mode": 0,
+          "object": "100644 edb8b1515a6fd6b2afc097eb7aa0fa34707569f5"
+        },
+        "tests/digest.rs": {
+          "sha256": "2a5c4f57f0dd38803d925f3efff148e01345e38cfe6aa6ca29aab4183e2eeed9",
+          "mode": 0,
+          "object": "100644 c36ea8853e65bcc2eb4db7a2879dbef679c225fa"
+        },
+        "tests/hook.rs": {
+          "sha256": "e4249729ba407987396acdac30746628dc23691656358019cdb583721d3dc093",
+          "mode": 0,
+          "object": "100644 6495d2bfa3d162a3db5825fe9855ecc9d30ae51d"
+        },
+        "tests/imported.rs": {
+          "sha256": "8063093e77505ea8b3ecd75349b43a2a0954655d32a76cde3a7682b1853128f4",
+          "mode": 0,
+          "object": "100644 b3ad5abe9622f29d871f26c359808089abed72d6"
+        },
+        "tests/instructions.rs": {
+          "sha256": "e48f6daafc6fd17ebca51ac623fd8dc6632ccd29753e67c1a5fdbed25cf3daa2",
+          "mode": 0,
+          "object": "100644 afb7eb5867bf97a66edc33b76f3c2dced420d063"
+        },
+        "tests/line.rs": {
+          "sha256": "43fa750cf3662845cad3fa69b5ef79c3ec7968d365126588372f571dc13aaf75",
+          "mode": 0,
+          "object": "100644 17b696f2d4365fdd22af45597b76da097b29b416"
+        },
+        "tests/support/mod.rs": {
+          "sha256": "c91f48ee815d32de16bc3d20d3aab867a96387b2389f5695db90969be08d6b1e",
+          "mode": 0,
+          "object": "100644 e8c52480d48e29d3969e303b6b91792d4900358a"
+        },
+        "tests/team.rs": {
+          "sha256": "6cd2b6c2d7bb46d2d76ef657ac4dc7e081b582bcda9b0f511e27cb1ec2e8bebf",
+          "mode": 0,
+          "object": "100644 61a043cf188b42a44fa3ddf89cc82ccdeb9ac307"
+        }
+      }
+    },
+    {
+      "name": "test",
+      "command": "cargo test --workspace",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:f86467ca2c40add47d13e37a4dddd22d24e5b87b332f7195f5041af05b4d51b6:rust:sha256:0271f1bb56b66f188d8f1bb3b634b44d5a7aa99bb25773dfd4c5fc735b6b06d5",
+      "exit_code": 0,
+      "started_at_ms": 1796179802436,
+      "duration_ms": 6926,
+      "stdout": "\nrunning 41 tests\ntest line::tests::a_day_is_counted_with_its_usage_and_its_limits ... ok\ntest digest::tests::rows_name_the_owner_when_more_than_one_was_asked ... ok\ntest digest::tests::the_owner_is_read_from_github_urls_only ... ok\ntest import::tests::every_folder_a_session_records_counts_not_only_its_first ... ok\ntest import::tests::a_patch_names_its_files_on_its_header_lines ... ok\ntest line::tests::a_line_is_due_on_a_new_day_or_when_it_changes ... ok\ntest import::tests::claude_tool_calls_name_files_in_their_structured_fields_only ... ok\ntest digest::tests::an_incomplete_or_longer_search_is_kept_as_such ... ok\ntest import::tests::pi_names_a_tool_call_s_path_against_the_session_s_folder ... ok\ntest line::tests::an_empty_day_says_so_and_gaps_are_never_an_all_clear ... ok\ntest line::tests::an_agent_marker_is_one_of_the_agents_own_variables ... ok\ntest line::tests::magnitudes_read_as_a_person_reads_them ... ok\ntest import::tests::codex_names_a_call_s_workdir_and_a_patch_s_files_against_the_turn_s_folder ... ok\ntest scrub::tests::a_key_joined_to_another_by_a_slash_or_a_dot_is_redacted_too ... ok\ntest scrub::tests::a_private_key_block_is_redacted_whole ... ok\ntest scrub::tests::a_key_split_by_a_character_a_terminal_hides_is_judged_as_shown ... ok\ntest scrub::tests::a_scrubbed_text_scrubs_to_itself ... ok\ntest digest::tests::a_pull_request_vessa_cannot_read_is_said_never_defaulted ... ok\ntest scrub::tests::a_key_of_a_vendor_not_named_is_redacted_by_its_shape ... ok\ntest scrub::tests::a_message_is_scrubbed_in_its_words_question_and_reply ... ok\ntest scrub::tests::a_long_mixed_token_after_a_word_that_names_a_secret_is_redacted ... ok\ntest scrub::tests::awss_documented_example_keys_are_not_redacted ... ok\ntest scrub::tests::every_string_in_a_record_is_scrubbed_and_its_names_kept ... ok\ntest scrub::tests::an_explicit_secret_label_takes_precedence_over_generic_shape ... ok\ntest team::tests::a_branch_name_is_kept_when_git_would_take_it ... ok\ntest team::tests::a_missing_path_is_normalized_by_its_words ... ok\ntest team::tests::a_name_that_reads_as_a_path_is_withheld ... ok\ntest scrub::tests::what_only_looks_long_is_not_redacted ... ok\ntest team::tests::an_id_with_a_separator_is_written_only_as_a_claude_subagent_s ... ok\ntest scrub::tests::only_an_evidence_export_that_holds_no_secret_is_kept ... ok\ntest scrub::tests::each_known_format_is_redacted_counted_and_named_by_its_rule ... ok\ntest team::tests::each_limitation_vessa_writes_has_its_kind ... ok\ntest tests::a_failure_before_any_message_leaves_nothing ... ok\ntest team::tests::worktrees_are_read_from_porcelain_and_a_bare_entry_is_left_out ... ok\ntest tests::a_failure_mid_stream_still_leaves_one_json_document ... ok\ntest team::tests::a_folder_is_inside_by_its_parts_after_canonicalizing ... ok\ntest scrub::tests::a_base64_secret_that_opens_with_a_slash_is_no_path ... ok\ntest scrub::tests::signed_evidence_is_not_redacted ... ok\ntest scrub::tests::a_tail_is_cut_from_the_scrubbed_text_never_inside_a_marker_or_a_token ... ok\ntest digest::tests::git_reads_origin_however_the_config_spells_it ... ok\ntest digest::tests::a_program_that_hangs_is_stopped_and_said ... ok\n\ntest result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s\n\n\nrunning 84 tests\ntest a_message_typed_while_the_agent_works_is_listed_once ... ok\ntest a_launch_prompt_in_a_workspace_counts_only_its_task ... ok\ntest a_launched_subagent_whose_transcript_was_not_read_is_partial ... ok\ntest a_launch_task_ends_at_ohjaas_briefing_sentinel ... ok\ntest a_launch_task_is_what_the_person_typed_without_the_briefing ... ok\ntest a_fork_of_a_fork_is_read_after_its_parents_whatever_their_paths ... ok\ntest a_key_split_by_a_character_a_terminal_hides_is_not_printed_joined ... ok\ntest a_persons_own_answers_rejections_and_tasks_are_listed_and_picks_are_not ... ok\ntest a_report_lists_each_session_with_its_subagents ... ok\ntest a_codex_fork_lists_only_its_own_turns ... ok\ntest a_pi_session_lists_its_messages_and_a_fork_only_its_own ... ok\ntest a_resent_message_is_a_retry_and_one_after_a_failure_says_so ... ok\ntest a_claude_receipt_includes_the_sessions_subagents_and_says_so ... ok\ntest a_session_says_how_it_was_started_and_is_dated_past_untimed_header_records ... ok\ntest a_subagent_named_from_its_file_is_the_one_its_launch_names ... ok\ntest a_report_counts_sessions_with_their_subagents_apart ... ok\ntest a_subagent_whose_requests_are_all_counted_with_its_session_is_not_unknown ... ok\ntest a_subagent_whose_requests_another_session_counted_is_not_silently_dropped ... ok\ntest a_launch_proves_a_copy_only_by_the_same_record ... ok\ntest an_error_vessa_prints_carries_no_secret ... ok\ntest child_counters_exclude_inherited_context ... ok\ntest any_ohjaa_briefing_sentinel_line_ends_the_task ... ok\ntest a_receipt_names_ten_subagents_and_counts_the_rest ... ok\ntest a_session_whose_main_transcript_was_not_read_is_not_found ... ok\ntest a_subagents_prompts_are_its_parents_and_a_person_can_write_to_it ... ok\ntest calendar_statistics_use_usage_time_utc_and_preserve_unknowns ... ok\ntest codex_provider_is_inferred ... ok\ntest claude_subagent_snapshots_keep_the_final_output_count ... ok\ntest a_launch_copied_from_another_session_is_not_a_missing_subagent ... ok\ntest an_older_codex_subagents_subagent_still_counts_to_the_root ... ok\ntest claude_status_totals_include_subagents_with_a_breakdown ... ok\ntest claude_statusline_always_prints_and_says_unknown_for_what_it_cannot_read ... ok\ntest command_and_change_windows_preserve_totals_unknowns_and_privacy ... ok\ntest codex_cache_writes_are_read_when_present ... ok\ntest an_agent_that_is_not_installed_is_no_gap ... ok\ntest command_elapsed_time_is_said_in_plain_words ... ok\ntest forked_pi_history_is_not_new_usage ... ok\ntest every_opening_of_an_older_briefing_ends_the_task ... ok\ntest full_runs_are_partial_only_for_real_gaps ... ok\ntest cost_fields_are_ignored_without_losing_tokens_or_the_linked_record ... ok\ntest headless_prompts_are_not_listed_and_their_sessions_say_so ... ok\ntest claude_provider_comes_from_response_ids_not_the_source ... ok\ntest disagreeing_claude_snapshots_are_flagged_not_merged ... ok\ntest harness_envelopes_and_prompts_are_counted_not_listed ... ok\ntest claude_synthetic_records_are_counted_as_no_usage_not_conflicts ... ok\ntest each_structural_rule_excludes_what_it_names ... ok\ntest malformed_data_is_partial_not_empty_success ... ok\ntest native_claude_status_shows_tokens_and_sanitizes_terminal_text ... ok\ntest invalid_utf8_records_preserve_valid_transcript_evidence ... ok\ntest html_is_private_escaped_and_evidence_links_resolve ... ok\ntest missing_counts_stay_unknown ... ok\ntest native_usage_is_not_double_counted ... ok\ntest non_openai_codex_providers_keep_their_identity ... ok\ntest messages_redact_secret_looking_tokens_by_default ... ok\ntest messages_lists_what_a_person_typed_with_the_reply_it_follows ... ok\ntest native_directory_metadata_is_not_misread_as_an_export ... ok\ntest only_the_first_whole_sentinel_line_ends_the_task ... ok\ntest ohjaa_links_require_explicit_identity_and_agent_totals_stay_deduplicated ... ok\ntest native_tool_results_are_not_user_commands_and_unknown_results_are_not_changes ... ok\ntest codex_subagents_count_with_their_root_session ... ok\ntest raw_prints_secrets_as_written_and_says_so ... ok\ntest a_reply_cut_through_a_secret_prints_no_part_of_it ... ok\ntest messages_select_by_time_session_and_agent ... ok\ntest since_is_exclusive_like_intakes_window_and_errors_leave_no_partial_json ... ok\ntest session_headers_print_a_line_each_and_refuse_rates_wherever_given ... ok\ntest model_names_are_printed_scrubbed ... ok\ntest report_explains_usage_and_command_evidence ... ok\ntest unrelated_pi_sessions_can_reuse_short_message_ids ... ok\ntest text_for_a_terminal_carries_no_bidi_or_control_characters ... ok\ntest tool_results_are_not_messages ... ok\ntest stats_count_top_level_sessions_and_subagents_separately ... ok\ntest usage_export_has_no_conversation_payload ... ok\ntest version_says_which_vessa_this_is ... ok\ntest what_messages_says_of_its_sources_carries_no_secret ... ok\ntest usage_commands_scrub_their_warnings_limitations_and_linked_records ... ok\ntest session_headers_differ_from_the_full_listing_only_where_documented ... ok\ntest usage_export_links_subagents_to_their_session_additively ... ok\ntest spending_is_absent_from_every_usage_view_and_the_removed_flag_is_rejected ... ok\ntest session_headers_are_the_full_listings_headers ... ok\ntest opencode_lineage_loops_forks_and_responses_without_tokens ... ok\ntest opencode_is_read_from_the_default_sources ... ok\ntest opencode_stores_vessa_cannot_read_are_said_to_be ... ok\ntest opencode_sessions_are_read_from_its_store ... ok\ntest live_status_requires_identity_and_watch_is_bounded_when_requested ... ok\n\ntest result: ok. 84 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s\n\n\nrunning 17 tests\ntest nothing_collected_yet_is_said_and_nothing_is_invented ... ok\ntest a_digest_reads_its_window_from_its_cursor ... ok\ntest a_snapshot_that_never_asked_github_is_a_gap ... ok\ntest a_session_read_in_part_is_a_gap_never_an_all_clear ... ok\ntest collect_writes_the_snapshot_and_digest_reads_it ... ok\ntest what_cannot_be_read_is_counted_never_hidden ... ok\ntest one_collect_at_a_time_and_a_dead_lock_is_taken_over ... ok\ntest a_stale_snapshot_is_collected_by_the_digest_itself ... ok\ntest no_git_to_ask_is_a_gap ... ok\ntest a_missing_sykli_is_said_not_guessed ... ok\ntest the_digest_names_the_work_and_what_waits ... ok\ntest a_git_failure_is_said_never_read_as_no_repository ... ok\ntest github_not_read_is_a_gap_never_nothing_open ... ok\ntest the_work_is_the_snapshots_repositories_only ... ok\ntest fewer_listed_than_counted_is_said ... ok\ntest now_is_the_teams_open_work_as_github_says_it ... ok\ntest a_count_without_a_list_is_never_none_open ... ok\n\ntest result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s\n\n\nrunning 12 tests\ntest a_codex_fork_counts_only_its_own_messages_however_old_its_parent ... ok\ntest install_leaves_another_hook_alone_and_refuses_a_hooks_path ... ok\ntest what_a_commit_says_of_its_sessions_is_printed_scrubbed ... ok\ntest an_opencode_store_whose_log_was_written_since_is_read ... ok\ntest a_subagent_active_since_counts_with_its_session_however_old ... ok\ntest messages_of_a_commit_are_its_sessions_in_its_window ... ok\ntest trailers_go_where_git_keeps_them_and_no_configured_command_runs ... ok\ntest the_hook_never_stops_a_commit_and_says_why_it_added_nothing ... ok\ntest a_squash_carries_the_pointers_of_the_commits_it_squashes ... ok\ntest a_commit_points_to_each_session_of_this_clone_active_since_its_parent ... ok\ntest a_merge_points_to_the_work_after_every_commit_it_joins ... ok\ntest the_installed_hook_points_each_commit_and_a_replay_keeps_its_own ... ok\n\ntest result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s\n\n\nrunning 5 tests\ntest a_session_read_here_is_never_counted_twice ... ok\ntest the_counting_commands_count_what_was_imported ... ok\ntest a_receipt_is_kept_once_replaced_when_it_changes_and_never_money ... ok\ntest a_receipt_that_is_not_what_vessa_writes_is_refused ... ok\ntest a_backup_copies_every_kept_receipt_with_a_manifest ... ok\n\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n\nrunning 2 tests\ntest an_import_inside_code_does_not_count ... ok\ntest claude_code_loads_agents_md_and_both_stay_small ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 6 tests\ntest an_agents_shell_never_sees_the_persons_line ... ok\ntest a_piped_terminal_without_always_prints_nothing ... ok\ntest a_day_without_sessions_says_so_and_yesterday_does_not_count ... ok\ntest what_cannot_be_read_is_in_the_line_never_an_all_clear ... ok\ntest a_day_is_said_with_its_sessions_and_usage_and_kept_in_the_log ... ok\ntest what_waits_does_not_make_the_line_repeat ... ok\n\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n\n\nrunning 18 tests\ntest an_opencode_subagent_working_in_the_clone_brings_its_session ... ok\ntest a_first_share_with_warnings_alone_is_written ... ok\ntest a_session_is_found_by_the_files_it_touched_never_by_its_commands ... ok\ntest a_session_whose_id_cannot_be_shared_is_left_out_and_said ... ok\ntest a_subagent_newer_than_its_session_s_record_makes_the_person_partial ... ok\ntest a_subagent_partial_after_its_session_was_shared_makes_the_person_partial ... ok\ntest a_subagent_shared_alone_gives_way_to_its_session_when_read ... ok\ntest a_partial_session_is_shared_as_partial ... ok\ntest a_share_adds_only_what_changed_and_history_keeps_the_rest ... ok\ntest a_person_is_partial_by_their_latest_share ... ok\ntest a_session_that_touched_two_clones_counts_in_both ... ok\ntest share_needs_a_repository_and_a_person ... ok\ntest share_selects_the_sessions_recorded_inside_this_clone_and_its_worktrees ... ok\ntest the_record_holds_numbers_only ... ok\ntest team_fetches_no_tags ... ok\ntest a_push_the_remote_refuses_overwrites_nothing ... ok\ntest team_without_fetch_reads_only_this_clone ... ok\ntest two_people_share_and_team_shows_both ... ok\n\ntest result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s\n\n",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "   Compiling vessa v0.9.0 (/Users/yair/projects/_worktrees/vessa-truth)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.95s\n     Running unittests src/main.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/vessa-08af556f4029dc4b)\n     Running tests/cli.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/cli-3eb33b839f1081b9)\n     Running tests/digest.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/digest-6c72567dd328509a)\n     Running tests/hook.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/hook-5a4324259e7d333c)\n     Running tests/imported.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/imported-f82c4881f36c764f)\n     Running tests/instructions.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/instructions-2231594df3e2cdc4)\n     Running tests/line.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/line-dcef2ed6fb02ff2b)\n     Running tests/team.rs (/Users/yair/projects/vessa/.git/sykli/worktrees/05277f74b0da355c/cache/cargo-build/debug/deps/team-3aae705f53444997)\n",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "ed693830ae694488047a87d4eb6af43c8a34a003953b48e44b8c8a115484856b",
+      "stderr_digest": "baeafb7219015654168dd564fd04b74d9f99f131859ff83d1a64f44381a4a3fa",
+      "output_digests": {},
+      "outcome": "passed",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "task",
+      "error": null,
+      "provenance": null,
+      "inputs": {
+        ".github/workflows/ci.yml": {
+          "sha256": "41a42f4bdbbdf70a03971d2407a8e225c485043818033472745d8ab7a49d5bed",
+          "mode": 0,
+          "object": "100644 1cfc8b76aea0744c9826a2954c0f9bc5ff74c902"
+        },
+        ".github/workflows/release.yml": {
+          "sha256": "0116faa037fdcc60864fcf61e7e18c77c4ae19830436b5762e3f31b4e79b0fc0",
+          "mode": 0,
+          "object": "100644 106c0217688b602f436cc9a0af69ff4d4133be41"
+        },
+        ".gitignore": {
+          "sha256": "c03f95d1c938d2569fe53933921ed21f70482a48dc4243dbf9b6530a772d2705",
+          "mode": 0,
+          "object": "100644 c68a5c7741e45f0d88769aa4163863f5e84def3c"
+        },
+        ".toimija/repo.yaml": {
+          "sha256": "17668cab3cb5c2b96c03d8123ed4c74261875898090d74757ae23ed9050fc361",
+          "mode": 0,
+          "object": "100644 825597c42339570be8e79434a8dc2e3a43f3c865"
+        },
+        "AGENTS.md": {
+          "sha256": "1618dd6b91959931e1d86f7655442af402c71501e9c6ce35afdf6b1cf7eaa87a",
+          "mode": 0,
+          "object": "100644 3a9b90d488510421c5b398fa315edc0d072b5a5c"
+        },
+        "CLAUDE.md": {
+          "sha256": "336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49",
+          "mode": 0,
+          "object": "100644 43c994c2d3617f947bcb5adf1933e21dabe46bb5"
+        },
+        "Cargo.lock": {
+          "sha256": "d22adb38ec46be1be855f6ce8eabb16b06c6d19b1a40893b86bf81e9d2008d7e",
+          "mode": 0,
+          "object": "100644 8e9421a0a3d2b8da61a3773b8bdf7902a98c9036"
+        },
+        "Cargo.toml": {
+          "sha256": "c5a44cf16d7a25c31655488f1a969183b20cf908ef0e4decf48710e1a6acf654",
+          "mode": 0,
+          "object": "100644 9262dfe93a7f50a1fd6a2206f0429876f9657fdf"
+        },
+        "LICENSE": {
+          "sha256": "58785fba262d6b8f74f7f0ed9a3c94769bd75d9f88a20d6223977134cf118efc",
+          "mode": 0,
+          "object": "100644 bc7b079a19756d059329c94f45b32f63555b4141"
+        },
+        "README.md": {
+          "sha256": "c42fe97dc9d5b3bda7f6d1e5386c1e11be24bbeb7b6785a1182e60afdc175151",
+          "mode": 0,
+          "object": "100644 118f26acd87f1dfe6c6fe3340713b800b3da646e"
+        },
+        "docs/assets/loop.svg": {
+          "sha256": "ba14c803158df3ba91ee562f144e8ad8b3b0a2a727b715d8b69a7a53b9b778d8",
+          "mode": 0,
+          "object": "100644 e4b7dcd2f103b3b2a98650dcf35279db1d50850d"
+        },
+        "docs/assets/see-it.svg": {
+          "sha256": "420fbf4fd60359c38f1355fd7a48aa6d977d44b671cb5a33fe3b059229d6a3a9",
+          "mode": 0,
+          "object": "100644 6d078410e4b05e070043fe4dfab29b212cd98fe5"
+        },
+        "docs/assets/vessa.svg": {
+          "sha256": "d477d6a1fe22392079cdc14e293541cd75b5fabb30c009866011556db20eaa62",
+          "mode": 0,
+          "object": "100644 9b448f907ccb0c5a54725dbf0b43ac6afc305229"
+        },
+        "docs/reference.md": {
+          "sha256": "3801ec7554424673162e7053467305ee680ec826ef07dd74528e1f937dda3205",
+          "mode": 0,
+          "object": "100644 751da16bb3d4709df23985bca105746c4b59fd74"
+        },
+        "examples/claude-subagent.jsonl": {
+          "sha256": "8b367343aabd39c4da2ad42fbefcb76966d94352d6f65385a194b44ce38e3104",
+          "mode": 0,
+          "object": "100644 1573eb2fb9538f331bc08cea6498ab29d2338f38"
+        },
+        "examples/claude.jsonl": {
+          "sha256": "098a090473955e1cb58bfe4d8ea589ed464c5ac7a327929a84880c1478e10d8b",
+          "mode": 0,
+          "object": "100644 11c52f5c9f13d86ea5ad519d7075c01d4d23d592"
+        },
+        "examples/codex.jsonl": {
+          "sha256": "57dbd75dad9acfb4e249f715088c28491ff47201e118a11eab78203434d8a06d",
+          "mode": 0,
+          "object": "100644 443d96480f6d13ea15349523ab84a98ddf4b9fbb"
+        },
+        "examples/pi.jsonl": {
+          "sha256": "77ed33b492461afa1df66c846c25723cba7d4630df6e5e11c0fa6dec2c2d5cd3",
+          "mode": 0,
+          "object": "100644 1efe6d4d438b2c409cefd6c241ec59ba3d0269ca"
+        },
+        "examples/work.jsonl": {
+          "sha256": "188722373a9dca7d006a161473041570a3d0f7889cdbffcd0bf56ab5f834116e",
+          "mode": 0,
+          "object": "100644 f5ea5b2c84f6aa498d6af870ad24c648aa9edea4"
+        },
+        "install.sh": {
+          "sha256": "294d6f4b9dbea1ce3c134ce7a3bf65c7be6eb4b9279096a359b26d0c49e2b1c2",
+          "mode": 73,
+          "object": "100755 d6fad2451772a52a51f6023ec9373d79f01407cf"
+        },
+        "installer/test.sh": {
+          "sha256": "97965bc93d2bf755bfeecb15b47d959b8fedde8e253d26670f3707671adb359f",
+          "mode": 0,
+          "object": "100644 d7d9cb912a679c25bb3dd3727b4bbe6dba4d68ec"
+        },
+        "rust-toolchain.toml": {
+          "sha256": "65bbb4ce11e08541b3f86e650602a9b3996dadaa5722822dcd7ae5c6c2af806b",
+          "mode": 0,
+          "object": "100644 ec7f985f520283460045dfc58ec8001d72dc1efa"
+        },
+        "src/digest.rs": {
+          "sha256": "53197da43b69950c8e8daed2a73f67e293e89324a5a9f3737df3948c371f6d9e",
+          "mode": 0,
+          "object": "100644 ff86b8cf4cce62a04d7d2c638938c2d519248880"
+        },
+        "src/hook.rs": {
+          "sha256": "53217f99ff64fb4fb7c592f696b46484b3a1448066a0378fd1054d82fcbe1340",
+          "mode": 0,
+          "object": "100644 257ba0dcc00fe89503e46fc636a8223a1d542afc"
+        },
+        "src/import.rs": {
+          "sha256": "8bf61c34fd53c338bb1d38516b99643485d1223ba76581affef8bf4f069d746f",
+          "mode": 0,
+          "object": "100644 bcca51f99157fedb77f376a10f965747b1dad917"
+        },
+        "src/imported.rs": {
+          "sha256": "2647f7ea31d85328ad3b8f2b1a697a74492542e45b191784acf103540e89b937",
+          "mode": 0,
+          "object": "100644 cd8b190eebb923300be8efc401af4411fec9a037"
+        },
+        "src/line.rs": {
+          "sha256": "12456cf8567ef14bc32dd2b2345ce450043b5f97d7ad23de235faddd67ec17a4",
+          "mode": 0,
+          "object": "100644 c6447a5586002b6ad01a48f0bdd639a89a891fb8"
+        },
+        "src/main.rs": {
+          "sha256": "27003c387317e53a81c86ab316a4380438bfedc7fee0659c82dca6db84ce17ef",
+          "mode": 0,
+          "object": "100644 211938d289bc2d55a457a7da6deb0ec3bb093aa2"
+        },
+        "src/metrics.rs": {
+          "sha256": "de42f255cf6f44ffa23be133f650baad3b2f5b5329d388f272a90d16448eaac9",
+          "mode": 0,
+          "object": "100644 bb1fd76be208adf6b8f184e41aa92ccec01991a9"
+        },
+        "src/model.rs": {
+          "sha256": "45cc5d71784e3be39a7fe61bf26745c34884ca4ef21c067f17478eacde76b6b7",
+          "mode": 0,
+          "object": "100644 024765e9e779149536ce994edd6f30b077d6a0ee"
+        },
+        "src/opencode.rs": {
+          "sha256": "6cf72b2e459020333464b70d5df7be54b020b357730538ca4d7f51df29d1db5d",
+          "mode": 0,
+          "object": "100644 a9bf2329e22aa7034a1df0bfde737488d9ca48cc"
+        },
+        "src/render.rs": {
+          "sha256": "38d119bdc02e9eec88fb2fecd57e9bae493a2ea9640423502c60a8957a1cdf80",
+          "mode": 0,
+          "object": "100644 cc2d8604ae1d156f53613218ef01e4bae3e46eea"
+        },
+        "src/scrub.rs": {
+          "sha256": "3684771e6e5b2d49a16861af78efdcb4bac63ccd3dfb9b5b28d37a8c20b67f31",
+          "mode": 0,
+          "object": "100644 706b5dfab8f192857354c2d03ba54d5a3cc575b8"
+        },
+        "src/team.rs": {
+          "sha256": "77baf6bf5452846df941809ce0df5d9fba847ef6c2a46a41704295fe7f39b8a4",
+          "mode": 0,
+          "object": "100644 5e1c090c9ffa13bd01bc1701a2589cdc922b7d3a"
+        },
+        "src/work.rs": {
+          "sha256": "d743403ac09faec0d425ac70d717faf78e38a18c104674fb12a92f04c9cce593",
+          "mode": 0,
+          "object": "100644 55d29e6c33c74e6f18a5a2b4884616ee59541ca6"
+        },
+        "tests/cli.rs": {
+          "sha256": "7c9b9a670dfa7feea99fa4396029ed41e96b8c0fcc3c43cb2fa3b79c75064733",
+          "mode": 0,
+          "object": "100644 edb8b1515a6fd6b2afc097eb7aa0fa34707569f5"
+        },
+        "tests/digest.rs": {
+          "sha256": "2a5c4f57f0dd38803d925f3efff148e01345e38cfe6aa6ca29aab4183e2eeed9",
+          "mode": 0,
+          "object": "100644 c36ea8853e65bcc2eb4db7a2879dbef679c225fa"
+        },
+        "tests/hook.rs": {
+          "sha256": "e4249729ba407987396acdac30746628dc23691656358019cdb583721d3dc093",
+          "mode": 0,
+          "object": "100644 6495d2bfa3d162a3db5825fe9855ecc9d30ae51d"
+        },
+        "tests/imported.rs": {
+          "sha256": "8063093e77505ea8b3ecd75349b43a2a0954655d32a76cde3a7682b1853128f4",
+          "mode": 0,
+          "object": "100644 b3ad5abe9622f29d871f26c359808089abed72d6"
+        },
+        "tests/instructions.rs": {
+          "sha256": "e48f6daafc6fd17ebca51ac623fd8dc6632ccd29753e67c1a5fdbed25cf3daa2",
+          "mode": 0,
+          "object": "100644 afb7eb5867bf97a66edc33b76f3c2dced420d063"
+        },
+        "tests/line.rs": {
+          "sha256": "43fa750cf3662845cad3fa69b5ef79c3ec7968d365126588372f571dc13aaf75",
+          "mode": 0,
+          "object": "100644 17b696f2d4365fdd22af45597b76da097b29b416"
+        },
+        "tests/support/mod.rs": {
+          "sha256": "c91f48ee815d32de16bc3d20d3aab867a96387b2389f5695db90969be08d6b1e",
+          "mode": 0,
+          "object": "100644 e8c52480d48e29d3969e303b6b91792d4900358a"
+        },
+        "tests/team.rs": {
+          "sha256": "6cd2b6c2d7bb46d2d76ef657ac4dc7e081b582bcda9b0f511e27cb1ec2e8bebf",
+          "mode": 0,
+          "object": "100644 61a043cf188b42a44fa3ddf89cc82ccdeb9ac307"
+        }
+      }
+    },
+    {
+      "name": "installer",
+      "command": "sh -n install.sh && sh installer/test.sh",
+      "runtime_fingerprint": "shell:/bin/sh:sha256:f338dc2ba97328cb8aa29c57a348abf3267de71ef42ee1adf293b179542f2962:env:sha256:f86467ca2c40add47d13e37a4dddd22d24e5b87b332f7195f5041af05b4d51b6:rust:sha256:0271f1bb56b66f188d8f1bb3b634b44d5a7aa99bb25773dfd4c5fc735b6b06d5",
+      "exit_code": null,
+      "started_at_ms": 1796174137060,
+      "duration_ms": 0,
+      "stdout": "",
+      "stdout_truncated": false,
+      "stdout_bytes_dropped": 0,
+      "stderr": "",
+      "stderr_truncated": false,
+      "stderr_bytes_dropped": 0,
+      "stdout_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "output_digests": {},
+      "outcome": "cached",
+      "importable": true,
+      "class": null,
+      "retryable": false,
+      "source": "cache",
+      "error": null,
+      "provenance": "rcpt_2ae7d261916909d9a5e372ba7e0e8ace093a3e1bf762ef1c213688afed10b9d6.json",
+      "inputs": {
+        "install.sh": {
+          "sha256": "294d6f4b9dbea1ce3c134ce7a3bf65c7be6eb4b9279096a359b26d0c49e2b1c2",
+          "mode": 73,
+          "object": "100755 d6fad2451772a52a51f6023ec9373d79f01407cf"
+        },
+        "installer/test.sh": {
+          "sha256": "97965bc93d2bf755bfeecb15b47d959b8fedde8e253d26670f3707671adb359f",
+          "mode": 0,
+          "object": "100644 d7d9cb912a679c25bb3dd3727b4bbe6dba4d68ec"
+        }
+      }
+    }
+  ],
+  "outcome": "passed",
+  "run": "d9bb3245d51d079a388379544bcdebe6945e25663f785d809c5036dbca94c881"
+}
