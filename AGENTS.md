@@ -39,10 +39,10 @@ guessed. `collect` also asks GitHub once, through `gh api search/issues`,
 for the open pull requests of the work's GitHub owners: what teammates are
 doing (Yair, 2026-12-02; ohjaa's digest showed it until 2026-11-12).
 GitHub not read is a gap, exit 4, never "none open". No database or
-daemon. Every other command works offline, except `share` and `team`: they
-use the network only
+daemon. That GitHub question (from `collect`, or a `digest` that
+collects) names those owners. `share` and `team` use the network only
 through git, only while they run, and only to push or fetch
-`refs/vessa/usage/*`. opencode's SQLite store is read with the `sqlite3` command,
+`refs/vessa/usage/*`. Every other command works offline. opencode's SQLite store is read with the `sqlite3` command,
 read-only; Vessa takes no SQLite dependency. Tests that make such a store
 need `sqlite3` on PATH, and CI installs it. Never commit real transcripts or reports; use synthetic fixtures.
 Validate with cargo fmt --check, cargo clippy --all-targets -- -D warnings,

@@ -14,10 +14,15 @@ Claude Code, Codex, pi and opencode each write their sessions in a different
 format, and none of them gives you one view across all of them. vessa reads
 those files where they are and counts what they recorded, by session,
 provider and model. It keeps measured numbers apart from anything inferred.
-A count that is missing stays unknown; it never becomes zero. Nothing leaves
-your machine unless you run `vessa share`, which shares numbers only, or push
-commits its hook pointed to their sessions, which carry pointers only. The
-files it reads are never changed.
+A count that is missing stays unknown; it never becomes zero. Most commands
+work offline. `vessa collect`, and a `vessa digest` that starts one, ask
+GitHub through `gh` for the open pull requests of the GitHub owners of the
+repositories your sessions worked in, so that question names those owners.
+`vessa share` pushes a record of your usage in a repository to that
+repository, and `vessa team` fetches what others shared (see [With a
+team](#with-a-team)). Commits made where its hook is installed carry
+pointers to their sessions wherever you push them. The files it reads are
+never changed.
 
 ## See it
 

@@ -7,8 +7,8 @@
 //! record, and pushes that ref. Nothing written is ever rewritten: the
 //! ref's history is the record. `team` fetches every person's ref into
 //! `refs/vessa/remotes/<remote>/usage/` and reads each history, keeping the
-//! latest record of each session. Pushing and fetching those refs is the
-//! only network use, and only these two commands make it. A record holds
+//! latest record of each session. Pushing and fetching those refs is these
+//! two commands' only network use (`collect` asks GitHub, apart). A record holds
 //! counts, times, the names of agents, providers, models and branches,
 //! native session ids and the person's git name and email: no words, no
 //! path, no machine name.

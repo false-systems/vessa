@@ -2,8 +2,12 @@
 
 vessa is one Rust binary. It reads the session files coding agents leave on
 disk and reports the token usage they recorded. It has no database, no
-daemon and no JavaScript. Only `share` and `team` use the network, through
-git (see [With a team](#with-a-team)). It never changes the files it reads.
+daemon and no JavaScript. Three commands use the network: `collect` (and a
+`digest` that starts one) asks GitHub once, through `gh`, for the open
+pull requests of the work's GitHub owners (see [The digest](#the-digest)),
+and `share` and `team` push and fetch their own refs through git (see
+[Network](#network)). Every other command works offline. It never changes
+the files it reads.
 
 Contents:
 
@@ -1384,11 +1388,14 @@ With `--json` it emits `vessa-team.v1`:
 
 ### Network
 
-`share` and `team` are the only commands that use the network: only through
-git, only while they run, and only to push or fetch `refs/vessa/usage/*`.
-Each push and fetch names its refspec, and takes no tags and no submodules,
-whatever the clone's settings say. git uses the remote's own address and
-credentials. Every other command works offline.
+`share` and `team` use the network only through git, only while they run,
+and only to push or fetch `refs/vessa/usage/*`. Each push and fetch names
+its refspec, and takes no tags and no submodules, whatever the clone's
+settings say. git uses the remote's own address and credentials. The one
+other use is `collect`'s (and so a `digest`'s that starts a collect): one
+`gh api search/issues` to GitHub, with the `gh` login of this machine,
+whose query names the GitHub owners of the work's repositories (see [The
+digest](#the-digest)). Every other command works offline.
 
 ### Exit codes of `share` and `team`
 
