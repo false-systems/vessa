@@ -528,8 +528,10 @@ one repository, one row, named by the folder that holds its `.git` (its main wor
 a clone with none is named by its common git folder, less `.git`), and
 asked about in its main worktree whenever that is a checkout, wherever
 the sessions ran, so receipts kept in it count (one `git rev-parse
---show-toplevel` there when no session ran in it); else in the first
-worktree a session ran in.
+--is-inside-work-tree` there when no session ran in it); else in the first
+worktree a session ran in. git that cannot answer there (dubious
+ownership, no answer in time) leaves the clone not judged, a gap: never a
+quiet fall back to another worktree.
 
 Each row of `the work` is the remote's default branch as the clone last
 fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and

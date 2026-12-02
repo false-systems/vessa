@@ -1533,6 +1533,81 @@ fn no_contract_holds_only_for_the_tip_and_sykli_json() {
     assert!(repo["warning"].is_null(), "{repo}");
 }
 
+/// git failing when asked whether the main worktree is a checkout (here
+/// dubious ownership) is a gap: said, exit 4. Before, vessa fell back to a
+/// linked worktree without a word, where receipts kept only in the main
+/// one are not found.
+#[cfg(unix)]
+#[test]
+fn a_main_worktree_git_cannot_ask_is_a_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let main = temp("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git_init(&main);
+    commit_base(&main);
+    let linked = temp("linked");
+    git_in(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "w",
+            linked.to_str().unwrap(),
+        ],
+    );
+    session_in(&given, "linked-only", &linked);
+    let bin = programs(None);
+    // A git that refuses any rev-parse in the main worktree, and is git
+    // everywhere else.
+    std::fs::write(
+        bin.join("main-path"),
+        std::fs::canonicalize(&main).unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(bin.join("git")).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        concat!(
+            "#!/bin/sh\n",
+            "read -r main < \"${0%/*}/main-path\"\n",
+            "if [ \"$PWD\" = \"$main\" ] && [ \"$1\" = rev-parse ]; then\n",
+            "  echo \"fatal: detected dubious ownership in repository at '$PWD'\" >&2\n",
+            "  exit 128\n",
+            "fi\n",
+            "exec /usr/bin/git \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
+            .unwrap();
+    let repo = &snapshot["repos"][0];
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert!(
+        repo["warning"]
+            .as_str()
+            .is_some_and(|why| why.contains("dubious ownership")),
+        "{repo}"
+    );
+    for dir in [state, given, main, linked, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// sykli is asked in the clone's main worktree whenever it is a checkout,
 /// even when the sessions ran only in a linked one: a receipt kept only in
 /// the main worktree's `.sykli/receipts` counts, so a clone's proof does

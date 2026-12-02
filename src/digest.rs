@@ -350,15 +350,20 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // syntax is git's to parse).
     let mut owners: Vec<String> = Vec::new();
     let mut unread_owners: Vec<String> = Vec::new();
-    // Where each clone is asked about, found once.
-    let mut clones: Vec<(WorkClone, PathBuf)> = clones
+    // Where each clone is asked about, found once. A main worktree git
+    // cannot answer for leaves that clone unjudged, said; its owner is
+    // still read from a worktree a session ran in.
+    let mut clones: Vec<(WorkClone, PathBuf, Option<String>)> = clones
         .into_iter()
-        .map(|clone| {
-            let root = clone.root();
-            (clone, root)
+        .map(|clone| match clone.root() {
+            Ok(root) => (clone, root, None),
+            Err(why) => {
+                let root = clone.worktrees[0].clone();
+                (clone, root, Some(why))
+            }
         })
         .collect();
-    let mut roots: Vec<PathBuf> = clones.iter().map(|(_, root)| root.clone()).collect();
+    let mut roots: Vec<PathBuf> = clones.iter().map(|(_, root, _)| root.clone()).collect();
     for root in &roots {
         match origin_url(root).and_then(|url| url.map(|url| github_owner(&url)).transpose()) {
             Ok(Some(Some(owner))) if !owners.contains(&owner) => owners.push(owner),
@@ -374,7 +379,23 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     owners.sort();
     let repos: Vec<RepoState> = clones
         .iter()
-        .map(|(clone, root)| repo_state(&clone.name(), root))
+        .map(|(clone, root, unasked)| match unasked {
+            None => repo_state(&clone.name(), root),
+            Some(why) => RepoState {
+                name: clone.name(),
+                root: root.display().to_string(),
+                remote: None,
+                branch: None,
+                commit: None,
+                proof: "unknown".to_owned(),
+                reason: None,
+                ahead: None,
+                behind: None,
+                warning: Some(format!(
+                    "its main worktree cannot be asked whether it is a checkout: {why}"
+                )),
+            },
+        })
         .collect();
     // The team's open work: one question to GitHub for all owners, the one
     // network use of a collect (Yair, 2026-12-02: vessa shows what
@@ -910,19 +931,30 @@ impl WorkClone {
     /// whenever it is a checkout, so the clone's proof does not depend on
     /// where a session ran (receipts kept in a worktree are found from it);
     /// else the first worktree a session ran in. The main worktree is the
-    /// folder that holds the `.git` that is the common folder, and a
-    /// checkout when git, asked there, names it its top level: the folder a
+    /// folder that holds the `.git` that is the common folder, a checkout
+    /// when git, asked there, says it is inside a work tree: the folder a
     /// bare repository named `.git` sits in is none. One git call per
-    /// clone, made only when no session ran in the main worktree.
-    fn root(&self) -> PathBuf {
-        let main = self.holder().filter(|main| {
-            self.worktrees.iter().any(|root| root.as_path() == *main)
-                || matches!(
-                    git(main, &["rev-parse", "--path-format=absolute", "--show-toplevel"]),
-                    Ok(Some(top)) if Path::new(&top) == *main
-                )
-        });
-        main.map_or_else(|| self.worktrees[0].clone(), Path::to_path_buf)
+    /// clone, made only when no session ran in the main worktree. git that
+    /// cannot answer there is an error, never a quiet fall back to another
+    /// worktree.
+    fn root(&self) -> Result<PathBuf, String> {
+        let fallback = || self.worktrees[0].clone();
+        let Some(main) = self.holder() else {
+            return Ok(fallback());
+        };
+        if self.worktrees.iter().any(|root| root.as_path() == main) {
+            return Ok(main.to_path_buf());
+        }
+        match git(main, &["rev-parse", "--is-inside-work-tree"]) {
+            Ok(Some(inside)) if inside == "true" => Ok(main.to_path_buf()),
+            Ok(Some(inside)) if inside == "false" => Ok(fallback()),
+            Ok(None) => Ok(fallback()),
+            Ok(Some(other)) => Err(format!(
+                "git in {} said {other:?} for whether it is a checkout",
+                main.display()
+            )),
+            Err(why) => Err(why),
+        }
     }
 
     /// The clone's name: the folder that holds its `.git` (the main
