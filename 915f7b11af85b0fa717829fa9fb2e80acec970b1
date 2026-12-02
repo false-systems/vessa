@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "915f7b11af85b0fa717829fa9fb2e80acec970b1",
+  "head": "52e74c42fdbcd85615187d560761cdd2687e6d90",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:785` — A valid `[remote \"origin\"]` header followed by an inline comment causes collection to silently omit that GitHub owner and potentially exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:264` — Splitting `git rev-parse` output into lines misidentifies both paths when the worktree root contains a newline, so collection can skip the actual repository and its GitHub owner."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:376` — An existing snapshot with repositories but no GitHub data can make `digest --no-collect` exit 0 without reporting that GitHub was never read."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:986` — The pipe reads have no deadline after `gh` exits, so a descendant that inherits either pipe can hold the collect lock past the 30-second timeout."
+    },
+    {
+      "level": "look",
+      "text": "`AGENTS.md:35` — The instructions say a missing proposals directory is reported, but `count_files` returns zero when it cannot read the directory."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796175384,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
