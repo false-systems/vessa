@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "2e09fb68f89cd1c18f76877efb0ca4cb90beddc2",
+  "head": "d67fb7ba1074e83ae9bc62980c67aa142224a1fd",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1044 — Forcing `sykli.json` makes a commit governed by `sykli.rs` look like it has no contract and lets `collect` exit 0 even though its proof was never judged."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:903 — Choosing a linked worktree whenever no session ran in the main worktree can hide receipts kept only in the main worktree’s `.sykli/receipts`, so the same clone and commit can report different proofs depending on where a session ran."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1073 — The parser never checks that the returned `commit` matches the requested tip and accepts any verdict string, so a malformed response can produce a proof for the wrong commit or an unsupported verdict with exit 0."
+    },
+    {
+      "level": "look",
+      "text": "README.md:23 — The introduction still promises pointers on every commit made with the hook installed, even when the hook finds no qualifying session."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796212483,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
