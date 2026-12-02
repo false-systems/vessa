@@ -126,8 +126,9 @@ enum Cmd {
     /// GitHub owners (read from each clone's `origin`), its only network
     /// use. Partial (exit 4, said on stderr): a session read only in part
     /// or not placed in time, a source warning, a repository sykli could
-    /// not be asked about (sykli saying why it cannot judge is shown, not a
-    /// gap), proposals that could not be counted, or GitHub not read.
+    /// not be asked about or could not judge (except a commit with no
+    /// contract, shown with sykli's reason), proposals that could not be
+    /// counted, or GitHub not read.
     Collect {
         /// Started by `digest`: says nothing.
         #[arg(long, hide = true)]
