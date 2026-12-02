@@ -109,6 +109,9 @@ pub(crate) struct Now {
     pub pull_requests: Vec<OpenPr>,
     /// True when GitHub had more than vessa asks for ([`SEARCH_LIMIT`]).
     pub more: bool,
+    /// How many open pull requests GitHub counted; none when not read.
+    #[serde(default)]
+    pub total: Option<u64>,
     /// Why GitHub was not read; none when it was.
     pub warning: Option<String>,
 }
@@ -809,12 +812,14 @@ fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
             clean(&pr.title)
         ));
     }
-    let rest = team.pull_requests.len().saturating_sub(NOW_SHOWN);
-    if rest > 0 || team.more {
-        text.push_str(&format!(
-            "  and {}{rest} more\n",
-            if team.more { "at least " } else { "" }
-        ));
+    // The rest, by GitHub's own count when it gave one.
+    let shown = team.pull_requests.len().min(NOW_SHOWN) as u64;
+    let rest = team
+        .total
+        .unwrap_or(team.pull_requests.len() as u64)
+        .saturating_sub(shown);
+    if rest > 0 {
+        text.push_str(&format!("  and {rest} more\n"));
     }
     if let Some(why) = &team.warning {
         text.push_str(&format!("  not all read: {}\n", clean(why)));
@@ -921,6 +926,7 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
         owners: owners.to_vec(),
         pull_requests: Vec::new(),
         more: false,
+        total: None,
         warning: None,
     };
     let mut problems: Vec<String> = unread.to_vec();
@@ -961,17 +967,20 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
             Ok(output) => match search(&output.stdout) {
                 Err(why) => problems.push(why),
                 Ok(read) => {
-                    now.more =
-                        read.total > read.pull_requests.len() as u64 + read.unreadable as u64;
+                    let listed = (read.pull_requests.len() + read.unreadable) as u64;
+                    now.more = read.total > listed;
+                    now.total = Some(read.total);
                     now.pull_requests = read.pull_requests;
-                    if read.incomplete {
-                        problems.push("GitHub said its search results are incomplete".to_owned());
-                    }
-                    if now.pull_requests.is_empty() && read.unreadable == 0 && read.total > 0 {
+                    // A page holds up to 100: fewer than the count allows is
+                    // a list cut short, said, never taken as the whole.
+                    if listed < read.total.min(SEARCH_LIMIT as u64) {
                         problems.push(format!(
-                            "GitHub counted {} open and listed none",
+                            "GitHub counted {} open and listed {listed}",
                             read.total
                         ));
+                    }
+                    if read.incomplete {
+                        problems.push("GitHub said its search results are incomplete".to_owned());
                     }
                     if read.unreadable > 0 {
                         problems.push(format!(
@@ -1458,6 +1467,7 @@ mod tests {
             owners: vec!["acme".into()],
             pull_requests: vec![pr("acme")],
             more: false,
+            total: None,
             warning: None,
         };
         assert!(now_text(&one, as_of).contains("  demo#7  dima"));
@@ -1466,6 +1476,7 @@ mod tests {
             owners: vec!["ac\u{1b}[2Jme".into()],
             pull_requests: vec![],
             more: false,
+            total: None,
             warning: None,
         };
         assert!(!now_text(&odd, as_of).contains('\u{1b}'));
@@ -1473,6 +1484,7 @@ mod tests {
             owners: vec!["acme".into(), "beta".into()],
             pull_requests: vec![pr("acme"), pr("beta")],
             more: false,
+            total: None,
             warning: None,
         };
         let said = now_text(&two, as_of);

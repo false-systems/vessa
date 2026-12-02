@@ -555,15 +555,17 @@ requests of the work's owners as GitHub said at collect time, latest change
 first — how long ago, `repository#number` (`owner/repository#number` when
 more than one owner was asked), author, `draft` when it is one, title — 20
 of them, the rest counted. A collect asks for one page of 100 and waits 30 s;
-GitHub's `total_count` says whether there are more, and its
-`incomplete_results` that the search was cut short, which is a gap.
+GitHub's `total_count` says how many more there are (`and N more`), and
+its `incomplete_results`, or a page listing fewer than the count allows,
+that the list was cut short, which is a gap.
 When gh is missing, fails, does not answer in time, or answers what vessa
 cannot read (every field must be there, none is defaulted), or a clone's
 origin cannot be read for its owner, the digest says so under `now on
 GitHub` and counts it as a gap; it never says none are open unless GitHub
 said so. With `--json`, `now` holds `owners`,
 `pull_requests` (`repository` as `owner/name`, `number`, `author`, `draft`,
-`title`, `updated_at`, `url`), `more` and `warning`. `owners` is empty when
+`title`, `updated_at`, `url`), `more`, `total` (GitHub's count) and
+`warning`. `owners` is empty when
 no repository of the work has its origin on GitHub (then nothing is asked
 and the digest says nothing of it); `now` is null only in a snapshot
 written by a vessa that did not ask, which is a gap.

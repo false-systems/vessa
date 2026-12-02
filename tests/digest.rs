@@ -994,7 +994,46 @@ fn a_count_without_a_list_is_never_none_open() {
     );
     let said = stdout(&out);
     assert!(!said.contains("none open"), "{said}");
-    assert!(said.contains("counted 3 open and listed none"), "{said}");
+    assert!(said.contains("counted 3 open and listed 0"), "{said}");
+    for dir in [state, given, repo, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// GitHub counting more than it listed, on a page that could hold them
+/// all, is a list cut short: said, and the rest counted by GitHub's count.
+#[cfg(unix)]
+#[test]
+fn fewer_listed_than_counted_is_said() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = session_in_a_github_repo(&given, "acme");
+    let item = |number: u64| {
+        serde_json::json!({
+            "user": {"login": "dima"}, "draft": false, "number": number,
+            "repository_url": "https://api.github.com/repos/acme/demo",
+            "title": "Enrol", "updated_at": "2026-12-02T00:00:00Z",
+            "html_url": "https://github.com/acme/demo/pull/7"
+        })
+    };
+    let answer = serde_json::json!({
+        "total_count": 3, "incomplete_results": false, "items": [item(1), item(2)]
+    });
+    let bin = programs(Some(&answer));
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = stdout(&out);
+    assert!(said.contains("counted 3 open and listed 2"), "{said}");
+    assert!(said.contains("and 1 more"), "{said}");
+    assert!(!said.contains("at least"), "{said}");
     for dir in [state, given, repo, bin] {
         std::fs::remove_dir_all(dir).unwrap();
     }

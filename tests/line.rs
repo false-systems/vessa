@@ -248,13 +248,17 @@ fn at_a_terminal(state: &std::path::Path, input: &str) -> String {
     if cfg!(target_os = "macos") {
         command.args(["-q", "/dev/null", vessa, "line", "--input", input]);
     } else {
-        command.args([
-            "-q",
-            "-e",
-            "-c",
-            &format!("'{vessa}' line --input '{input}'"),
-            "/dev/null",
-        ]);
+        // The paths go through the environment, never into the shell text.
+        command
+            .args([
+                "-q",
+                "-e",
+                "-c",
+                "\"$VESSA_BIN\" line --input \"$VESSA_INPUT\"",
+                "/dev/null",
+            ])
+            .env("VESSA_BIN", vessa)
+            .env("VESSA_INPUT", input);
     }
     command
         .env("XDG_STATE_HOME", state)
