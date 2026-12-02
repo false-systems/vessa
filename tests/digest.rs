@@ -1525,12 +1525,22 @@ fn sykli_failing_is_a_gap() {
         // A pass, beside runs sykli could not read: evidence missing.
         &[(
             "sykli-commit-answer",
-            "{\"schema\": \"sykli-commit-status.v1\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": [\"runs/1: permission denied\"]}",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"abcdef1234567890abcdef1234567890abcdef12\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": [\"runs/1: permission denied\"]}",
+        )][..],
+        // An answer for another commit than the tip asked about.
+        &[(
+            "sykli-commit-answer",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"1111111111111111111111111111111111111111\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": []}",
+        )][..],
+        // A verdict sykli does not document.
+        &[(
+            "sykli-commit-answer",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"abcdef1234567890abcdef1234567890abcdef12\", \"verdict\": \"probably\", \"conflict\": null, \"unreadable_runs\": []}",
         )][..],
         // An answer that does not say whether any run was unreadable.
         &[(
             "sykli-commit-answer",
-            "{\"schema\": \"sykli-commit-status.v1\", \"verdict\": \"passed\", \"conflict\": null}",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"abcdef1234567890abcdef1234567890abcdef12\", \"verdict\": \"passed\", \"conflict\": null}",
         )][..],
         // Another schema than asked for.
         &[(

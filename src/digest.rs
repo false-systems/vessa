@@ -1066,8 +1066,20 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
         "sykli-commit-status.v1",
     )? {
         Ok(read) => {
-            let Some(verdict) = read["verdict"].as_str() else {
-                return Err("sykli's answer for the commit has no verdict".to_owned());
+            // An answer for another commit is no answer for this one.
+            if read["commit"].as_str() != Some(commit) {
+                return Err(format!(
+                    "sykli answered for another commit than {}",
+                    commit.chars().take(12).collect::<String>()
+                ));
+            }
+            // Only the verdicts sykli documents; any other is unreadable.
+            let verdict = match read["verdict"].as_str() {
+                Some(verdict @ ("passed" | "failed" | "none" | "pending" | "conflict")) => verdict,
+                Some(other) => {
+                    return Err(format!("sykli's verdict {other:?} is not one vessa knows"))
+                }
+                None => return Err("sykli's answer for the commit has no verdict".to_owned()),
             };
             // Runs of the commit's tree sykli could not read are evidence
             // missing, whatever the verdict says.
