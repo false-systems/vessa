@@ -538,16 +538,30 @@ collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
 status --json` once per repository found, and counts the files in
-`$XDG_STATE_HOME/ohjaa/proposals/`. It uses no network. Exit codes: 0 all
-read; 4 partial, said on stderr: a session read only in part (its
-limitations, as `vessa sessions` names them) or not placed in time, a
-source warning, or a repository no sykli judged; 1 the snapshot could not
-be written.
+`$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh search
+prs --state open` for the GitHub owners of those repositories, read from
+each clone's `origin` in its git config file (no git call more). Exit
+codes: 0 all read; 4 partial, said on stderr: a session read only in part
+(its limitations, as `vessa sessions` names them) or not placed in time, a
+source warning, a repository no sykli judged, or GitHub not read; 1 the
+snapshot could not be written.
+
+`now on GitHub` is what the team is doing, on any machine: the open pull
+requests of the work's owners as GitHub said at collect time, latest change
+first — how long ago, `repository#number`, author, `draft` when it is one,
+title — 20 of them, the rest counted. A collect asks for at most 100. When
+gh is missing, fails or answers what vessa cannot read, the digest says
+`now on GitHub: not read (why)` and counts it as a gap; it never says none
+are open unless GitHub said so. With `--json`, `now` holds `owners`,
+`pull_requests` (`repository` as `owner/name`, `number`, `author`, `draft`,
+`title`, `updated_at`, `url`), `more` and `warning`; it is null when no
+repository of the work has its origin on GitHub.
 
 `digest` shows what happened since the last digest (or the last 24 h the
 first time): one line per session — when, the agent, the folder it worked
-in, its tokens — a day at a time, then by-agent totals, who is live (a
-record within the last 30 minutes), and the gaps said as gaps. A snapshot
+in, its tokens — a day at a time, then by-agent totals, who is live on
+this machine (a record within the last 30 minutes), the team's open work
+(`now on GitHub`, below), and the gaps said as gaps. A snapshot
 older than five minutes is collected first: the digest starts a collect
 and waits at most 10 s, then shows the snapshot it has while the collect
 goes on in the background (a collect over many repositories takes longer

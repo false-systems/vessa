@@ -109,24 +109,28 @@ enum Cmd {
     },
     /// Gather what `vessa digest` reads into one snapshot: the sessions of
     /// the last seven days, with their subagents, usage and last record's
-    /// time, and the sources' warnings; and the work those sessions did,
-    /// as other programs on this machine judge it. No network; one collect
-    /// at a time. Exit codes: 0 all read, 4 partial, 1 the snapshot could
-    /// not be written.
+    /// time, and the sources' warnings; the work those sessions did, as
+    /// other programs on this machine judge it; and the team's open pull
+    /// requests, from one question to GitHub. One collect at a time. Exit
+    /// codes: 0 all read, 4 partial, 1 the snapshot could not be written.
     ///
     /// The work: one `git rev-parse --show-toplevel` per folder the
     /// sessions ran in, one `sykli status --json` per repository found, and
-    /// the count of files in ohjaa's proposals folder. Partial (exit 4,
-    /// said on stderr): a session read only in part or not placed in time,
-    /// a source warning, or a repository no sykli judged.
+    /// the count of files in ohjaa's proposals folder. The team's work: one
+    /// `gh search prs` for the open pull requests of those repositories'
+    /// GitHub owners (read from each clone's `origin`), its only network
+    /// use. Partial (exit 4, said on stderr): a session read only in part
+    /// or not placed in time, a source warning, a repository no sykli
+    /// judged, or GitHub not read.
     Collect {
         /// Started by `digest`: says nothing.
         #[arg(long, hide = true)]
         background: bool,
     },
     /// What happened since the last digest (or `--since`, which moves no
-    /// cursor): one line per session, a day at a time, who is live, and
-    /// the gaps said as gaps. Collects first when the snapshot is old,
+    /// cursor): one line per session, a day at a time, who is live on this
+    /// machine, the team's open pull requests on GitHub, and the gaps said
+    /// as gaps. Collects first when the snapshot is old,
     /// waiting at most 10 s; past that it shows the old snapshot and the
     /// collect goes on in the background. Exit codes: 0 all read, 4
     /// partial or nothing collected.

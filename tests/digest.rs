@@ -667,3 +667,197 @@ fn a_missing_sykli_is_said_not_guessed() {
     std::fs::remove_dir_all(given).unwrap();
     std::fs::remove_dir_all(repo).unwrap();
 }
+
+/// A folder of programs for one test: git, a sykli that says main is
+/// proven, and, when `gh` is given, a gh that keeps its arguments in
+/// `gh-args` and answers with `gh`. Nothing else is on PATH.
+#[cfg(unix)]
+fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
+    let proven = serde_json::json!({
+        "schema": "sykli-branch-status.v1",
+        "base": {"branch": "main", "commit": "0000000000000000000000000000000000000000"},
+        "branches": [{"branch": "main", "current": true, "proof": "proven",
+                      "review": "-", "ahead": 0, "behind": 0}],
+        "warnings": []
+    });
+    let mut scripts = vec![("sykli", format!("#!/bin/sh\necho '{proven}'\n"))];
+    if let Some(answer) = gh {
+        scripts.push((
+            "gh",
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\necho '{answer}'\n",
+                bin.join("gh-args").display()
+            ),
+        ));
+    }
+    for (name, script) in scripts {
+        std::fs::write(bin.join(name), script).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+/// A session with usage, in a fresh git repository whose origin is on
+/// GitHub under `owner`. The repository's folder.
+fn session_in_a_github_repo(given: &std::path::Path, owner: &str) -> PathBuf {
+    let repo = temp("repo-gh");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{owner}/demo.git"),
+        ],
+    ] {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+    }
+    let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
+        .unwrap()
+        .to_rfc3339();
+    let user = serde_json::json!({
+        "type": "user", "uuid": "u-gh", "sessionId": "in-gh", "cwd": repo.display().to_string(),
+        "timestamp": at, "message": {"role": "user", "content": "hi"}
+    });
+    let assistant = serde_json::json!({
+        "type": "assistant", "uuid": "a-gh", "requestId": "r-gh", "sessionId": "in-gh",
+        "timestamp": at,
+        "message": {"id": "m-gh", "role": "assistant", "model": "demo-model",
+                    "content": [{"type": "text", "text": "done"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1}}
+    });
+    std::fs::write(given.join("gh.jsonl"), format!("{user}\n{assistant}\n")).unwrap();
+    repo
+}
+
+/// `vessa` with only `bin` on PATH, as a person's shell runs it.
+fn vessa_with(
+    bin: &std::path::Path,
+    args: &[&str],
+    state: &std::path::Path,
+    input: &str,
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vessa"))
+        .args(args)
+        .arg("--input")
+        .arg(input)
+        .env("XDG_STATE_HOME", state)
+        .env("PATH", bin)
+        .env_remove("HOME")
+        .env_remove("PI_SESSION_ID")
+        .env_remove("CLAUDECODE")
+        .env_remove("CODEX_SESSION_ID")
+        .env_remove("AI_AGENT")
+        .output()
+        .unwrap()
+}
+
+/// The team's open work, as GitHub says it: the open pull requests of the
+/// owners of the work's repositories, asked once per collect, latest
+/// change first. Yair, 2026-12-02: vessa shows what teammates are doing.
+#[cfg(unix)]
+#[test]
+fn now_is_the_teams_open_work_as_github_says_it() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = session_in_a_github_repo(&given, "acme");
+    let answer = serde_json::json!([
+        {"author": {"login": "yair"}, "isDraft": false, "number": 3,
+         "repository": {"name": "demo", "nameWithOwner": "acme/demo"},
+         "title": "Older change", "updatedAt": "2026-12-01T10:00:00Z",
+         "url": "https://github.com/acme/demo/pull/3"},
+        {"author": {"login": "dima"}, "isDraft": true, "number": 7,
+         "repository": {"name": "demo", "nameWithOwner": "acme/demo"},
+         "title": "Let a cluster enrol", "updatedAt": "2026-12-02T00:00:00Z",
+         "url": "https://github.com/acme/demo/pull/7"}
+    ]);
+    let bin = programs(Some(&answer));
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let asked = std::fs::read_to_string(bin.join("gh-args")).unwrap();
+    assert!(asked.starts_with("search prs"), "{asked}");
+    assert!(asked.contains("--owner acme"), "{asked}");
+    assert!(asked.contains("--state open"), "{asked}");
+
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let said = stdout(&out);
+    let dima = said.find("demo#7  dima  draft  Let a cluster enrol");
+    let yair = said.find("demo#3  yair  Older change");
+    assert!(said.contains("now on GitHub"), "{said}");
+    assert!(
+        dima.is_some() && yair.is_some() && dima < yair,
+        "latest change first: {said}"
+    );
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["now"]["owners"], serde_json::json!(["acme"]));
+    assert_eq!(record["now"]["pull_requests"].as_array().unwrap().len(), 2);
+    assert_eq!(record["now"]["pull_requests"][0]["number"], 7);
+    assert_eq!(record["now"]["pull_requests"][0]["draft"], true);
+    for dir in [state, given, repo, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// GitHub not read is a gap, never "nothing open".
+#[cfg(unix)]
+#[test]
+fn github_not_read_is_a_gap_never_nothing_open() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = session_in_a_github_repo(&given, "acme");
+    let bin = programs(None);
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let said = stdout(&out);
+    assert!(said.contains("now on GitHub: not read"), "{said}");
+    assert!(said.contains("GitHub not read (see now)"), "{said}");
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(record["now"]["warning"].is_string(), "{record}");
+    assert_eq!(record["now"]["pull_requests"], serde_json::json!([]));
+    for dir in [state, given, repo, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

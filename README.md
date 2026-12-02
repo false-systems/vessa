@@ -161,7 +161,9 @@ one job and works alone.
   thing it leaves running is a collect a digest started on an old snapshot,
   until that collect ends.
 - It cannot tell which machine a session ran on: nothing it records names
-  a machine, and it does not show what teammates are doing.
+  a machine. What teammates are doing it takes from GitHub, not from their
+  machines: the digest's `now` lists the open pull requests of the work's
+  owners.
 
 ## More
 

@@ -33,8 +33,12 @@ No build dependency on any other repository. At run time `collect` (and a
 `digest` that collects) asks other programs only as programs on PATH: `git
 rev-parse` per session folder and `sykli status --json` per repository, and
 it counts the files in ohjaa's proposals folder; a missing one is said,
-never guessed. No database or daemon. Every
-command works offline, except `share` and `team`: they use the network only
+never guessed. `collect` also asks GitHub once, through `gh search prs`,
+for the open pull requests of the work's GitHub owners: what teammates are
+doing (Yair, 2026-12-02; ohjaa's digest showed it until 2026-11-12).
+GitHub not read is a gap, exit 4, never "none open". No database or
+daemon. Every other command works offline, except `share` and `team`: they
+use the network only
 through git, only while they run, and only to push or fetch
 `refs/vessa/usage/*`. opencode's SQLite store is read with the `sqlite3` command,
 read-only; Vessa takes no SQLite dependency. Tests that make such a store

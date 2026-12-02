@@ -86,7 +86,46 @@ pub(crate) struct Collected {
     /// Decisions waiting for the person: proposals in ohjaa's state.
     #[serde(default)]
     pub waiting: usize,
+    /// The team's open work, as GitHub said at collect time. Absent when no
+    /// repository of the work has its origin on GitHub, and in an older
+    /// snapshot.
+    #[serde(default)]
+    pub now: Option<Now>,
 }
+
+/// The open pull requests of the owners of the work's repositories, as one
+/// `gh search prs` said them: what the team is doing, on any machine.
+/// GitHub not read is said in `warning`, never as nothing open.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub(crate) struct Now {
+    /// The GitHub owners asked, from the repositories' `origin`.
+    pub owners: Vec<String>,
+    /// Latest change first.
+    pub pull_requests: Vec<OpenPr>,
+    /// True when GitHub had more than vessa asks for ([`SEARCH_LIMIT`]).
+    pub more: bool,
+    /// Why GitHub was not read; none when it was.
+    pub warning: Option<String>,
+}
+
+/// One open pull request, as GitHub names it.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub(crate) struct OpenPr {
+    /// `owner/name`.
+    pub repository: String,
+    pub number: u64,
+    pub author: String,
+    pub draft: bool,
+    pub title: String,
+    /// When GitHub last saw it change, RFC 3339.
+    pub updated_at: String,
+    pub url: String,
+}
+
+/// How many open pull requests a collect asks GitHub for.
+const SEARCH_LIMIT: usize = 100;
+/// How many of them a digest lists; the rest are counted.
+const NOW_SHOWN: usize = 20;
 
 /// One repository the work touched, as the digest reports it.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -202,18 +241,44 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // each). A session that cannot be placed in time still names its
     // repository.
     let mut roots: Vec<PathBuf> = Vec::new();
+    // The GitHub owners of those repositories, from each clone's own config
+    // file (the same `rev-parse` names its git folder; no git call more).
+    let mut owners: Vec<String> = Vec::new();
     for cwd in &folders {
-        if let Ok(root) = git(
+        let Ok(said) = git(
             cwd,
-            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
-        ) {
-            if !roots.contains(&root) {
-                roots.push(root);
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
+        ) else {
+            continue;
+        };
+        let said = said.to_string_lossy().into_owned();
+        let mut lines = said.lines();
+        let (Some(root), Some(common)) = (lines.next(), lines.next()) else {
+            continue;
+        };
+        let root = PathBuf::from(root);
+        if roots.contains(&root) {
+            continue;
+        }
+        if let Some(owner) = github_owner(Path::new(common)) {
+            if !owners.contains(&owner) {
+                owners.push(owner);
             }
         }
+        roots.push(root);
     }
     roots.sort();
+    owners.sort();
     let repos: Vec<RepoState> = roots.iter().map(|root| repo_state(root)).collect();
+    // The team's open work: one question to GitHub for all owners, the one
+    // network use of a collect (Yair, 2026-12-02: vessa shows what
+    // teammates are doing, as ohjaa's digest did until 2026-11-12).
+    let team = (!owners.is_empty()).then(|| read_now(&owners));
     // Waiting for the person: proposals in ohjaa's state, counted, nothing
     // else read of them.
     let waiting = state_dir()
@@ -228,6 +293,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         warnings,
         repos,
         waiting,
+        now: team,
     };
     write(
         &dir.join("collected.json"),
@@ -297,6 +363,13 @@ fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSe
                 format!("{unjudged} repositories")
             }
         ));
+    }
+    if collected
+        .now
+        .as_ref()
+        .is_some_and(|now| now.warning.is_some())
+    {
+        said.push("GitHub not read (see now)".to_owned());
     }
     said.join("; ")
 }
@@ -441,10 +514,14 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     if !live.is_empty() {
         let agents: Vec<&str> = live.iter().map(|s| s.agent.as_str()).collect();
         text.push_str(&format!(
-            "\nlive now: {} ({})\n",
+            "\nlive on this machine: {} ({})\n",
             crate::render::many(live.len(), "session"),
             agents.join(", ")
         ));
+    }
+    // The team's open work, on any machine, as GitHub said at collect time.
+    if let Some(team) = &collected.now {
+        text.push_str(&now_text(team, as_of));
     }
     // The work: the repositories the sessions ran in, each judged by sykli.
     // Said whatever the snapshot holds, however old — a collect refreshes it.
@@ -502,6 +579,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         "unplaced": collected.unplaced,
         "repos": collected.repos,
         "waiting": collected.waiting,
+        "now": collected.now,
     });
     if json {
         println!("{}", serde_json::to_string_pretty(&record)?);
@@ -628,6 +706,172 @@ fn repo_state(root: &Path) -> RepoState {
     state
 }
 
+/// The digest's `now` section: the open pull requests, latest change first,
+/// [`NOW_SHOWN`] of them and the rest counted; or why GitHub was not read.
+fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
+    let clean = crate::render::for_terminal;
+    if let Some(why) = &team.warning {
+        if team.pull_requests.is_empty() {
+            return format!("\nnow on GitHub: not read ({})\n", clean(why));
+        }
+    }
+    let mut text = format!(
+        "\nnow on GitHub (open pull requests of {}, latest change first)\n",
+        team.owners.join(", ")
+    );
+    if team.pull_requests.is_empty() {
+        text.push_str("  none open\n");
+    }
+    for pr in team.pull_requests.iter().take(NOW_SHOWN) {
+        let ago = parse(&pr.updated_at).map_or_else(|| "?".to_owned(), |at| age(as_of - at));
+        let name = pr.repository.rsplit('/').next().unwrap_or(&pr.repository);
+        text.push_str(&format!(
+            "  {ago:>4}  {}#{}  {}  {}{}\n",
+            clean(name),
+            pr.number,
+            clean(&pr.author),
+            if pr.draft { "draft  " } else { "" },
+            clean(&pr.title)
+        ));
+    }
+    let rest = team.pull_requests.len().saturating_sub(NOW_SHOWN);
+    if rest > 0 || team.more {
+        text.push_str(&format!(
+            "  and {}{rest} more\n",
+            if team.more { "at least " } else { "" }
+        ));
+    }
+    if let Some(why) = &team.warning {
+        text.push_str(&format!("  not all read: {}\n", clean(why)));
+    }
+    text
+}
+
+/// A short age: minutes, hours or days.
+fn age(delta: chrono::TimeDelta) -> String {
+    let minutes = delta.num_minutes().max(0);
+    match minutes {
+        m if m < 60 => format!("{m}m"),
+        m if m < 48 * 60 => format!("{}h", m / 60),
+        m => format!("{}d", m / (24 * 60)),
+    }
+}
+
+/// The GitHub owner of a clone's `origin`, read from its git config file
+/// in `common` (the clone's git folder): `https://github.com/OWNER/…`,
+/// `git@github.com:OWNER/…` or `ssh://git@github.com/OWNER/…`. None for
+/// any other host, or no origin.
+fn github_owner(common: &Path) -> Option<String> {
+    let config = std::fs::read_to_string(common.join("config")).ok()?;
+    let mut in_origin = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+            continue;
+        }
+        let Some(url) = line
+            .strip_prefix("url")
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix('='))
+            .filter(|_| in_origin)
+        else {
+            continue;
+        };
+        let url = url.trim();
+        let path = url
+            .strip_prefix("https://github.com/")
+            .or_else(|| url.strip_prefix("git@github.com:"))
+            .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+        return path
+            .split('/')
+            .next()
+            .filter(|owner| !owner.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+/// The owners' open pull requests, latest change first, from one `gh
+/// search prs`. gh absent, failing, or answering what vessa cannot read is
+/// the warning — never an empty list said as none open.
+fn read_now(owners: &[String]) -> Now {
+    let mut now = Now {
+        owners: owners.to_vec(),
+        pull_requests: Vec::new(),
+        more: false,
+        warning: None,
+    };
+    let limit = SEARCH_LIMIT.to_string();
+    let mut command = std::process::Command::new("gh");
+    command.args([
+        "search",
+        "prs",
+        "--state",
+        "open",
+        "--sort",
+        "updated",
+        "--order",
+        "desc",
+        "--limit",
+        &limit,
+        "--json",
+        "repository,number,author,isDraft,title,updatedAt,url",
+    ]);
+    for owner in owners {
+        command.args(["--owner", owner]);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => {
+            now.warning = Some(format!("gh cannot run: {error}"));
+            return now;
+        }
+    };
+    if !output.status.success() {
+        let why = String::from_utf8_lossy(&output.stderr);
+        now.warning = Some(format!(
+            "gh search prs exited {}: {}",
+            output.status.code().unwrap_or(-1),
+            why.lines().next().unwrap_or("").trim()
+        ));
+        return now;
+    }
+    let read: Vec<serde_json::Value> = match serde_json::from_slice(&output.stdout) {
+        Ok(read) => read,
+        Err(error) => {
+            now.warning = Some(format!("gh's answer is not a JSON list: {error}"));
+            return now;
+        }
+    };
+    now.more = read.len() >= SEARCH_LIMIT;
+    for item in &read {
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+        let (Some(repository), Some(number), Some(updated_at), Some(url)) = (
+            text(&item["repository"]["nameWithOwner"]),
+            item["number"].as_u64(),
+            text(&item["updatedAt"]),
+            text(&item["url"]),
+        ) else {
+            now.warning = Some("gh named a pull request vessa cannot read".to_owned());
+            continue;
+        };
+        now.pull_requests.push(OpenPr {
+            repository,
+            number,
+            author: text(&item["author"]["login"]).unwrap_or_else(|| "unknown".to_owned()),
+            draft: item["isDraft"].as_bool().unwrap_or(false),
+            title: text(&item["title"]).unwrap_or_default(),
+            updated_at,
+            url,
+        });
+    }
+    // GitHub's order, made sure: RFC 3339 in UTC sorts as time.
+    now.pull_requests
+        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    now
+}
+
 /// Every regular file under `dir`, recursively: the count of what waits.
 fn count_files(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -749,5 +993,39 @@ impl Drop for Lock {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> PathBuf {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("vessa-owner-{}-{call}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config"), text).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_owner_is_read_from_origin_on_github_only() {
+        for (url, owner) in [
+            ("https://github.com/acme/demo.git", Some("acme")),
+            ("git@github.com:acme/demo.git", Some("acme")),
+            ("ssh://git@github.com/acme/demo", Some("acme")),
+            ("https://gitlab.com/acme/demo.git", None),
+        ] {
+            let dir = config(&format!(
+                "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://github.com/other/demo.git\n[remote \"origin\"]\n\turl = {url}\n"
+            ));
+            assert_eq!(github_owner(&dir).as_deref(), owner, "{url}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // No origin: no owner, whatever other remotes say.
+        let dir = config("[remote \"upstream\"]\n\turl = https://github.com/other/demo.git\n");
+        assert_eq!(github_owner(&dir), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
