@@ -1035,7 +1035,14 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
     // reason it cannot give one (exit 2, said on stderr).
     match sykli(
         root,
-        &["status", "--commit", commit, "--json"],
+        &[
+            "status",
+            "--commit",
+            commit,
+            "--contract",
+            "sykli.json",
+            "--json",
+        ],
         "sykli-commit-status.v1",
     )? {
         Ok(read) => {

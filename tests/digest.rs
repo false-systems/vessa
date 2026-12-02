@@ -1251,7 +1251,9 @@ fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
     ]);
     assert_eq!(code, Some(0), "{stderr}");
     assert!(
-        said.contains(&format!("status --commit {BASE} --json")),
+        said.contains(&format!(
+            "status --commit {BASE} --contract sykli.json --json"
+        )),
         "{said}"
     );
     assert_eq!(repo["proof"], "failed", "{repo}");

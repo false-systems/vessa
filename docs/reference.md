@@ -532,8 +532,10 @@ first worktree a session ran in.
 Each row of `the work` is the remote's default branch as the clone last
 fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and
 the proof of the commit it points to: `sykli status --json` names the
-branch and its commit, and `sykli status --commit <commit> --json` judges
-that commit (`proven`, `failed`, `none`, `pending` or `conflict`). It is
+branch and its commit, and `sykli status --commit <commit> --contract
+sykli.json --json` judges that commit (`proven`, `failed`, `none`,
+`pending` or `conflict`) by the `sykli.json` the commit itself carries,
+whatever the worktree sykli runs in holds. It is
 not this clone's own branch of that name, which may be far behind. Nothing
 is fetched: a clone not fetched lately shows an older commit. Where the
 commit carries no contract, which sykli says with exit 2 as `commit <hex>
