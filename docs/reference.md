@@ -58,7 +58,7 @@ Contents:
 | `vessa line` | What happened, for a person at a terminal's opening: the agent sessions started today (UTC) and their usage, one line. See [The terminal line](#the-terminal-line). |
 | `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings; their repositories, judged by `git` and `sykli`; the proposals waiting in ohjaa; and the open pull requests of the repositories' GitHub owners, asked of GitHub through `gh`. |
 | `vessa digest` | What happened since the last digest (`--since` asks instead), from that snapshot: a line per session, who is live, gaps said as gaps. See [The digest](#the-digest). |
-| `vessa share` | Shares your usage in this repository with its team: one record of numbers, committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
+| `vessa share` | Shares your usage in this repository with its team: one record (your git name and email; per session its id, times, branch, provider and model names, token counts and limitation kinds), committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
 | `vessa team` | What the team shared: each person's latest share, and a team total. `--by agent\|model\|week\|branch`, `--no-fetch`, `--remote`. |
 
 Every command accepts these options:
