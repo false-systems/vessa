@@ -896,3 +896,27 @@ fn a_snapshot_that_never_asked_github_is_a_gap() {
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
+
+/// No git to ask is a gap: the work's repositories, and so their owners,
+/// are unknown, never none.
+#[cfg(unix)]
+#[test]
+fn no_git_to_ask_is_a_gap() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = session_in_a_github_repo(&given, "acme");
+    let empty = temp("no-programs");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = vessa_with(&empty, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("git cannot run"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for dir in [state, given, repo, empty] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

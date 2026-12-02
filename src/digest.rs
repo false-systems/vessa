@@ -84,6 +84,10 @@ pub(crate) struct Collected {
     /// of this machine. Absent in an older snapshot: none known then.
     #[serde(default)]
     pub repos: Vec<RepoState>,
+    /// Why the work's repositories could not be found (git could not run
+    /// or answer): then they, and their owners, are unknown, never none.
+    #[serde(default)]
+    pub work_unread: Option<String>,
     /// Decisions waiting for the person: proposals in ohjaa's state.
     #[serde(default)]
     pub waiting: usize,
@@ -242,13 +246,22 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // each). A session that cannot be placed in time still names its
     // repository.
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut work_unread = None;
     for cwd in &folders {
-        if let Ok(root) = git(
+        // A folder that is gone or in no repository names none; git that
+        // cannot run or answer leaves the work unknown, and is said.
+        if !cwd.is_dir() {
+            continue;
+        }
+        match git(
             cwd,
             &["rev-parse", "--path-format=absolute", "--show-toplevel"],
         ) {
-            if !roots.contains(&root) {
-                roots.push(root);
+            Ok(Some(root)) if !roots.contains(&root) => roots.push(root),
+            Ok(_) => {}
+            Err(why) => {
+                work_unread = Some(why);
+                break;
             }
         }
     }
@@ -287,6 +300,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         unplaced,
         warnings,
         repos,
+        work_unread,
         waiting,
         now: team,
     };
@@ -338,6 +352,9 @@ fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSe
         of_sessions.push(many(collected.warnings.len(), "source warning"));
     }
     let mut said = Vec::new();
+    if let Some(why) = &collected.work_unread {
+        said.push(format!("the work unknown: {why}"));
+    }
     if !of_sessions.is_empty() {
         said.push(format!(
             "{} (vessa sessions says more)",
@@ -524,6 +541,12 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     }
     // The work: the repositories the sessions ran in, each judged by sykli.
     // Said whatever the snapshot holds, however old — a collect refreshes it.
+    if let Some(why) = &collected.work_unread {
+        text.push_str(&format!(
+            "\nthe work: unknown ({})\n",
+            crate::render::for_terminal(why)
+        ));
+    }
     if !collected.repos.is_empty() {
         text.push_str("\nthe work\n");
         for repo in &collected.repos {
@@ -577,6 +600,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         "warnings": collected.warnings,
         "unplaced": collected.unplaced,
         "repos": collected.repos,
+        "work_unread": collected.work_unread,
         "waiting": collected.waiting,
         "now": collected.now,
     });
@@ -631,18 +655,14 @@ fn parse(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 /// One git answer, run in `cwd`: its stdout, trimmed. `git` is how a
 /// repository is found and named; vessa itself reads nothing of it beyond
 /// the root.
-fn git(cwd: &Path, args: &[&str]) -> Result<PathBuf, String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| format!("git cannot run: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("git {:?} failed in {}", args, cwd.display()));
-    }
-    Ok(PathBuf::from(
-        String::from_utf8_lossy(&output.stdout).trim(),
-    ))
+fn git(cwd: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> {
+    let mut command = std::process::Command::new("git");
+    command.args(args).current_dir(cwd);
+    let output = output_within(command, PROGRAM_WAITS)?;
+    Ok(output
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())))
 }
 
 /// What this machine's sykli says of the repository at `root`: its default
@@ -653,10 +673,9 @@ fn repo_state(root: &Path) -> RepoState {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string());
-    let said = std::process::Command::new("sykli")
-        .args(["status", "--json"])
-        .current_dir(root)
-        .output();
+    let mut sykli = std::process::Command::new("sykli");
+    sykli.args(["status", "--json"]).current_dir(root);
+    let said = output_within(sykli, PROGRAM_WAITS);
     let mut state = RepoState {
         name,
         root: root.display().to_string(),
@@ -667,8 +686,8 @@ fn repo_state(root: &Path) -> RepoState {
     };
     let output = match said {
         Ok(output) => output,
-        Err(error) => {
-            state.warning = Some(format!("sykli cannot run: {error}"));
+        Err(why) => {
+            state.warning = Some(why);
             return state;
         }
     };
@@ -767,11 +786,11 @@ fn age(delta: chrono::TimeDelta) -> String {
 /// The URL of the clone's `origin` at `root`, as `git config` reads it;
 /// `None` when it has none. Any other failure is an error, said.
 fn origin_url(root: &Path) -> Result<Option<String>, String> {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .args(["config", "--get", "remote.origin.url"])
-        .current_dir(root)
-        .output()
-        .map_err(|error| format!("git cannot run: {error}"))?;
+        .current_dir(root);
+    let output = output_within(command, PROGRAM_WAITS)?;
     match output.status.code() {
         Some(0) => Ok(Some(
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -795,8 +814,17 @@ fn origin_url(root: &Path) -> Result<Option<String>, String> {
 /// for another host; an error for a github.com URL vessa cannot read, so
 /// an owner is never dropped unsaid.
 fn github_owner(url: &str) -> Result<Option<String>, String> {
-    let path = url
-        .strip_prefix("https://github.com/")
+    // `https://[user[:token]@]github.com/…`: what is before `@` is read
+    // past, and no message repeats the URL, which may hold a token.
+    let https = url.strip_prefix("https://").map(|rest| {
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        match rest[..host_end].rfind('@') {
+            Some(at) => &rest[at + 1..],
+            None => rest,
+        }
+    });
+    let path = https
+        .and_then(|rest| rest.strip_prefix("github.com/"))
         .or_else(|| url.strip_prefix("git@github.com:"))
         .or_else(|| url.strip_prefix("ssh://git@github.com/"));
     match path {
@@ -805,14 +833,18 @@ fn github_owner(url: &str) -> Result<Option<String>, String> {
             .next()
             .filter(|owner| !owner.is_empty())
             .map(|owner| Some(owner.to_owned()))
-            .ok_or_else(|| format!("no owner in {url}")),
-        None if url.contains("github.com") => Err(format!("{url} is not a GitHub URL vessa reads")),
+            .ok_or_else(|| "its origin on github.com names no owner".to_owned()),
+        None if url.contains("github.com") => {
+            Err("its origin is on github.com in a form vessa does not read".to_owned())
+        }
         None => Ok(None),
     }
 }
 
 /// How long a collect waits for GitHub's answer.
 const GH_WAITS: Duration = Duration::from_secs(30);
+/// How long a collect waits for one git or sykli answer on this machine.
+const PROGRAM_WAITS: Duration = Duration::from_secs(30);
 
 /// The owners' open pull requests, latest change first, from one `gh
 /// search prs`; `unread` names the clones whose owner could not be read.
@@ -827,7 +859,9 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
     };
     let mut problems: Vec<String> = unread.to_vec();
     if !owners.is_empty() {
-        let limit = SEARCH_LIMIT.to_string();
+        // One more than is kept: GitHub having more is then known, not
+        // guessed from a full page.
+        let limit = (SEARCH_LIMIT + 1).to_string();
         let mut command = std::process::Command::new("gh");
         command.args([
             "search",
@@ -858,8 +892,9 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
             }
             Ok(output) => match pull_requests(&output.stdout) {
                 Err(why) => problems.push(why),
-                Ok((read, unreadable)) => {
-                    now.more = read.len() + unreadable >= SEARCH_LIMIT;
+                Ok((mut read, unreadable)) => {
+                    now.more = read.len() + unreadable > SEARCH_LIMIT;
+                    read.truncate(SEARCH_LIMIT);
                     now.pull_requests = read;
                     if unreadable > 0 {
                         problems.push(format!(
@@ -893,7 +928,10 @@ fn pull_requests(answer: &[u8]) -> Result<(Vec<OpenPr>, usize), String> {
             text(&item["author"]["login"]),
             item["isDraft"].as_bool(),
             text(&item["title"]),
-            text(&item["updatedAt"]),
+            item["updatedAt"]
+                .as_str()
+                .and_then(parse)
+                .map(|at| at.to_rfc3339()),
             text(&item["url"]),
         ) {
             (
@@ -1141,6 +1179,15 @@ mod tests {
         for url in ["https://www.github.com/acme/demo", "https://github.com/"] {
             assert!(github_owner(url).is_err(), "{url}");
         }
+        // A token in the URL is read past and never repeated.
+        assert_eq!(
+            github_owner("https://x-access-token:SECRET@github.com/acme/demo.git")
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        let why = github_owner("https://user:SECRET@www.github.com/acme/demo").unwrap_err();
+        assert!(!why.contains("SECRET") && !why.contains("user"), "{why}");
     }
 
     /// git reads its own config: a quoted URL and comments, which a parser
@@ -1199,6 +1246,21 @@ mod tests {
         odd["isDraft"] = serde_json::json!("yes");
         let (_, problems) = pull_requests(&serde_json::to_vec(&[&odd]).unwrap()).unwrap();
         assert_eq!(problems, 1);
+        // A time that is not RFC 3339 is unreadable; one in another offset
+        // is read as UTC, so the order is the time's.
+        let mut undated = whole.clone();
+        undated["updatedAt"] = serde_json::json!("yesterday");
+        let (_, problems) = pull_requests(&serde_json::to_vec(&[&undated]).unwrap()).unwrap();
+        assert_eq!(problems, 1);
+        let mut later = whole.clone();
+        later["number"] = serde_json::json!(8);
+        later["updatedAt"] = serde_json::json!("2026-12-02T01:30:00+02:00");
+        let mut earlier = whole.clone();
+        earlier["updatedAt"] = serde_json::json!("2026-12-01T23:00:00Z");
+        let (read, _) = pull_requests(&serde_json::to_vec(&[&earlier, &later]).unwrap()).unwrap();
+        // 01:30+02:00 is 23:30 UTC the day before: after 23:00.
+        assert_eq!(read[0].number, 8);
+        assert_eq!(read[0].updated_at, "2026-12-01T23:30:00+00:00");
         assert!(pull_requests(b"{}").is_err(), "not a list");
     }
 

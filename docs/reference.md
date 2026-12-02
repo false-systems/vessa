@@ -542,7 +542,9 @@ status --json` once per repository found, and counts the files in
 prs --state open` for the GitHub owners of those repositories, read from
 each clone's `origin` by `git config --get remote.origin.url` (one per
 repository). Exit
-codes: 0 all read; 4 partial, said on stderr: a session read only in part
+codes: 0 all read; Every program it asks gets 30 s; one that does not answer
+in time is stopped and said. git that cannot run leaves the work, and so
+its owners, unknown (`the work: unknown (why)`), a gap. 4 partial, said on stderr: a session read only in part
 (its limitations, as `vessa sessions` names them) or not placed in time, a
 source warning, a repository no sykli judged, or GitHub not read; 1 the
 snapshot could not be written.
