@@ -19,13 +19,13 @@ when, to the minute. Never message text, a path, a user or machine name. It
 never stops a commit: on any error it adds nothing, says so on stderr and
 exits 0. `messages --commit` lists the words, on this machine only.
 
-`share` writes numbers only: never what anyone wrote, a path or the
-machine's name. It adds, under the repository's own `refs/vessa/usage/`,
+`share` never writes what anyone wrote, a path or the machine's name.
+It adds, under the repository's own `refs/vessa/usage/`,
 the person's sessions of the repository that are new or changed: those
 recorded inside the clone's worktrees, or whose structured tool calls name
 a file in them (never free text; those paths stay on the machine), with
-their token counts, times, agent, model and branch names and the person's
-git name and email. A share never rewrites an earlier one; the ref's
+their session ids, token counts, times, agent, provider, model and branch
+names, and the person's git name and email. A share never rewrites an earlier one; the ref's
 history is the record. `team` reads only what was shared, never anyone's
 session files.
 

@@ -304,7 +304,7 @@ fn share_selects_the_sessions_recorded_inside_this_clone_and_its_worktrees() {
 }
 
 #[test]
-fn the_record_holds_numbers_only() {
+fn the_record_holds_no_words_paths_or_machine_name() {
     let world = World::new("privacy");
     let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
     let cwd = alice.join("src").join("hidden");

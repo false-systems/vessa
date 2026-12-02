@@ -114,13 +114,16 @@ means the command failed.
 
 A team sees what its agents used through the project's own git repository,
 with no server: whoever can push to it is the team. In a clone, `vessa share`
-adds the numbers of your sessions in that repository (token counts and
-times, never rewriting an earlier share) and pushes them; `vessa team`
-fetches everyone's and adds them up. What anyone wrote, paths and the
-machine's name are never shared.
+adds a record of your sessions in that repository and pushes it, never
+rewriting an earlier share; `vessa team` fetches everyone's and adds them
+up. A record holds your git `user.name` and `user.email`, and for each
+session the agent and its own session id, start and end times, the git
+branch, its subagents' ids, token counts by provider and model, and its
+limitations by kind. What anyone wrote, file paths and the machine's name
+are never in it.
 
 ```sh
-vessa share   # your sessions in this repository, as numbers, pushed
+vessa share   # a record of your sessions in this repository, pushed
 vessa team    # each person's latest share, and the team total
 ```
 

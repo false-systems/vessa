@@ -1116,8 +1116,12 @@ Neither appears without `--commit`.
 
 A repository's team is whoever can push to it. `vessa share` adds each
 person's usage to that repository, under git refs of its own, and
-`vessa team` reads what everyone shared. There is no server. Only numbers
-are shared: nothing anyone wrote, no path and no machine name.
+`vessa team` reads what everyone shared. There is no server. A share
+holds the person's git name and email, and for each session its agent,
+the agent's session id, times, git branch, subagent ids, provider and
+model names, token counts and limitations by kind (see [The
+record](#the-record)). It holds nothing anyone wrote, no path and no
+machine name.
 
 ```sh
 vessa share --dry-run   # what would be shared, and nothing else
