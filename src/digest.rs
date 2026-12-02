@@ -6,9 +6,12 @@
 //! one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
 //! (`vessa-collected.v1`), under `collect.lock`, one collect at a time: the
 //! sessions of the last seven days, each with its subagents, its usage and
-//! the last time a record names, and the sources' warnings. It reads
-//! nothing else — no git, no network, no other tool's state — so what it
-//! gathers is what every vessa command reads.
+//! the last time a record names, and the sources' warnings. Beyond the
+//! session folders every vessa command reads, it asks other programs for
+//! the work: one `git rev-parse --show-toplevel` per folder those sessions
+//! ran in, one `sykli status --json` per repository found, and it counts
+//! the files in ohjaa's proposals folder. No network; a program that is
+//! missing or answers what vessa cannot read is said, never guessed.
 //!
 //! `digest` shows what happened since the last digest (or `--since`, which
 //! moves no cursor), from that snapshot: one line per session, a day at a

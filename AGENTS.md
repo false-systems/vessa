@@ -29,7 +29,11 @@ git name and email. A share never rewrites an earlier one; the ref's
 history is the record. `team` reads only what was shared, never anyone's
 session files.
 
-No runtime dependency on any other repository. No database or daemon. Every
+No build dependency on any other repository. At run time `collect` (and a
+`digest` that collects) asks other programs only as programs on PATH: `git
+rev-parse` per session folder and `sykli status --json` per repository, and
+it counts the files in ohjaa's proposals folder; a missing one is said,
+never guessed. No database or daemon. Every
 command works offline, except `share` and `team`: they use the network only
 through git, only while they run, and only to push or fetch
 `refs/vessa/usage/*`. opencode's SQLite store is read with the `sqlite3` command,

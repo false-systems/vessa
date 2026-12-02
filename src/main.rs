@@ -96,11 +96,12 @@ enum Cmd {
     },
     /// Render Claude Code's native status-line JSON from stdin.
     ClaudeStatusline,
-    /// What happened, for the person at a terminal's opening: today's agent
-    /// sessions and their usage, one line, from this machine's session
-    /// folders. Prints only at a terminal with no agent session running,
-    /// once a day or when it changes; gaps are said, never an all-clear.
-    /// Reads no git and no network, starts nothing, always exits 0.
+    /// What happened, for the person at a terminal's opening: the agent
+    /// sessions started today (UTC) and their usage, one line, from this
+    /// machine's session folders. Prints only at a terminal that is not an
+    /// agent's own shell, once a day or when it changes; gaps are said,
+    /// never an all-clear. Reads no git and no network, starts nothing,
+    /// always exits 0.
     Line {
         /// Print now, whatever the cursor and stdout say; counts as shown.
         #[arg(long)]
@@ -108,9 +109,16 @@ enum Cmd {
     },
     /// Gather what `vessa digest` reads into one snapshot: the sessions of
     /// the last seven days, with their subagents, usage and last record's
-    /// time, and the sources' warnings. No git, no network; one collect at
-    /// a time. Exit codes: 0 all read, 4 partial, 1 the snapshot could not
-    /// be written.
+    /// time, and the sources' warnings; and the work those sessions did,
+    /// as other programs on this machine judge it. No network; one collect
+    /// at a time. Exit codes: 0 all read, 4 partial, 1 the snapshot could
+    /// not be written.
+    ///
+    /// The work: one `git rev-parse --show-toplevel` per folder the
+    /// sessions ran in, one `sykli status --json` per repository found, and
+    /// the count of files in ohjaa's proposals folder. Partial (exit 4,
+    /// said on stderr): a session read only in part or not placed in time,
+    /// a source warning, or a repository no sykli judged.
     Collect {
         /// Started by `digest`: says nothing.
         #[arg(long, hide = true)]
@@ -119,8 +127,9 @@ enum Cmd {
     /// What happened since the last digest (or `--since`, which moves no
     /// cursor): one line per session, a day at a time, who is live, and
     /// the gaps said as gaps. Collects first when the snapshot is old,
-    /// waiting at most 10 s. Exit codes: 0 all read, 4 partial or nothing
-    /// collected.
+    /// waiting at most 10 s; past that it shows the old snapshot and the
+    /// collect goes on in the background. Exit codes: 0 all read, 4
+    /// partial or nothing collected.
     Digest {
         /// Show everything since then instead (`7d`, `24h`, a date or an
         /// RFC 3339 time); the cursor does not move.

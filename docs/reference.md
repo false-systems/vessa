@@ -51,8 +51,8 @@ Contents:
 | `vessa claude-statusline` | Renders Claude Code's status-line JSON from stdin. |
 | `vessa backup` | Copies every kept imported receipt into a directory of your choosing, with a manifest. Restore by importing again. |
 | `vessa import` | Keeps a usage receipt from elsewhere (`agent-usage.v1`, exactly as `vessa receipt` writes it) in vessa's own state, one per session, so `usage` and `stats` count sessions that ran on another machine. Strict: only that schema, no money. |
-| `vessa line` | What happened, for a person at a terminal's opening: today's agent sessions and their usage, one line. See [The terminal line](#the-terminal-line). |
-| `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings. |
+| `vessa line` | What happened, for a person at a terminal's opening: the agent sessions started today (UTC) and their usage, one line. See [The terminal line](#the-terminal-line). |
+| `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings; and their repositories, judged by `git` and `sykli`. |
 | `vessa digest` | What happened since the last digest (`--since` asks instead), from that snapshot: a line per session, who is live, gaps said as gaps. See [The digest](#the-digest). |
 | `vessa share` | Shares your usage in this repository with its team: one record of numbers, committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
 | `vessa team` | What the team shared: each person's latest share, and a team total. `--by agent\|model\|week\|branch`, `--no-fetch`, `--remote`. |
@@ -474,6 +474,10 @@ vessa line --always     # print it now, whatever the cursor says
 vessa line --json       # the vessa-line.v1 record, and nothing is kept
 ```
 
+"Today" is the UTC day, and a session counts on the day it started: one
+started yesterday and still working today is not in today's line (`vessa
+stats --period day` counts usage by the day it was recorded).
+
 The human view ohjaa once kept (its `line`, `digest` and `collect`) moved
 here with ohjaa's 0.9.0 cut; this is its first piece, built only from what
 vessa owns: the sessions the agents left on this machine and the usage they
@@ -485,8 +489,9 @@ A line is for a person. It prints only when stdout is a terminal and no
 agent session's marker is in the environment (an agent's shell reads
 `~/.zshrc` too), once a day or when what it says changes. `--always` prints
 now, whatever the cursor and stdout say, and counts as shown; an agent's
-shell never sees it, either way. A line always exits 0: a terminal that
-cannot say what happened still opens.
+shell never sees it, either way: in an agent's shell `line` prints
+nothing, `--json` included, and exits 0. A line always exits 0: a
+terminal that cannot say what happened still opens.
 
 What could not be read is part of the line (`; not all read: 1 source
 warning`), said as that, never an all-clear over a gap. A day with no
@@ -506,11 +511,12 @@ command -v vessa >/dev/null && vessa line
 
 ## The digest
 
-The digest also names the work: the repositories the sessions ran in,
-each judged by this machine's sykli (`the work` section — name, main's proof,
-ahead/behind), and counts what waits for the person (`waiting for you: 3
-proposals in ohjaa`). The repositories come from where the sessions ran:
-their working directories, resolved to their git roots at collect time. A
+The digest also names the work: the repositories the snapshot's sessions
+ran in, each judged by this machine's sykli (`the work` section — name,
+main's proof, ahead/behind), and counts what waits for the person (`waiting
+for you: 3 proposals in ohjaa`). The repositories come from where the last
+seven days' sessions ran: their working directories, resolved to their git
+roots at collect time. A
 sykli that cannot run, or answers what vessa cannot read, is said as that,
 never guessed. The line carries what waits too: a fresh snapshot appends
 `· 3 waiting for you (vessa digest)` to the terminal line, so the terminal
@@ -529,9 +535,14 @@ subagents, its summed usage (an entry lacking a category makes the
 category unknown, never zero) and the last time a record names, plus the
 sources' warnings and how many sessions no record places in time. One
 collect runs at a time, under `collect.lock`; a lock whose holder died is
-taken over. It reads the same folders every command reads and nothing
-else — no git, no network. Exit codes: 0 all read, 4 partial or sessions
-unplaced, 1 the snapshot could not be written.
+taken over. Besides the folders every command reads, it runs `git
+rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
+status --json` once per repository found, and counts the files in
+`$XDG_STATE_HOME/ohjaa/proposals/`. It uses no network. Exit codes: 0 all
+read; 4 partial, said on stderr: a session read only in part (its
+limitations, as `vessa sessions` names them) or not placed in time, a
+source warning, or a repository no sykli judged; 1 the snapshot could not
+be written.
 
 `digest` shows what happened since the last digest (or the last 24 h the
 first time): one line per session — when, the agent, the folder it worked
@@ -539,10 +550,15 @@ in, its tokens — a day at a time, then by-agent totals, who is live (a
 record within the last 30 minutes), and the gaps said as gaps. A snapshot
 older than five minutes is collected first: the digest starts a collect
 and waits at most 10 s, then shows the snapshot it has while the collect
-goes on. The cursor (`vessa/digest.json`, `vessa-digest-cursor.v1`) moves
-only when a person at a terminal catches up — `--since` answers a
-question, and an agent's shell moves nothing. Exit codes: 0 all read, 4
-partial or nothing collected yet.
+goes on in the background (a collect over many repositories takes longer
+than that, so the digest then shows the older snapshot). The cursor
+(`vessa/digest.json`, `vessa-digest-cursor.v1`) moves only when a person
+at a terminal catches up — `--since` answers a question, and an agent's
+shell moves nothing. Exit codes: 0 all read; 4 partial — what collect
+counts as partial, with the sessions read only in part taken from the
+digest's window — or nothing collected yet. `not all read:` says each gap
+and where to look: `vessa sessions` for the sessions, the work section for
+the repositories.
 
 ## Usage export
 

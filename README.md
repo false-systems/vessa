@@ -46,9 +46,10 @@ the result is partial, names each limitation and exits with code 4.
 
 ## Install
 
-vessa runs on macOS, Linux and Windows. On Windows its whole test suite
-passes, but it does not yet find the agents' folders by itself: pass
-`--input PATH`. Under WSL it runs as the Linux program.
+vessa runs on macOS and Linux; CI tests it on Linux. Windows is not
+supported: its tests have failed since 2026-11-12 and CI no longer runs
+them, and nobody has run the Windows binary the release ships. Under WSL
+it runs as the Linux program.
 
 Today vessa builds from source with Rust. The toolchain version is pinned in
 `rust-toolchain.toml` (1.98), and `rustup` installs it on the first build.
@@ -62,9 +63,11 @@ cargo install --path .
 vessa is not on crates.io yet. Once it is published, `cargo install vessa`
 installs it with Rust 1.98 or newer; until then, use the commands above.
 
-No release is published yet. Once one is, this line installs a prebuilt
-binary to `~/.local/bin` after checking it against the release's checksums,
-with `v<version>` being the release's tag:
+One release is published, v0.9.0 (2026-11-12). It predates `line`,
+`collect`, `digest`, `import` and `backup`: for those, build from source as
+above. This line installs a release's prebuilt binary to `~/.local/bin`
+after checking it against the release's checksums, with `v<version>` being
+the release's tag:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/false-systems/vessa/main/install.sh | sh -s -- v<version>
@@ -139,7 +142,7 @@ Agent-Session: claude 8f3fa77a-5e7d-4a63-a519-d62bbb9a6b1d (3 messages, 2026-11-
 vessa is one of four small tools for working with coding agents. Each one does
 one job and works alone.
 
-<img src="docs/assets/loop.svg" alt="A piece of work moves through five steps: start, check, review, land, deploy. toimija starts it. sykli checks and reviews it, lets it land on main only with proof and a review, and runs the deploy. ohjaa holds what agents know, and vessa counts what agents used and points each commit back to its session." width="100%">
+<img src="docs/assets/loop.svg" alt="A piece of work moves through five steps: start, check, review, land, deploy. toimija starts it. sykli checks and reviews it, lets it land on main only with proof and a review, and runs the deploy. ohjaa holds what agents know, and vessa counts what agents used and, where its hook is installed, points each commit back to its session." width="100%">
 
 - **toimija** starts the session and tells the agent where the work stands.
 - **sykli** decides whether a change may reach main: it runs the declared checks, keeps the proof and has a second agent review the change, and its hook refuses a push to main without both. Deploys run through it too.
@@ -154,8 +157,11 @@ one job and works alone.
 - It does not estimate. A number the agent did not record stays unknown.
 - It sees only the session files on this machine, not other devices or a
   provider's account.
-- It does not run, launch or control agents, and it does not run in the
-  background.
+- It does not run, launch or control agents, and it runs no daemon. The one
+  thing it leaves running is a collect a digest started on an old snapshot,
+  until that collect ends.
+- It cannot tell which machine a session ran on: nothing it records names
+  a machine, and it does not show what teammates are doing.
 
 ## More
 
