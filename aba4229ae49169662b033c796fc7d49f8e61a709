@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "aba4229ae49169662b033c796fc7d49f8e61a709",
+  "head": "37a3fb2eb88a48b2571fcbec2775c9f17eaf0b5d",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:765 A config read failure or valid Git syntax such as a quoted origin URL silently drops the GitHub owner, allowing `collect` to report success without querying that owner."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:863 A missing or malformed `isDraft` field is reported as a non-draft PR, and a missing title becomes an empty string, without the warning and exit 4 promised for an unreadable GitHub response."
+    },
+    {
+      "level": "look",
+      "text": "src/digest.rs:727 Removing the owner from each row makes PRs with the same repository name and number indistinguishable when the digest searches multiple owners."
+    },
+    {
+      "level": "look",
+      "text": "src/digest.rs:824 The GitHub subprocess has no Vessa-enforced timeout, so a stalled request can hold the collection lock and prevent snapshot refreshes after `digest` returns."
+    },
+    {
+      "level": "look",
+      "text": "src/digest.rs:13 The module documentation still says collection uses no network, although collection now queries GitHub."
+    },
+    {
+      "level": "look",
+      "text": "tests/digest.rs:693 The fake `gh` overwrites its argument log on each invocation, so the test cannot detect repeated searches despite the one-search contract."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796175136,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
