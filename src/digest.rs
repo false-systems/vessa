@@ -1098,6 +1098,11 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
                         .map_or_else(|| first.to_string(), str::to_owned)
                 ));
             }
+            // A tip that carries sykli.rs too is gated by sykli.rs: a
+            // verdict by its sykli.json is not the gate's.
+            if has_sykli_rs(root, commit)? {
+                return Err("both contracts present; sykli's gate uses sykli.rs".to_owned());
+            }
             state.proof = match verdict {
                 "passed" => "proven".to_owned(),
                 other => other.to_owned(),
@@ -1126,8 +1131,8 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
 }
 
 /// Whether `commit` carries a `sykli.rs` at its top, as `git ls-tree` in
-/// `root` lists it: one git call, made only when sykli finds no
-/// `sykli.json` there. git failing is an error, never "no".
+/// `root` lists it: one git call per tip sykli answers for. git failing is
+/// an error, never "no".
 fn has_sykli_rs(root: &Path, commit: &str) -> Result<bool, String> {
     let mut command = std::process::Command::new("git");
     command

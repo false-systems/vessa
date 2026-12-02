@@ -680,6 +680,7 @@ fn the_digest_names_the_work_and_what_waits() {
         .current_dir(&repo)
         .output()
         .unwrap();
+    commit_base(&repo);
     let cwd = repo.display().to_string();
     let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
         .unwrap()
@@ -758,7 +759,7 @@ fn the_digest_names_the_work_and_what_waits() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         said.contains(&format!(
-            "{}  origin/main abcdef1 proven",
+            "{}  origin/main 973f6a7 proven",
             repo.file_name().unwrap().to_string_lossy()
         )),
         "the digest must name the repository and its proof: {said}"
@@ -1110,8 +1111,43 @@ fn a_missing_sykli_is_said_not_guessed() {
     std::fs::remove_dir_all(repo).unwrap();
 }
 
-/// The commit the fake sykli names as origin's default branch.
-const BASE: &str = "abcdef1234567890abcdef1234567890abcdef12";
+/// The commit the fake sykli names as origin's default branch: an empty
+/// commit made the same way in every test repository ([`commit_base`]), so
+/// git finds it there and its id is known.
+const BASE: &str = "973f6a73b498795d3e454af0bc48f2e5805bf318";
+
+/// Make [`BASE`] the commit HEAD points to in `repo`, with git's plumbing
+/// only (no hook, no signature, no configuration of this machine), and
+/// check its id.
+fn commit_base(repo: &std::path::Path) {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Demo")
+            .env("GIT_AUTHOR_EMAIL", "demo@example.org")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+00:00")
+            .env("GIT_COMMITTER_NAME", "Demo")
+            .env("GIT_COMMITTER_EMAIL", "demo@example.org")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+00:00")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let tree = git(&["mktree"]);
+    let commit = git(&["commit-tree", &tree, "-m", "base"]);
+    assert_eq!(commit, BASE, "the empty commit came out otherwise");
+    git(&["update-ref", "HEAD", &commit]);
+}
 
 /// A sykli for one test, in `bin`: it keeps its arguments in `sykli-args`,
 /// and answers `status --json` with `sykli-answer` and `status --commit REV
@@ -1215,6 +1251,9 @@ fn the_work(
     std::fs::create_dir_all(&repo).unwrap();
     git_in(&repo, &["init", "--quiet"]);
     let mut sha = String::new();
+    if tip.is_none() {
+        commit_base(&repo);
+    }
     if let Some(files) = tip {
         for file in files {
             std::fs::write(repo.join(file), "x").unwrap();
@@ -1307,7 +1346,7 @@ fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
     assert_eq!(repo["proof"], "failed", "{repo}");
     assert_eq!(repo["branch"], "trunk", "{repo}");
     assert_eq!(repo["commit"], BASE, "{repo}");
-    assert!(said.contains("  origin/trunk abcdef1 failed\n"), "{said}");
+    assert!(said.contains("  origin/trunk 973f6a7 failed\n"), "{said}");
     assert!(!said.contains("main"), "{said}");
 }
 
@@ -1342,7 +1381,7 @@ fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
     assert_eq!(code, Some(0));
     assert_eq!(repo["reason"], "a pass no run recorded, and a failure");
     assert!(
-        said.contains("abcdef1 conflict (sykli: a pass no run recorded, and a failure)"),
+        said.contains("973f6a7 conflict (sykli: a pass no run recorded, and a failure)"),
         "{said}"
     );
 
@@ -1415,6 +1454,36 @@ fn a_tip_governed_by_sykli_rs_is_a_gap_not_no_contract() {
     assert!(repo["warning"].is_null(), "{repo}");
 }
 
+/// A tip that carries both `sykli.json` and `sykli.rs` is a gap: sykli's
+/// gate uses `sykli.rs` there, so a verdict by `sykli.json` is not the
+/// gate's. With `sykli.json` alone, the verdict stands.
+#[cfg(unix)]
+#[test]
+fn a_tip_with_both_contracts_is_a_gap() {
+    let judged = [
+        (
+            "sykli-answer",
+            "{\"schema\": \"sykli-branch-status.v1\", \"remote\": \"origin\", \"base\": {\"branch\": \"main\", \"commit\": \"TIP\"}, \"branches\": [], \"warnings\": []}",
+        ),
+        (
+            "sykli-commit-answer",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"TIP\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": []}",
+        ),
+    ];
+    let (code, stderr, repo, _) = the_work_at_tip(&["sykli.json", "sykli.rs"], &judged);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert!(
+        repo["warning"]
+            .as_str()
+            .is_some_and(|why| why.contains("both contracts present; sykli's gate uses sykli.rs")),
+        "{repo}"
+    );
+    let (code, stderr, repo, _) = the_work_at_tip(&["sykli.json"], &judged);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "proven", "{repo}");
+}
+
 /// sykli is asked in the clone's main worktree whenever it is a checkout,
 /// even when the sessions ran only in a linked one: a receipt kept only in
 /// the main worktree's `.sykli/receipts` counts, so a clone's proof does
@@ -1430,20 +1499,7 @@ fn sykli_is_asked_in_the_main_worktree_when_it_is_a_checkout() {
     let main = temp("main");
     std::fs::create_dir_all(&main).unwrap();
     git_in(&main, &["init", "--quiet"]);
-    git_in(
-        &main,
-        &[
-            "-c",
-            "user.name=Demo",
-            "-c",
-            "user.email=demo@example.org",
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "first",
-        ],
-    );
+    commit_base(&main);
     let linked = temp("linked");
     git_in(
         &main,
@@ -1525,7 +1581,7 @@ fn sykli_failing_is_a_gap() {
         // A pass, beside runs sykli could not read: evidence missing.
         &[(
             "sykli-commit-answer",
-            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"abcdef1234567890abcdef1234567890abcdef12\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": [\"runs/1: permission denied\"]}",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"973f6a73b498795d3e454af0bc48f2e5805bf318\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": [\"runs/1: permission denied\"]}",
         )][..],
         // An answer for another commit than the tip asked about.
         &[(
@@ -1535,12 +1591,12 @@ fn sykli_failing_is_a_gap() {
         // A verdict sykli does not document.
         &[(
             "sykli-commit-answer",
-            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"abcdef1234567890abcdef1234567890abcdef12\", \"verdict\": \"probably\", \"conflict\": null, \"unreadable_runs\": []}",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"973f6a73b498795d3e454af0bc48f2e5805bf318\", \"verdict\": \"probably\", \"conflict\": null, \"unreadable_runs\": []}",
         )][..],
         // An answer that does not say whether any run was unreadable.
         &[(
             "sykli-commit-answer",
-            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"abcdef1234567890abcdef1234567890abcdef12\", \"verdict\": \"passed\", \"conflict\": null}",
+            "{\"schema\": \"sykli-commit-status.v1\", \"commit\": \"973f6a73b498795d3e454af0bc48f2e5805bf318\", \"verdict\": \"passed\", \"conflict\": null}",
         )][..],
         // Another schema than asked for.
         &[(
@@ -1600,6 +1656,7 @@ fn session_in_a_github_repo(given: &std::path::Path, owner: &str) -> PathBuf {
             .output()
             .unwrap();
     }
+    commit_base(&repo);
     let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
         .unwrap()
         .to_rfc3339();
@@ -1691,20 +1748,7 @@ fn the_work_is_one_row_per_clone_however_many_worktrees() {
     let main = temp("widget");
     std::fs::create_dir_all(&main).unwrap();
     git_in(&main, &["init", "--quiet"]);
-    git_in(
-        &main,
-        &[
-            "-c",
-            "user.name=Demo",
-            "-c",
-            "user.email=demo@example.org",
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "first",
-        ],
-    );
+    commit_base(&main);
     let mut worktrees = Vec::new();
     for name in ["one", "two"] {
         let worktree = temp(&format!("widget-{name}"));
@@ -1770,20 +1814,7 @@ fn sykli_is_asked_in_a_worktree_a_session_ran_in() {
     let source = temp("source");
     std::fs::create_dir_all(&source).unwrap();
     git_in(&source, &["init", "--quiet"]);
-    git_in(
-        &source,
-        &[
-            "-c",
-            "user.name=Demo",
-            "-c",
-            "user.email=demo@example.org",
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "first",
-        ],
-    );
+    commit_base(&source);
     let holder = temp("holder");
     std::fs::create_dir_all(&holder).unwrap();
     git_in(
