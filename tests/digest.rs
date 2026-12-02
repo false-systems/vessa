@@ -947,6 +947,14 @@ fn a_git_failure_is_said_never_read_as_no_repository() {
     assert_eq!(out.status.code(), Some(4));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("dubious ownership"), "{said}");
+    // A worktree whose repository is gone is a repository unknown, said.
+    std::fs::write(
+        bin.join("git"),
+        "#!/bin/sh\necho 'fatal: not a git repository: /gone/.git/worktrees/x' >&2\nexit 128\n",
+    )
+    .unwrap();
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
     // A folder in no repository is still no gap.
     std::fs::write(
         bin.join("git"),
@@ -960,6 +968,33 @@ fn a_git_failure_is_said_never_read_as_no_repository() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    for dir in [state, given, repo, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// GitHub counting open pull requests and listing none is not "none open".
+#[cfg(unix)]
+#[test]
+fn a_count_without_a_list_is_never_none_open() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = session_in_a_github_repo(&given, "acme");
+    let answer = serde_json::json!({"total_count": 3, "incomplete_results": false, "items": []});
+    let bin = programs(Some(&answer));
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = stdout(&out);
+    assert!(!said.contains("none open"), "{said}");
+    assert!(said.contains("counted 3 open and listed none"), "{said}");
     for dir in [state, given, repo, bin] {
         std::fs::remove_dir_all(dir).unwrap();
     }

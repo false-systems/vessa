@@ -700,11 +700,11 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> {
         )));
     }
     let why = String::from_utf8_lossy(&output.stderr);
-    if why
-        .lines()
-        .next()
-        .is_some_and(|first| first.starts_with("fatal: not a git repository"))
-    {
+    if why.lines().next().is_some_and(|first| {
+        // Not `fatal: not a git repository: <path>`: that is a worktree
+        // whose repository is gone or moved, a repository unknown.
+        first.starts_with("fatal: not a git repository (or any of the parent directories)")
+    }) {
         return Ok(None);
     }
     Err(format!(
@@ -891,7 +891,14 @@ fn github_owner(url: &str) -> Result<Option<String>, String> {
     }
     let mut parts = path.split('/');
     match (parts.next(), parts.next()) {
-        (Some(owner), Some(repository)) if !owner.is_empty() && !repository.is_empty() => {
+        // GitHub owner names are letters, digits and hyphens: anything
+        // else is no owner GitHub has, and must not reach a search query.
+        (Some(owner), Some(repository))
+            if !owner.is_empty()
+                && owner.len() <= 39
+                && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !repository.is_empty() =>
+        {
             Ok(Some(owner.to_owned()))
         }
         _ => Err("its origin on github.com names no owner/repository".to_owned()),
@@ -959,6 +966,12 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
                     now.pull_requests = read.pull_requests;
                     if read.incomplete {
                         problems.push("GitHub said its search results are incomplete".to_owned());
+                    }
+                    if now.pull_requests.is_empty() && read.unreadable == 0 && read.total > 0 {
+                        problems.push(format!(
+                            "GitHub counted {} open and listed none",
+                            read.total
+                        ));
                     }
                     if read.unreadable > 0 {
                         problems.push(format!(
@@ -1275,6 +1288,8 @@ mod tests {
             "https://github.com/",
             "https://github.com/acme",
             "git@github.com:acme/",
+            "git@github.com:acme user:other/demo.git",
+            "https://github.com/ac%20me/demo",
         ] {
             assert!(github_owner(url).is_err(), "{url}");
         }
