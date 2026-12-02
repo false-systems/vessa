@@ -22,7 +22,8 @@ repositories your sessions worked in, so that question names those owners.
 repository, and `vessa team` fetches what others shared (see [With a
 team](#with-a-team)). Where its hook is installed and finds a session of
 the clone active since a commit's parent, that commit carries pointers to
-its sessions wherever you push it. The files it reads are
+its sessions wherever you push it; a commit whose message you write in the
+editor (a plain `git commit`, without `-m` or `-F`) gets none. The files it reads are
 never changed.
 
 ## See it
@@ -132,7 +133,9 @@ vessa team    # each person's latest share, and the team total
 ## From a commit back to what was asked
 
 With its hook installed, a commit names the agent sessions of the clone
-that were active since its parent, when the hook finds any, in one
+that were active since its parent, when the hook finds any and the
+message is not one you write in the editor (a plain `git commit`, without
+`-m` or `-F`, gets none), in one
 `Agent-Session` trailer each: the
 agent, the session's id, how many messages people typed in it, and when.
 Only those pointers go out with the commit. What was typed stays on your
@@ -153,12 +156,12 @@ Agent-Session: claude 8f3fa77a-5e7d-4a63-a519-d62bbb9a6b1d (3 messages, 2026-11-
 vessa is one of four small tools for working with coding agents. Each one does
 one job and works alone.
 
-<img src="docs/assets/loop.svg" alt="A piece of work moves through five steps: start, check, review, land, deploy. toimija starts it. sykli checks and reviews it, lets it land on main only with proof and a review, and runs the deploy. ohjaa holds what agents know, and vessa counts what agents used and, where its hook is installed and finds a session, points a commit back to its sessions." width="100%">
+<img src="docs/assets/loop.svg" alt="A piece of work moves through five steps: start, check, review, land, deploy. toimija starts it. sykli checks and reviews it, lets it land on main only with proof and a review, and runs the deploy. ohjaa holds what agents know, and vessa counts what agents used and, where its hook is installed and finds a session, points a commit back to its sessions, unless its message is written in the editor." width="100%">
 
 - **toimija** starts the session and tells the agent where the work stands.
 - **sykli** decides whether a change may reach main: it runs the declared checks, keeps the proof and has a second agent review the change, and its hook refuses a push to main without both. Deploys run through it too.
 - **ohjaa** holds what agents are told, and writes it into each agent's own instruction file. A person decides it.
-- **vessa** counts what agents used and, in a clone where `vessa hook install` has run, points a commit back to the agent sessions behind it whenever the hook finds a session of the clone active since the commit's parent. Commits made elsewhere, or with no such session, carry no `Agent-Session` trailers.
+- **vessa** counts what agents used and, in a clone where `vessa hook install` has run, points a commit back to the agent sessions behind it when the hook finds a session of the clone active since the commit's parent. Commits made elsewhere, with no such session, or whose message you write in the editor (a plain `git commit`, without `-m` or `-F`) carry no `Agent-Session` trailers.
 
 [Your first loop](https://github.com/false-systems/toimija/blob/main/docs/first-loop.md) walks one change through all four tools.
 
