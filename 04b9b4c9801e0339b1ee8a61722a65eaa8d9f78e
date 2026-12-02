@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "04b9b4c9801e0339b1ee8a61722a65eaa8d9f78e",
+  "head": "b3dd632a75ca8fc3e5abc426a1b8e1b9efbcfc2c",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:920 — A failed or timed-out Git probe of the main worktree silently falls back to a linked worktree, so collect can exit 0 with a verdict that misses receipts stored in the main worktree."
+    },
+    {
+      "level": "look",
+      "text": "tests/digest.rs:1149 — The fixture asserts a fixed SHA-1 commit ID, but its repositories inherit Git’s default object format, so the tests fail on machines configured to initialize SHA-256 repositories."
+    },
+    {
+      "level": "look",
+      "text": "README.md:161 — The hook skips commits whose messages open in an editor even when an eligible session exists, so the README’s promise that it adds pointers whenever it finds a session is too broad."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796213268,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
