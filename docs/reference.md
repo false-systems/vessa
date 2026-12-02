@@ -552,10 +552,12 @@ cannot read: a gap, `not judged (why)` with sykli's words, counted in
 own branch of that name against it, null when it has none) and `warning`
 (the gap). The line carries what waits too: a fresh snapshot appends
 `· 3 waiting for you (vessa digest)` to the terminal line, so the terminal
-opening is where the person learns there is something to decide, or `·
-what waits for you is unknown (vessa digest)` when the proposals could not
-be counted. With `--json`, `waiting` is the count, null when unknown, and
-`waiting_unread` says why.
+opening is where the person learns there is something to decide. When not
+every proposal file could be read, the count of what was read is a floor:
+`· at least 3 waiting for you (vessa digest)`, or `· what waits for you is
+not all read (vessa digest)` when none was. With `--json`, `waiting` is
+always a number, the count of what was read, and `waiting_unread` says why
+it is a floor (null when everything was read).
 
 ```sh
 vessa collect               # gather the snapshot now, and say what it read
@@ -578,8 +580,10 @@ ohjaa's state, the ones `ohjaa review --list` takes up: the `.md` files
 directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`, and
 in each repository's folder under `repo/` (`~/.local/state` when
 `XDG_STATE_HOME` is not set, as ohjaa finds it). A folder that is not
-there holds none, as ohjaa reads it; one that cannot be read leaves what
-waits unknown (`waiting for you: unknown (why)`), a gap. vessa does not
+there holds none, as ohjaa reads it. A folder or an entry that cannot be
+read is said, and the rest are still counted: the count is then a floor
+(`waiting for you: at least 3 proposal files in ohjaa …; not all read:
+why`), a gap. vessa does not
 read ohjaa's format, so each file counts: one ohjaa cannot read as a
 proposal waits on a person too, to fix it, and `ohjaa review --list` says
 which. Proposed nodes already inside a knowledge scope are ohjaa's to

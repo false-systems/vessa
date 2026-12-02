@@ -838,7 +838,8 @@ fn proposals_are_counted_as_ohjaa_lists_them() {
     );
     assert_eq!(out.status.code(), Some(4));
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(record["waiting"].is_null(), "{record}");
+    // What was read is counted, never null: a floor, and why it is one.
+    assert_eq!(record["waiting"], 3, "{record}");
     assert!(record["waiting_unread"].is_string(), "{record}");
     let out = vessa(
         &["digest", "--no-collect", "--since", "24h"],
@@ -846,8 +847,14 @@ fn proposals_are_counted_as_ohjaa_lists_them() {
         given.to_str().unwrap(),
     );
     let said = stdout(&out);
-    assert!(said.contains("waiting for you: unknown ("), "{said}");
-    assert!(said.contains("not all read: proposals unknown"), "{said}");
+    assert!(
+        said.contains("waiting for you: at least 3 proposal files in ohjaa"),
+        "{said}"
+    );
+    assert!(
+        said.contains("not all read: proposals not all read"),
+        "{said}"
+    );
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -895,7 +902,8 @@ fn a_proposal_entry_that_cannot_be_looked_at_is_a_gap() {
                 given.to_str().unwrap(),
             );
             let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert!(record["waiting"].is_null(), "{folder}: {record}");
+            assert_eq!(record["waiting"], 0, "{folder}: {record}");
+            assert!(record["waiting_unread"].is_string(), "{folder}: {record}");
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

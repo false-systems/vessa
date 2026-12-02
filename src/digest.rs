@@ -100,11 +100,11 @@ pub(crate) struct Collected {
     /// What waits for the person: the proposal files in ohjaa's state that
     /// `ohjaa review --list` takes up. Each waits on a person, to decide or,
     /// when ohjaa cannot read it as a proposal, to fix; which is ohjaa's to
-    /// say. Unknown when they could not be counted (`waiting_unread` says
-    /// why).
+    /// say. When not all could be read, the count of what was, a floor,
+    /// and `waiting_unread` says why.
     #[serde(default)]
-    pub waiting: Option<usize>,
-    /// Why the proposals could not be counted.
+    pub waiting: usize,
+    /// Why not every proposal file could be read: `waiting` is then a floor.
     #[serde(default)]
     pub waiting_unread: Option<String>,
     /// The team's open work, as GitHub said at collect time; `owners` is
@@ -374,10 +374,11 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     let team = Some(read_now(&owners, &unread_owners));
     // Waiting for the person: proposals in ohjaa's state, counted as ohjaa
     // lists them, nothing else read of them.
-    let (waiting, waiting_unread) = match ohjaa_proposals().and_then(|dir| count_proposals(&dir)) {
-        Ok(count) => (Some(count), None),
-        Err(why) => (None, Some(why)),
+    let (waiting, unread) = match ohjaa_proposals() {
+        Ok(dir) => count_proposals(&dir),
+        Err(why) => (0, vec![why]),
     };
+    let waiting_unread = (!unread.is_empty()).then(|| unread.join("; "));
     let collected = Collected {
         schema: COLLECTED_SCHEMA.to_owned(),
         at: now.to_rfc3339(),
@@ -483,15 +484,9 @@ fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSe
             }
         ));
     }
-    // Proposals not counted, or never counted by the vessa that wrote it.
-    if collected.waiting.is_none() {
-        said.push(format!(
-            "proposals unknown: {}",
-            collected
-                .waiting_unread
-                .as_deref()
-                .unwrap_or("this snapshot is from a vessa that did not count them")
-        ));
+    // Proposal files not all read: what waits is a floor.
+    if let Some(why) = &collected.waiting_unread {
+        said.push(format!("proposals not all read: {why}"));
     }
     // GitHub not read, or never asked by the vessa that wrote the snapshot.
     if collected
@@ -695,20 +690,17 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             text.push_str(&format!("  {}\n", work_line(repo)));
         }
     }
-    match collected.waiting {
-        Some(0) => {}
-        Some(waiting) => text.push_str(&format!(
+    // Not all read, what was counted is a floor: said as one.
+    match (&collected.waiting_unread, collected.waiting) {
+        (None, 0) => {}
+        (None, waiting) => text.push_str(&format!(
             "\nwaiting for you: {} in ohjaa (`ohjaa review`)\n",
             crate::render::many(waiting, "proposal file")
         )),
-        None => text.push_str(&format!(
-            "\nwaiting for you: unknown ({})\n",
-            crate::render::for_terminal(
-                collected
-                    .waiting_unread
-                    .as_deref()
-                    .unwrap_or("this snapshot is from a vessa that did not count them")
-            )
+        (Some(why), waiting) => text.push_str(&format!(
+            "\nwaiting for you: at least {} in ohjaa (`ohjaa review`); not all read: {}\n",
+            crate::render::many(waiting, "proposal file"),
+            crate::render::for_terminal(why)
         )),
     }
     // The window's sessions read only in part are gaps too, as they are in
@@ -1533,27 +1525,39 @@ fn ohjaa_proposals() -> Result<PathBuf, String> {
 /// The proposal files waiting for a person, the ones `ohjaa review --list`
 /// takes up: the `.md` files directly in the `mine` and `machine` folders,
 /// and in each repository's folder under `repo`. A folder that is not
-/// there holds none, as ohjaa reads it; one that cannot be read is an
-/// error, never none. vessa does not read ohjaa's format: whether each
-/// file reads as a proposal (ohjaa lists one that does not as unreadable,
-/// for a person to fix), and proposed nodes already inside a knowledge
-/// scope, are ohjaa's to say.
-fn count_proposals(proposals: &Path) -> Result<usize, String> {
+/// there holds none, as ohjaa reads it. What cannot be read is said, and
+/// the rest still counted: the count is then a floor, never none. vessa
+/// does not read ohjaa's format: whether each file reads as a proposal
+/// (ohjaa lists one that does not as unreadable, for a person to fix), and
+/// proposed nodes already inside a knowledge scope, are ohjaa's to say.
+fn count_proposals(proposals: &Path) -> (usize, Vec<String>) {
     let mut count = 0;
+    let mut unread = Vec::new();
     for scope in ["mine", "machine"] {
-        count += count_markdown(&proposals.join(scope))?;
+        count += count_markdown(&proposals.join(scope), &mut unread);
     }
-    if let Some(entries) = entries(&proposals.join("repo"))? {
-        for entry in entries {
-            let path = entry
-                .map_err(|error| format!("{} cannot be read: {error}", proposals.display()))?
-                .path();
-            if looked_at(&path)?.is_some_and(|meta| meta.is_dir()) {
-                count += count_markdown(&path)?;
+    let repo = proposals.join("repo");
+    match entries(&repo) {
+        Ok(None) => {}
+        Err(why) => unread.push(why),
+        Ok(Some(entries)) => {
+            for entry in entries {
+                match entry {
+                    Err(error) => {
+                        unread.push(format!("{} cannot be read: {error}", repo.display()))
+                    }
+                    Ok(entry) => match looked_at(&entry.path()) {
+                        Err(why) => unread.push(why),
+                        Ok(Some(meta)) if meta.is_dir() => {
+                            count += count_markdown(&entry.path(), &mut unread);
+                        }
+                        Ok(_) => {}
+                    },
+                }
             }
         }
     }
-    Ok(count)
+    (count, unread)
 }
 
 /// What `path` is, following a link as ohjaa does: `None` when nothing is
@@ -1567,23 +1571,35 @@ fn looked_at(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
 }
 
 /// The `.md` files directly in `dir`, as ohjaa takes them; none when `dir`
-/// is not there.
-fn count_markdown(dir: &Path) -> Result<usize, String> {
-    let Some(entries) = entries(dir)? else {
-        return Ok(0);
+/// is not there. What cannot be read goes to `unread`.
+fn count_markdown(dir: &Path, unread: &mut Vec<String>) -> usize {
+    let entries = match entries(dir) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return 0,
+        Err(why) => {
+            unread.push(why);
+            return 0;
+        }
     };
     let mut count = 0;
     for entry in entries {
-        let path = entry
-            .map_err(|error| format!("{} cannot be read: {error}", dir.display()))?
-            .path();
-        if path.extension().is_some_and(|ext| ext == "md")
-            && looked_at(&path)?.is_some_and(|meta| meta.is_file())
-        {
-            count += 1;
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                unread.push(format!("{} cannot be read: {error}", dir.display()));
+                continue;
+            }
+        };
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        match looked_at(&path) {
+            Ok(Some(meta)) if meta.is_file() => count += 1,
+            Ok(_) => {}
+            Err(why) => unread.push(why),
         }
     }
-    Ok(count)
+    count
 }
 
 /// A folder's entries, `None` when it is not there; any other failure is

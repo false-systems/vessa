@@ -333,7 +333,7 @@ fn what_waits_unknown_is_said_never_nothing() {
     line(&["collect"], &state, given.to_str().unwrap());
     let said = at_a_terminal(&state, given.to_str().unwrap());
     assert!(
-        said.contains("what waits for you is unknown (vessa digest)"),
+        said.contains("what waits for you is not all read (vessa digest)"),
         "{said:?}"
     );
     std::fs::remove_dir_all(state).unwrap();

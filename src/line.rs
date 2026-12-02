@@ -202,13 +202,19 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
         let fresh = chrono::DateTime::parse_from_rfc3339(&snapshot.at)
             .ok()
             .is_some_and(|at| now() - at.with_timezone(&chrono::Utc) < WAITING_WITHIN);
-        match snapshot.waiting {
-            Some(waiting) if fresh && waiting > 0 => {
+        // Not all read is said, never read as nothing waiting: the count
+        // of what was read is a floor.
+        match (fresh, snapshot.waiting_unread.is_some(), snapshot.waiting) {
+            (false, ..) | (true, false, 0) => {}
+            (true, false, waiting) => {
                 text.push_str(&format!(" · {waiting} waiting for you (vessa digest)"));
             }
-            // Not counted is said, never read as nothing waiting.
-            None if fresh => text.push_str(" · what waits for you is unknown (vessa digest)"),
-            _ => {}
+            (true, true, 0) => {
+                text.push_str(" · what waits for you is not all read (vessa digest)")
+            }
+            (true, true, waiting) => text.push_str(&format!(
+                " · at least {waiting} waiting for you (vessa digest)"
+            )),
         }
     }
     if !always && !due(cursor().ok().flatten().as_ref(), &line.day, &text) {
