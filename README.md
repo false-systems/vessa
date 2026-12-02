@@ -20,8 +20,9 @@ GitHub through `gh` for the open pull requests of the GitHub owners of the
 repositories your sessions worked in, so that question names those owners.
 `vessa share` pushes a record of your usage in a repository to that
 repository, and `vessa team` fetches what others shared (see [With a
-team](#with-a-team)). Commits made where its hook is installed carry
-pointers to their sessions wherever you push them. The files it reads are
+team](#with-a-team)). Where its hook is installed and finds a session of
+the clone active since a commit's parent, that commit carries pointers to
+its sessions wherever you push it. The files it reads are
 never changed.
 
 ## See it
@@ -152,7 +153,7 @@ Agent-Session: claude 8f3fa77a-5e7d-4a63-a519-d62bbb9a6b1d (3 messages, 2026-11-
 vessa is one of four small tools for working with coding agents. Each one does
 one job and works alone.
 
-<img src="docs/assets/loop.svg" alt="A piece of work moves through five steps: start, check, review, land, deploy. toimija starts it. sykli checks and reviews it, lets it land on main only with proof and a review, and runs the deploy. ohjaa holds what agents know, and vessa counts what agents used and, where its hook is installed, points each commit back to its session." width="100%">
+<img src="docs/assets/loop.svg" alt="A piece of work moves through five steps: start, check, review, land, deploy. toimija starts it. sykli checks and reviews it, lets it land on main only with proof and a review, and runs the deploy. ohjaa holds what agents know, and vessa counts what agents used and, where its hook is installed and finds a session, points a commit back to its sessions." width="100%">
 
 - **toimija** starts the session and tells the agent where the work stands.
 - **sykli** decides whether a change may reach main: it runs the declared checks, keeps the proof and has a second agent review the change, and its hook refuses a push to main without both. Deploys run through it too.

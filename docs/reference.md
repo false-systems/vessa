@@ -526,8 +526,10 @@ from where the last seven days' sessions ran: their working directories,
 resolved to their clones at collect time. The worktrees of one clone are
 one repository, one row, named by the folder that holds its `.git` (its main worktree's;
 a clone with none is named by its common git folder, less `.git`), and
-asked about in its main worktree when a session ran there, else in the
-first worktree a session ran in.
+asked about in its main worktree whenever that is a checkout, wherever
+the sessions ran, so receipts kept in it count (one `git rev-parse
+--show-toplevel` there when no session ran in it); else in the first
+worktree a session ran in.
 
 Each row of `the work` is the remote's default branch as the clone last
 fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and
@@ -535,11 +537,17 @@ the proof of the commit it points to: `sykli status --json` names the
 branch and its commit, and `sykli status --commit <commit> --contract
 sykli.json --json` judges that commit (`proven`, `failed`, `none`,
 `pending` or `conflict`) by the `sykli.json` the commit itself carries,
-whatever the worktree sykli runs in holds. It is
+whatever the worktree sykli runs in holds. vessa judges only `sykli.json`
+contracts. It is
 not this clone's own branch of that name, which may be far behind. Nothing
-is fetched: a clone not fetched lately shows an older commit. Where the
-commit carries no contract, which sykli says with exit 2 as `commit <hex>
-has no <contract>`, the proof is `unknown` and sykli's reason is shown:
+is fetched: a clone not fetched lately shows an older commit. An answer
+for another commit than the tip, or a verdict other than those five, is
+one vessa cannot read. Where sykli says with exit 2 that the commit has
+no `sykli.json` (`commit <hex> has no sykli.json`), vessa looks for a
+`sykli.rs` there (one `git ls-tree`, only then): a commit with one has a
+contract vessa does not judge, a gap (`not judged (its contract is
+sykli.rs, which vessa does not judge)`); a commit with neither has no
+contract, the proof is `unknown` and sykli's reason is shown:
 `… unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
 shows sykli's word for it; and where sykli names no default branch, the
 row says `default branch unknown` with sykli's warning (sykli writes
@@ -577,8 +585,10 @@ sources' warnings and how many sessions no record places in time. One
 collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
-ran in, `sykli status --json` and `sykli status --commit <commit> --json`
-once per repository found, and counts the proposal files waiting in
+ran in, `sykli status --json` and `sykli status --commit <commit>
+--contract sykli.json --json` once per repository found (and, as said
+above, at most one `git rev-parse` and one `git ls-tree` more per
+repository), and counts the proposal files waiting in
 ohjaa's state, the ones `ohjaa review --list` takes up: the `.md` files
 directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`, and
 in each repository's folder under `repo/` (`~/.local/state` when
@@ -603,9 +613,11 @@ owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 (its limitations, as `vessa sessions` names them) or not placed in time, a
 source warning, a repository sykli could not judge (sykli could not run,
 did not answer in time, exited other than 0, exited 2 for any reason but a
-commit with no contract, listed runs it could not read, or answered what
-vessa cannot read; a commit with no contract is shown with sykli's reason,
-not a gap), proposal files not all read, or GitHub not read; 1
+commit with no `sykli.json`, judged a commit governed by `sykli.rs`,
+listed runs it could not read, answered for another commit, gave a
+verdict it does not document, or answered what vessa cannot read; a
+commit with neither `sykli.json` nor `sykli.rs` is shown with sykli's
+reason, not a gap), proposal files not all read, or GitHub not read; 1
 the
 snapshot could not be written.
 
