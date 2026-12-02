@@ -1,0 +1,27 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "730c3cd209e185948488760609e65b8d6c2dd833",
+  "head": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:308 — Repository discovery failures never reach the GitHub summary, so it can say “none open” even when a session folder could not be resolved and its GitHub owner is unknown."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:819 — When GitHub lists 25 readable pull requests but reports a total of 20, the digest displays 20 and omits the five remaining known results from its remainder count."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796183188,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
