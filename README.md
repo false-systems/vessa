@@ -108,7 +108,8 @@ redacted. Add `--json` to most commands for machine-readable output, and
 `--agent claude|codex|pi|opencode` to select one agent.
 
 Exit code 0 means the evidence is complete, 4 means it is partial, and 1
-means the command failed.
+means the command failed. `vessa import` exits 2 when it refuses a receipt
+file.
 
 ## With a team
 

@@ -117,6 +117,7 @@ are never counted as zero.
 | --- | --- |
 | 0 | The command ran and its evidence is complete as far as vessa can tell. |
 | 1 | The command failed. |
+| 2 | `import` only: a receipt file was refused, said on stderr; the other files given were still kept. |
 | 4 | The evidence is partial: a source warning or a session limitation. Each is printed to stderr, and the last line counts them. |
 
 Use the printed limitations to judge coverage.
@@ -442,7 +443,9 @@ rebuild. `vessa backup --to DIR` copies every kept receipt into a directory
 of your choosing with a `vessa-backup.v1` manifest; run it whenever you
 import. Restoring is importing again: `vessa import --file DIR/<name>.json`
 per file, exactly as the first time. Point it at whatever backup you keep;
-vessa starts no daemon and mounts nothing.
+vessa starts no daemon and mounts nothing. `backup` exits 0 when it has
+written the copy and its manifest, and 1 when the directory cannot be
+made or written.
 
 ## Imported usage receipts
 

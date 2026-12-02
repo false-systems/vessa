@@ -79,7 +79,8 @@ enum Cmd {
     /// exactly as `vessa receipt` writes it — in vessa's own state, one per
     /// session, so `vessa usage` and `vessa stats` count sessions that ran
     /// on another machine. Strict: only that schema, no money fields.
-    /// Repeatable. Exit codes: 0 kept, 2 a file refused.
+    /// Repeatable. Exit codes: 0 kept, 2 a file refused (the others are
+    /// still kept), 1 vessa's state cannot be written.
     Import {
         /// One receipt file.
         #[arg(long = "file", required = true)]
@@ -88,7 +89,7 @@ enum Cmd {
     /// Copy every kept imported receipt into a directory of your choosing,
     /// with a manifest — the one part of vessa's state that cannot be re-read
     /// from anywhere. Restore by importing the files again. Exit codes: 0
-    /// written, 2 the directory cannot be made or written.
+    /// written, 1 the directory cannot be made or written.
     Backup {
         /// Where to write the backup.
         #[arg(long = "to", required = true)]

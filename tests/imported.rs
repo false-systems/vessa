@@ -363,3 +363,53 @@ fn a_backup_copies_every_kept_receipt_with_a_manifest() {
     std::fs::remove_dir_all(given).unwrap();
     std::fs::remove_dir_all(restored).unwrap();
 }
+
+/// `import` and `backup` exit as their help says: import 2 when a file is
+/// refused (the others still kept), backup 1 when its directory cannot be
+/// made or written. Before, backup's help said 2 for that, and it exits 1.
+#[test]
+fn import_and_backup_exit_as_their_help_says() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let good = receipt(&given, 11_111);
+    let bad = given.join("bad.json");
+    std::fs::write(&bad, "{\"schema\": \"not-a-receipt\"}").unwrap();
+    let out = vessa(
+        &[
+            "import",
+            "--file",
+            bad.to_str().unwrap(),
+            "--file",
+            good.to_str().unwrap(),
+        ],
+        &state,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stdout(&out).contains("vessa: kept"), "{}", stdout(&out));
+    let help = stdout(&vessa(&["import", "--help"], &state));
+    assert!(help.contains("2 a file refused"), "{help}");
+
+    // A directory that cannot be made: a file stands where it would be.
+    let blocked = given.join("blocked");
+    std::fs::write(&blocked, "a file").unwrap();
+    let out = vessa(
+        &["backup", "--to", blocked.join("backup").to_str().unwrap()],
+        &state,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be made"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let help = stdout(&vessa(&["backup", "--help"], &state)).replace('\n', " ");
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("1 the directory cannot be made or written"),
+        "{help}"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
