@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "1df705b310439481920da8b1c31795ad9565d7a8",
+  "head": "262a06e98725c7a64c5948a17e472d7655285a9d",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:822 The digest prints an exact “and N more” even when GitHub timed out or a repository’s owner could not be determined, so the count can understate the remaining work. [GitHub search documentation](https://docs.github.com/en/rest/search/search#timeouts-and-incomplete-results)"
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:976 A response with more items than `total_count` passes as complete, allowing contradictory counts into the snapshot with exit 0."
+    },
+    {
+      "level": "look",
+      "text": "docs/reference.md:554 The description omits that GitHub can silently exclude repositories the active `gh` credential cannot access, so “none open” applies only to the credential’s search scope. [GitHub search documentation](https://docs.github.com/en/rest/search/search#access-errors-or-missing-search-results)"
+    },
+    {
+      "level": "blocking",
+      "text": "tests/digest.rs:692 The fake `gh` interpolates the temporary directory path into shell source, so a valid path containing an apostrophe can break the test script."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796176653,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
