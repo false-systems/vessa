@@ -831,22 +831,25 @@ fn age(delta: chrono::TimeDelta) -> String {
     }
 }
 
-/// The URL of the clone's `origin` at `root`, as `git config` reads it;
+/// The URL of the clone's `origin` at `root`, as `git remote get-url` gives it;
 /// `None` when it has none. Any other failure is an error, said.
 fn origin_url(root: &Path) -> Result<Option<String>, String> {
+    // `git remote get-url` applies `url.*.insteadOf`, as a fetch would:
+    // an alias that resolves to github.com is github.com.
     let mut command = std::process::Command::new("git");
     command
-        .args(["config", "--get", "remote.origin.url"])
-        .current_dir(root);
+        .args(["remote", "get-url", "origin"])
+        .current_dir(root)
+        .env("LC_ALL", "C");
     let output = output_within(command, PROGRAM_WAITS)?;
+    let why = String::from_utf8_lossy(&output.stderr);
     match output.status.code() {
         Some(0) => Ok(Some(
             String::from_utf8_lossy(&output.stdout).trim().to_owned(),
         )),
-        // `git config --get`: 1 is "no such key".
-        Some(1) => Ok(None),
+        Some(2) if why.starts_with("error: No such remote") => Ok(None),
         code => Err(format!(
-            "git config exited {}: {}",
+            "git remote get-url exited {}: {}",
             code.unwrap_or(-1),
             String::from_utf8_lossy(&output.stderr)
                 .lines()
@@ -1037,10 +1040,11 @@ fn output_within(
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = send.send(bytes);
+            let read = match pipe {
+                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
+                None => Ok(bytes),
+            };
+            let _ = send.send(read);
         });
         receive
     };
@@ -1074,7 +1078,9 @@ fn output_within(
             Err(error) => return Err(format!("{program} cannot be waited for: {error}")),
         }
     };
-    let left = |receive: std::sync::mpsc::Receiver<Vec<u8>>| {
+    // An output that cannot be read in full is an error, never a shorter
+    // answer taken as the whole.
+    let left = |receive: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>| {
         receive
             .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
             .map_err(|_| {
@@ -1082,7 +1088,8 @@ fn output_within(
                     "{program} ended, but its output did not within {} s",
                     waits.as_secs_f64()
                 )
-            })
+            })?
+            .map_err(|error| format!("{program}'s output cannot be read: {error}"))
     };
     Ok(std::process::Output {
         status,
@@ -1284,6 +1291,13 @@ mod tests {
         std::fs::write(&config, text).unwrap();
         let url = origin_url(&repo).unwrap().unwrap();
         assert_eq!(github_owner(&url).unwrap().as_deref(), Some("acme"));
+        // An alias git rewrites with `insteadOf` is where a fetch goes.
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text = text.replace("git@github.com:acme/demo.git", "gh:beta/demo.git");
+        text.push_str("[url \"git@github.com:\"]\n\tinsteadOf = gh:\n");
+        std::fs::write(&config, text).unwrap();
+        let url = origin_url(&repo).unwrap().unwrap();
+        assert_eq!(github_owner(&url).unwrap().as_deref(), Some("beta"));
         std::fs::remove_dir_all(repo).unwrap();
     }
 

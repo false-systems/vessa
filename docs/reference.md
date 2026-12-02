@@ -540,8 +540,8 @@ rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
 status --json` once per repository found, and counts the files in
 `$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh search
 prs --state open` for the GitHub owners of those repositories, read from
-each clone's `origin` by `git config --get remote.origin.url` (one per
-repository). Every program it asks gets 30 s; one that does not answer in
+each clone's `origin` by `git remote get-url origin` (one per repository;
+it applies `insteadOf` aliases, as a fetch does). Every program it asks gets 30 s; one that does not answer in
 time is stopped and said. git that cannot run, or fails in a folder for
 another reason than "not a git repository", leaves that work, and so its
 owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
