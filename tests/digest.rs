@@ -920,3 +920,45 @@ fn no_git_to_ask_is_a_gap() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// git that fails for another reason than "not a git repository" (here
+/// dubious ownership) leaves that work unknown, said and a gap; it is not
+/// read as a folder in no repository.
+#[cfg(unix)]
+#[test]
+fn a_git_failure_is_said_never_read_as_no_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = session_in_a_github_repo(&given, "acme");
+    let bin = temp("bin-dubious");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        "#!/bin/sh\necho \"fatal: detected dubious ownership in repository at '$PWD'\" >&2\nexit 128\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("dubious ownership"), "{said}");
+    // A folder in no repository is still no gap.
+    std::fs::write(
+        bin.join("git"),
+        "#!/bin/sh\necho 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128\n",
+    )
+    .unwrap();
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for dir in [state, given, repo, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

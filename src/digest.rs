@@ -246,10 +246,12 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // each). A session that cannot be placed in time still names its
     // repository.
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut work_unread = None;
+    let mut unread_folders: Vec<String> = Vec::new();
     for cwd in &folders {
-        // A folder that is gone or in no repository names none; git that
-        // cannot run or answer leaves the work unknown, and is said.
+        // A folder that is gone or in no repository names none. git that
+        // fails otherwise, or does not answer, leaves that folder's
+        // repository unknown, said; the other folders are still asked.
+        // git that cannot run at all cannot answer for any of them.
         if !cwd.is_dir() {
             continue;
         }
@@ -259,12 +261,22 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         ) {
             Ok(Some(root)) if !roots.contains(&root) => roots.push(root),
             Ok(_) => {}
-            Err(why) => {
-                work_unread = Some(why);
+            Err(why) if why.starts_with("git cannot run") => {
+                unread_folders.push(why);
                 break;
             }
+            Err(why) => unread_folders.push(why),
         }
     }
+    let work_unread = match unread_folders.len() {
+        0 => None,
+        1 => unread_folders.pop(),
+        n => Some(format!(
+            "{} (and {} more folders)",
+            unread_folders[0],
+            n - 1
+        )),
+    };
     // The GitHub owners of those repositories, as git itself reads each
     // clone's `origin` (one `git config` per repository: git's config
     // syntax is git's to parse).
@@ -325,6 +337,14 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     }
     let gaps = not_read(&collected, collected.sessions.iter());
     if !background && !gaps.is_empty() {
+        for repo in &collected.repos {
+            if let Some(why) = &repo.warning {
+                eprintln!("vessa: {}: {why}", repo.name);
+            }
+        }
+        if let Some(why) = collected.now.as_ref().and_then(|now| now.warning.as_ref()) {
+            eprintln!("vessa: GitHub: {why}");
+        }
         eprintln!("vessa: not all read: {gaps}");
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
@@ -652,17 +672,28 @@ fn parse(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .map(|at| at.with_timezone(&chrono::Utc))
 }
 
-/// One git answer, run in `cwd`: its stdout, trimmed. `git` is how a
-/// repository is found and named; vessa itself reads nothing of it beyond
-/// the root.
+/// `git rev-parse` in `cwd`: the path it prints, `None` when `cwd` is in no
+/// repository, an error for any other failure (dubious ownership, a broken
+/// repository, no answer in time) so it is said, never read as "none".
+/// git's messages are asked for in English (`LC_ALL=C`) to tell them apart.
 fn git(cwd: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> {
     let mut command = std::process::Command::new("git");
-    command.args(args).current_dir(cwd);
+    command.args(args).current_dir(cwd).env("LC_ALL", "C");
     let output = output_within(command, PROGRAM_WAITS)?;
-    Ok(output
-        .status
-        .success()
-        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())))
+    if output.status.success() {
+        return Ok(Some(PathBuf::from(
+            String::from_utf8_lossy(&output.stdout).trim(),
+        )));
+    }
+    let why = String::from_utf8_lossy(&output.stderr);
+    if why.contains("not a git repository") {
+        return Ok(None);
+    }
+    Err(format!(
+        "git failed in {}: {}",
+        cwd.display(),
+        why.lines().next().unwrap_or("").trim()
+    ))
 }
 
 /// What this machine's sykli says of the repository at `root`: its default

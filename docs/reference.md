@@ -541,10 +541,11 @@ status --json` once per repository found, and counts the files in
 `$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh search
 prs --state open` for the GitHub owners of those repositories, read from
 each clone's `origin` by `git config --get remote.origin.url` (one per
-repository). Exit
-codes: 0 all read; Every program it asks gets 30 s; one that does not answer
-in time is stopped and said. git that cannot run leaves the work, and so
-its owners, unknown (`the work: unknown (why)`), a gap. 4 partial, said on stderr: a session read only in part
+repository). Every program it asks gets 30 s; one that does not answer in
+time is stopped and said. git that cannot run, or fails in a folder for
+another reason than "not a git repository", leaves that work, and so its
+owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
+4 partial, said on stderr with each reason: a session read only in part
 (its limitations, as `vessa sessions` names them) or not placed in time, a
 source warning, a repository no sykli judged, or GitHub not read; 1 the
 snapshot could not be written.
@@ -553,7 +554,8 @@ snapshot could not be written.
 requests of the work's owners as GitHub said at collect time, latest change
 first — how long ago, `repository#number` (`owner/repository#number` when
 more than one owner was asked), author, `draft` when it is one, title — 20
-of them, the rest counted. A collect asks for at most 100 and waits 30 s.
+of them, the rest counted. A collect keeps at most 100 (it asks for 101,
+to know whether there are more) and waits 30 s.
 When gh is missing, fails, does not answer in time, or answers what vessa
 cannot read (every field must be there, none is defaulted), or a clone's
 origin cannot be read for its owner, the digest says so under `now on
