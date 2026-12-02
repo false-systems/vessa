@@ -287,8 +287,8 @@ fn what_waits_does_not_make_the_line_repeat() {
     let given = temp("given");
     std::fs::create_dir_all(&given).unwrap();
     transcript(&given, 0, 10, 10);
-    std::fs::create_dir_all(state.join("ohjaa/proposals/ours")).unwrap();
-    std::fs::write(state.join("ohjaa/proposals/ours/one.md"), "x").unwrap();
+    std::fs::create_dir_all(state.join("ohjaa/proposals/mine")).unwrap();
+    std::fs::write(state.join("ohjaa/proposals/mine/one.md"), "x").unwrap();
     // A fresh snapshot that counts the proposal.
     let collected = line(&["collect"], &state, given.to_str().unwrap());
     assert!(collected.status.success(), "{}", stdout(&collected));
@@ -307,12 +307,34 @@ fn what_waits_does_not_make_the_line_repeat() {
     assert_eq!(log.lines().count(), 1, "{log}");
 
     // What waits changes: the line is due again.
-    std::fs::write(state.join("ohjaa/proposals/ours/two.md"), "x").unwrap();
+    std::fs::write(state.join("ohjaa/proposals/mine/two.md"), "x").unwrap();
     line(&["collect"], &state, given.to_str().unwrap());
     let third = at_a_terminal(&state, given.to_str().unwrap());
     assert!(
         third.contains("2 waiting for you (vessa digest)"),
         "{third:?}"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// Proposals that could not be counted are said on the line as unknown,
+/// never as nothing waiting.
+#[test]
+fn what_waits_unknown_is_said_never_nothing() {
+    let state = temp("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let given = temp("given");
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, 0, 10, 10);
+    // ohjaa's `machine` proposals folder is a file: it cannot be read.
+    std::fs::create_dir_all(state.join("ohjaa/proposals")).unwrap();
+    std::fs::write(state.join("ohjaa/proposals/machine"), "x").unwrap();
+    line(&["collect"], &state, given.to_str().unwrap());
+    let said = at_a_terminal(&state, given.to_str().unwrap());
+    assert!(
+        said.contains("what waits for you is unknown (vessa digest)"),
+        "{said:?}"
     );
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();

@@ -147,7 +147,10 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     let said = stdout(&out);
-    assert!(said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"), "{said}");
+    assert!(
+        said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"),
+        "{said}"
+    );
     assert!(!said.contains("older"), "{said}");
     assert!(
         said.contains("by agent: claude: 1 session · 1.4M in · unknown cache read · unknown cache write · 302k out"),
@@ -163,7 +166,10 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
         given.to_str().unwrap(),
     );
     let said = stdout(&out);
-    assert!(said.contains("older  900 in · unknown cache read · unknown cache write · 100 out"), "{said}");
+    assert!(
+        said.contains("older  900 in · unknown cache read · unknown cache write · 100 out"),
+        "{said}"
+    );
     assert!(!state.join("vessa/digest.json").exists());
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
@@ -179,7 +185,10 @@ fn the_digest_shows_cache_reads_and_writes() {
     let given = temp("given");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&given).unwrap();
-    for (id, read, write) in [("one", 834_000_000u64, 1_000_000u64), ("two", 800_000, 200_000)] {
+    for (id, read, write) in [
+        ("one", 834_000_000u64, 1_000_000u64),
+        ("two", 800_000, 200_000),
+    ] {
         transcript_usage(
             &given,
             id,
@@ -315,7 +324,10 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
         String::from_utf8_lossy(&out.stderr)
     );
     let said = stdout(&out);
-    assert!(said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"), "{said}");
+    assert!(
+        said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"),
+        "{said}"
+    );
     // The digest's collect refreshed the snapshot.
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
@@ -552,9 +564,9 @@ fn the_digest_names_the_work_and_what_waits() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(fake.join("sykli"), std::fs::Permissions::from_mode(0o755)).unwrap();
     // Three proposals wait for the person.
-    std::fs::create_dir_all(state.join("ohjaa/proposals/ours")).unwrap();
+    std::fs::create_dir_all(state.join("ohjaa/proposals/mine")).unwrap();
     for name in ["a.md", "b.md", "c.md"] {
-        std::fs::write(state.join("ohjaa/proposals/ours").join(name), "x").unwrap();
+        std::fs::write(state.join("ohjaa/proposals/mine").join(name), "x").unwrap();
     }
 
     let path = std::env::var_os("PATH").unwrap();
@@ -623,6 +635,88 @@ fn the_digest_names_the_work_and_what_waits() {
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
     std::fs::remove_dir_all(repo).unwrap();
+}
+
+/// What waits is counted as `ohjaa review --list` lists it: the `.md` files
+/// directly in ohjaa's proposals folders for `mine` and `machine`, and in
+/// each repository's folder under `repo`. Before, every file below the
+/// proposals folder counted, `.DS_Store` and a half-written `.tmp` too, and
+/// a folder that could not be read counted as none waiting.
+#[test]
+fn proposals_are_counted_as_ohjaa_lists_them() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript_usage(
+        &given,
+        "fresh",
+        0,
+        serde_json::json!({"input_tokens": 1, "output_tokens": 1,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
+    );
+    let proposals = state.join("ohjaa/proposals");
+    for (folder, files) in [
+        ("mine", &["a.md", ".DS_Store", "b.md.tmp", "notes.txt"][..]),
+        ("mine/older", &["c.md"][..]),
+        ("machine", &["d.md"][..]),
+        ("repo/L1dvcmsvd2lkZ2V0", &["e.md", "f.md"][..]),
+        // ohjaa keeps no `ours` scope: nothing there is listed.
+        ("ours", &["g.md"][..]),
+    ] {
+        std::fs::create_dir_all(proposals.join(folder)).unwrap();
+        for file in files {
+            std::fs::write(proposals.join(folder).join(file), "x").unwrap();
+        }
+    }
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = stdout(&out);
+    assert!(
+        said.contains("waiting for you: 4 proposals in ohjaa"),
+        "{said}"
+    );
+
+    // A proposals folder that cannot be read as one is a gap: unknown,
+    // said, exit 4, never none waiting.
+    std::fs::remove_dir_all(proposals.join("machine")).unwrap();
+    std::fs::write(proposals.join("machine"), "not a folder").unwrap();
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ohjaa's proposals"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(record["waiting"].is_null(), "{record}");
+    assert!(record["waiting_unread"].is_string(), "{record}");
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = stdout(&out);
+    assert!(said.contains("waiting for you: unknown ("), "{said}");
+    assert!(said.contains("not all read: proposals unknown"), "{said}");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
 }
 
 /// A session read only in part (a malformed line in its transcript) is a gap

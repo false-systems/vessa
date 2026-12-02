@@ -10,7 +10,7 @@
 //! session folders every vessa command reads, it asks other programs for
 //! the work: one `git rev-parse --show-toplevel` per folder those sessions
 //! ran in, one `sykli status --json` per repository found, and it counts
-//! the files in ohjaa's proposals folder; and one `gh api search/issues` for the
+//! ohjaa's proposals as `ohjaa review --list` lists them; and one `gh api search/issues` for the
 //! team's open pull requests, its only network use. A program that is
 //! missing, slow, or answers what vessa cannot read is said, never guessed.
 //!
@@ -91,9 +91,15 @@ pub(crate) struct Collected {
     /// or answer): then they, and their owners, are unknown, never none.
     #[serde(default)]
     pub work_unread: Option<String>,
-    /// Decisions waiting for the person: proposals in ohjaa's state.
+    /// Decisions waiting for the person: proposals in ohjaa's state, as
+    /// `ohjaa review --list` lists them. Unknown when they could not be
+    /// counted (`waiting_unread` says why), or in a snapshot from a vessa
+    /// that did not count them.
     #[serde(default)]
-    pub waiting: usize,
+    pub waiting: Option<usize>,
+    /// Why the proposals could not be counted.
+    #[serde(default)]
+    pub waiting_unread: Option<String>,
     /// The team's open work, as GitHub said at collect time; `owners` is
     /// empty when no repository of the work has its origin on GitHub.
     /// Absent only in a snapshot from a vessa that did not ask: a gap.
@@ -312,12 +318,12 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // network use of a collect (Yair, 2026-12-02: vessa shows what
     // teammates are doing, as ohjaa's digest did until 2026-11-12).
     let team = Some(read_now(&owners, &unread_owners));
-    // Waiting for the person: proposals in ohjaa's state, counted, nothing
-    // else read of them.
-    let waiting = state_dir()
-        .and_then(|vessa| vessa.parent().map(|state| state.join("ohjaa/proposals")))
-        .map(|proposals| count_files(&proposals))
-        .unwrap_or(0);
+    // Waiting for the person: proposals in ohjaa's state, counted as ohjaa
+    // lists them, nothing else read of them.
+    let (waiting, waiting_unread) = match ohjaa_proposals().and_then(|dir| count_proposals(&dir)) {
+        Ok(count) => (Some(count), None),
+        Err(why) => (None, Some(why)),
+    };
     let collected = Collected {
         schema: COLLECTED_SCHEMA.to_owned(),
         at: now.to_rfc3339(),
@@ -327,6 +333,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         repos,
         work_unread,
         waiting,
+        waiting_unread,
         now: team,
     };
     write(
@@ -361,6 +368,12 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         }
         if let Some(why) = collected.now.as_ref().and_then(|now| now.warning.as_ref()) {
             eprintln!("vessa: GitHub: {}", crate::render::for_terminal(why));
+        }
+        if let Some(why) = &collected.waiting_unread {
+            eprintln!(
+                "vessa: ohjaa's proposals: {}",
+                crate::render::for_terminal(why)
+            );
         }
         eprintln!(
             "vessa: not all read: {}",
@@ -416,6 +429,16 @@ fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSe
             }
         ));
     }
+    // Proposals not counted, or never counted by the vessa that wrote it.
+    if collected.waiting.is_none() {
+        said.push(format!(
+            "proposals unknown: {}",
+            collected
+                .waiting_unread
+                .as_deref()
+                .unwrap_or("this snapshot is from a vessa that did not count them")
+        ));
+    }
     // GitHub not read, or never asked by the vessa that wrote the snapshot.
     if collected
         .now
@@ -469,9 +492,9 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             );
         } else {
             println!("vessa digest: nothing was collected yet; run vessa collect");
-        if pending {
-            println!("a collect goes on in the background");
-        }
+            if pending {
+                println!("a collect goes on in the background");
+            }
         }
         return Ok(4);
     };
@@ -609,11 +632,21 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             text.push('\n');
         }
     }
-    if collected.waiting > 0 {
-        text.push_str(&format!(
+    match collected.waiting {
+        Some(0) => {}
+        Some(waiting) => text.push_str(&format!(
             "\nwaiting for you: {} in ohjaa (`ohjaa review`)\n",
-            crate::render::many(collected.waiting, "proposal")
-        ));
+            crate::render::many(waiting, "proposal")
+        )),
+        None => text.push_str(&format!(
+            "\nwaiting for you: unknown ({})\n",
+            crate::render::for_terminal(
+                collected
+                    .waiting_unread
+                    .as_deref()
+                    .unwrap_or("this snapshot is from a vessa that did not count them")
+            )
+        )),
     }
     // The window's sessions read only in part are gaps too, as they are in
     // `vessa sessions` and the line.
@@ -663,6 +696,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         "repos": collected.repos,
         "work_unread": collected.work_unread,
         "waiting": collected.waiting,
+        "waiting_unread": collected.waiting_unread,
         "now": collected.now,
     });
     if json {
@@ -1218,20 +1252,71 @@ fn output_within(
     })
 }
 
-/// Every regular file under `dir`, recursively: the count of what waits.
-fn count_files(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+/// ohjaa's proposals folder, found as ohjaa finds it: under
+/// `$XDG_STATE_HOME` when it is set and not empty, else under
+/// `~/.local/state`.
+fn ohjaa_proposals() -> Result<PathBuf, String> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let state = match (set("XDG_STATE_HOME"), set("HOME")) {
+        (Some(state), _) => PathBuf::from(state),
+        (None, Some(home)) => PathBuf::from(home).join(".local").join("state"),
+        (None, None) => {
+            return Err("neither XDG_STATE_HOME nor HOME names ohjaa's state".to_owned())
+        }
     };
+    Ok(state.join("ohjaa").join("proposals"))
+}
+
+/// The proposals waiting for a person, counted as `ohjaa review --list`
+/// lists them: the `.md` files directly in the `mine` and `machine`
+/// folders, and in each repository's folder under `repo`. A folder that is
+/// not there holds none, as ohjaa reads it; one that cannot be read is an
+/// error, never none. Proposed nodes already inside a knowledge scope, and
+/// whether each file reads as a proposal, are ohjaa's to say.
+fn count_proposals(proposals: &Path) -> Result<usize, String> {
     let mut count = 0;
-    for entry in entries.flatten() {
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => count += count_files(&entry.path()),
-            Ok(_) => count += 1,
-            Err(_) => {}
+    for scope in ["mine", "machine"] {
+        count += count_markdown(&proposals.join(scope))?;
+    }
+    if let Some(entries) = entries(&proposals.join("repo"))? {
+        for entry in entries {
+            let path = entry
+                .map_err(|error| format!("{} cannot be read: {error}", proposals.display()))?
+                .path();
+            if path.is_dir() {
+                count += count_markdown(&path)?;
+            }
         }
     }
-    count
+    Ok(count)
+}
+
+/// The `.md` files directly in `dir`, as ohjaa takes them; none when `dir`
+/// is not there.
+fn count_markdown(dir: &Path) -> Result<usize, String> {
+    let Some(entries) = entries(dir)? else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("{} cannot be read: {error}", dir.display()))?
+            .path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// A folder's entries, `None` when it is not there; any other failure is
+/// said.
+fn entries(dir: &Path) -> Result<Option<std::fs::ReadDir>, String> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{} cannot be read: {error}", dir.display())),
+    }
 }
 
 fn state_dir() -> Option<PathBuf> {

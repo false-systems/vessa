@@ -520,7 +520,10 @@ roots at collect time. A
 sykli that cannot run, or answers what vessa cannot read, is said as that,
 never guessed. The line carries what waits too: a fresh snapshot appends
 `· 3 waiting for you (vessa digest)` to the terminal line, so the terminal
-opening is where the person learns there is something to decide.
+opening is where the person learns there is something to decide, or `·
+what waits for you is unknown (vessa digest)` when the proposals could not
+be counted. With `--json`, `waiting` is the count, null when unknown, and
+`waiting_unread` says why.
 
 ```sh
 vessa collect               # gather the snapshot now, and say what it read
@@ -537,8 +540,15 @@ sources' warnings and how many sessions no record places in time. One
 collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
-status --json` once per repository found, and counts the files in
-`$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh api
+status --json` once per repository found, and counts the proposals
+waiting in ohjaa's state as `ohjaa review --list` lists them: the `.md`
+files directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`,
+and in each repository's folder under `repo/` (`~/.local/state` when
+`XDG_STATE_HOME` is not set, as ohjaa finds it). A folder that is not
+there holds none, as ohjaa reads it; one that cannot be read leaves what
+waits unknown (`waiting for you: unknown (why)`), a gap. A proposed node
+already inside a knowledge scope, and whether each file reads as a
+proposal, are ohjaa's to say: `ohjaa review --list` lists them. Its one network use is one `gh api
 search/issues` (open pull requests) for the GitHub owners of those repositories, read from
 each clone's `origin` by `git remote get-url origin` (one per repository;
 it applies `insteadOf` aliases, as a fetch does). Every program it asks gets 30 s; one that does not answer in
@@ -547,7 +557,8 @@ another reason than "not a git repository", leaves that work, and so its
 owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 4 partial, said on stderr with each reason: a session read only in part
 (its limitations, as `vessa sessions` names them) or not placed in time, a
-source warning, a repository no sykli judged, or GitHub not read; 1 the
+source warning, a repository no sykli judged, proposals not counted, or
+GitHub not read; 1 the
 snapshot could not be written.
 
 `now on GitHub` is what the team is doing, on any machine: the open pull

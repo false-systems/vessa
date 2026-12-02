@@ -32,8 +32,8 @@ session files.
 No build dependency on any other repository. At run time `collect` (and a
 `digest` that collects) asks other programs only as programs on PATH: `git
 rev-parse` per session folder and `sykli status --json` per repository, and
-it counts the files in ohjaa's proposals folder (none there counts as none
-waiting); a program that is missing, slow or unreadable is said, never
+it counts ohjaa's proposals as `ohjaa review --list` does (a folder not
+there holds none; one that cannot be read is a gap); a program that is missing, slow or unreadable is said, never
 guessed. `collect` also asks GitHub once, through `gh api search/issues`,
 for the open pull requests of the work's GitHub owners: what teammates are
 doing (Yair, 2026-12-02; ohjaa's digest showed it until 2026-11-12).
