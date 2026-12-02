@@ -989,7 +989,11 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
     let read = sykli(root, &["status", "--json"], "sykli-branch-status.v1")?
         .map_err(|why| format!("sykli status failed in {}: {why}", root.display()))?;
     state.remote = read["remote"].as_str().map(str::to_owned);
-    let base = &read["base"];
+    // `base` is there, null when sykli names no default branch; absent is
+    // an answer vessa cannot read.
+    let Some(base) = read.get("base") else {
+        return Err("sykli's answer does not say its base".to_owned());
+    };
     if base.is_null() {
         // sykli says why it names no default branch, among its warnings;
         // those about this clone's own branches open with the branch's name.

@@ -1343,6 +1343,12 @@ fn sykli_failing_is_a_gap() {
         ][..],
         // The commit's answer is not JSON.
         &[("sykli-commit-answer", "not json")][..],
+        // A branch status that does not say its base at all: not the
+        // explicit null sykli writes for a default branch it cannot name.
+        &[(
+            "sykli-answer",
+            "{\"schema\": \"sykli-branch-status.v1\", \"remote\": \"origin\", \"branches\": [], \"warnings\": []}",
+        )][..],
         // A pass, beside runs sykli could not read: evidence missing.
         &[(
             "sykli-commit-answer",

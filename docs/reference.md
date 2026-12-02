@@ -542,8 +542,9 @@ commit carries no contract, which sykli says with exit 2 as `commit <hex>
 has no <contract>`, the proof is `unknown` and sykli's reason is shown:
 `… unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
 shows sykli's word for it; and where sykli names no default branch, the
-row says `default branch unknown` with sykli's warning. Those are facts,
-not gaps. Every other exit 2 (sykli could not read the repository, its
+row says `default branch unknown` with sykli's warning (sykli writes
+`base` as null then; an answer with no `base` at all is one vessa cannot
+read). Those are facts, not gaps. Every other exit 2 (sykli could not read the repository, its
 receipts or its runs) is missing evidence, and so is a verdict beside runs
 sykli lists as unreadable (`unreadable_runs`), and sykli that cannot
 run, does not answer in time, fails otherwise, or answers what vessa
