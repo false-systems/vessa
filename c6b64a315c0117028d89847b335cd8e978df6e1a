@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "c6b64a315c0117028d89847b335cd8e978df6e1a",
+  "head": "74e03796c47c84679ff94d5c7bbb83c820844232",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:839 Reading the raw `origin` value bypasses Git’s `url.*.insteadOf` rewrites, so a clone that resolves to GitHub through an alias can be omitted from the search while `collect` exits 0."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1041 Discarding pipe read errors allows `collect` to accept a partial subprocess response as complete, contrary to the repository’s requirement to report unreadable answers."
+    },
+    {
+      "level": "look",
+      "text": "src/digest.rs:274 When several folders fail discovery, the snapshot retains only the first diagnostic, leaving the other affected folders and their failure reasons unavailable in either `collect` or `digest`."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796176093,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
