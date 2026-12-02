@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "a6fcdc7f12bb64848a8df23378709a6e582d8143",
+  "head": "8fd82c15e8e46d1fdd14e4d646f19d8aacba9e4d",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:663` — Every nonzero `git rev-parse` exit is treated as “no repository,” so Git failures such as dubious ownership silently drop the repository and its GitHub owner and can leave `collect` exiting 0."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:264` — A timeout in one session folder stops discovery for every later folder, dropping repositories and owners that Git could still read."
+    },
+    {
+      "level": "look",
+      "text": "`src/digest.rs:327` — Standalone `collect` reports GitHub and Sykli failures only as gap summaries that point to sections it does not print, leaving the actual reasons in the snapshot."
+    },
+    {
+      "level": "look",
+      "text": "`docs/reference.md:556` — The reference says `collect` asks GitHub for at most 100 pull requests, but it requests 101 and keeps up to 100."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796175684,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
