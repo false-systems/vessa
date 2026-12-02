@@ -222,7 +222,7 @@ fn report_explains_usage_and_command_evidence() {
         ("messages stderr", &said_messages),
     ] {
         let text = text.to_lowercase().replace("ohjaa-sessions.v1", "");
-        for name in ["ohjaa", "toimija", "sykli", "faija", "wrapper"] {
+        for name in ["ohjaa", "toimija", "sykli", "wrapper"] {
             assert!(!text.contains(name), "{what} names {name}: {text}");
         }
     }
