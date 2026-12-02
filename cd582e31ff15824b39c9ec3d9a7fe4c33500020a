@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "cd582e31ff15824b39c9ec3d9a7fe4c33500020a",
+  "head": "0930aebce1d54ef2f1d0afdfaa505ca1ecfa64ab",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:809` — An unsupported GitHub origin URL is copied verbatim into `collected.json` and digest output, exposing any credentials embedded in the URL."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:246` — A missing Git executable or failed repository lookup silently drops the repository and its GitHub owner, allowing `collect` to exit 0 with incomplete coverage."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:769` — The new origin lookup has no timeout, so a stalled `git config` can hold the collection lock indefinitely."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:905` — A malformed `updatedAt` string passes validation, can put a pull request in the wrong order, and leaves the digest reporting exit 0."
+    },
+    {
+      "level": "look",
+      "text": "`src/digest.rs:862` — `now.more` is true whenever the search reaches 100 results, so JSON consumers cannot distinguish exactly 100 open pull requests from a truncated search."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796175541,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
