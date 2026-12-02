@@ -689,7 +689,7 @@ fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
         scripts.push((
             "gh",
             format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\necho '{answer}'\n",
+                "#!/bin/sh\necho \"$@\" >> '{}'\necho '{answer}'\n",
                 bin.join("gh-args").display()
             ),
         ));
@@ -791,6 +791,7 @@ fn now_is_the_teams_open_work_as_github_says_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     let asked = std::fs::read_to_string(bin.join("gh-args")).unwrap();
+    assert_eq!(asked.lines().count(), 1, "one question to GitHub: {asked}");
     assert!(asked.starts_with("search prs"), "{asked}");
     assert!(asked.contains("--owner acme"), "{asked}");
     assert!(asked.contains("--state open"), "{asked}");

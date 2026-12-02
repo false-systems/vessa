@@ -548,11 +548,14 @@ snapshot could not be written.
 
 `now on GitHub` is what the team is doing, on any machine: the open pull
 requests of the work's owners as GitHub said at collect time, latest change
-first — how long ago, `repository#number`, author, `draft` when it is one,
-title — 20 of them, the rest counted. A collect asks for at most 100. When
-gh is missing, fails or answers what vessa cannot read, the digest says
-`now on GitHub: not read (why)` and counts it as a gap; it never says none
-are open unless GitHub said so. With `--json`, `now` holds `owners`,
+first — how long ago, `repository#number` (`owner/repository#number` when
+more than one owner was asked), author, `draft` when it is one, title — 20
+of them, the rest counted. A collect asks for at most 100 and waits 30 s.
+When gh is missing, fails, does not answer in time, or answers what vessa
+cannot read (every field must be there, none is defaulted), or a clone's
+git config cannot be read for its owner, the digest says so under `now on
+GitHub` and counts it as a gap; it never says none are open unless GitHub
+said so. With `--json`, `now` holds `owners`,
 `pull_requests` (`repository` as `owner/name`, `number`, `author`, `draft`,
 `title`, `updated_at`, `url`), `more` and `warning`; it is null when no
 repository of the work has its origin on GitHub.

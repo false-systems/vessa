@@ -10,8 +10,9 @@
 //! session folders every vessa command reads, it asks other programs for
 //! the work: one `git rev-parse --show-toplevel` per folder those sessions
 //! ran in, one `sykli status --json` per repository found, and it counts
-//! the files in ohjaa's proposals folder. No network; a program that is
-//! missing or answers what vessa cannot read is said, never guessed.
+//! the files in ohjaa's proposals folder; and one `gh search prs` for the
+//! team's open pull requests, its only network use. A program that is
+//! missing, slow, or answers what vessa cannot read is said, never guessed.
 //!
 //! `digest` shows what happened since the last digest (or `--since`, which
 //! moves no cursor), from that snapshot: one line per session, a day at a
@@ -244,6 +245,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // The GitHub owners of those repositories, from each clone's own config
     // file (the same `rev-parse` names its git folder; no git call more).
     let mut owners: Vec<String> = Vec::new();
+    let mut unread_owners: Vec<String> = Vec::new();
     for cwd in &folders {
         let Ok(said) = git(
             cwd,
@@ -265,10 +267,13 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         if roots.contains(&root) {
             continue;
         }
-        if let Some(owner) = github_owner(Path::new(common)) {
-            if !owners.contains(&owner) {
-                owners.push(owner);
-            }
+        match github_owner(Path::new(common)) {
+            Ok(Some(owner)) if !owners.contains(&owner) => owners.push(owner),
+            Ok(_) => {}
+            Err(why) => unread_owners.push(format!(
+                "the GitHub owner of {} is unknown: {why}",
+                root.display()
+            )),
         }
         roots.push(root);
     }
@@ -278,7 +283,8 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // The team's open work: one question to GitHub for all owners, the one
     // network use of a collect (Yair, 2026-12-02: vessa shows what
     // teammates are doing, as ohjaa's digest did until 2026-11-12).
-    let team = (!owners.is_empty()).then(|| read_now(&owners));
+    let team = (!owners.is_empty() || !unread_owners.is_empty())
+        .then(|| read_now(&owners, &unread_owners));
     // Waiting for the person: proposals in ohjaa's state, counted, nothing
     // else read of them.
     let waiting = state_dir()
@@ -724,7 +730,11 @@ fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
     }
     for pr in team.pull_requests.iter().take(NOW_SHOWN) {
         let ago = parse(&pr.updated_at).map_or_else(|| "?".to_owned(), |at| age(as_of - at));
-        let name = pr.repository.rsplit('/').next().unwrap_or(&pr.repository);
+        let name = if team.owners.len() > 1 {
+            pr.repository.as_str()
+        } else {
+            pr.repository.rsplit('/').next().unwrap_or(&pr.repository)
+        };
         text.push_str(&format!(
             "  {ago:>4}  {}#{}  {}  {}{}\n",
             clean(name),
@@ -759,117 +769,223 @@ fn age(delta: chrono::TimeDelta) -> String {
 
 /// The GitHub owner of a clone's `origin`, read from its git config file
 /// in `common` (the clone's git folder): `https://github.com/OWNER/…`,
-/// `git@github.com:OWNER/…` or `ssh://git@github.com/OWNER/…`. None for
-/// any other host, or no origin.
-fn github_owner(common: &Path) -> Option<String> {
-    let config = std::fs::read_to_string(common.join("config")).ok()?;
+/// `git@github.com:OWNER/…` or `ssh://git@github.com/OWNER/…`, quoted or
+/// not. `Ok(None)` for no origin or another host; an error when the file
+/// cannot be read, so the clone is said rather than skipped.
+fn github_owner(common: &Path) -> Result<Option<String>, String> {
+    let path = common.join("config");
+    let config = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
     let mut in_origin = false;
     for line in config.lines() {
         let line = line.trim();
-        if line.starts_with('[') {
-            in_origin = line == "[remote \"origin\"]";
+        if let Some(header) = line.strip_prefix('[') {
+            // `[remote "origin"]`: the section's name is any case, the
+            // subsection's exact.
+            let header = header.trim_end_matches(']').trim();
+            in_origin = header
+                .split_once(char::is_whitespace)
+                .is_some_and(|(section, sub)| {
+                    section.eq_ignore_ascii_case("remote") && sub.trim() == "\"origin\""
+                });
             continue;
         }
-        let Some(url) = line
-            .strip_prefix("url")
-            .map(str::trim_start)
-            .and_then(|rest| rest.strip_prefix('='))
-            .filter(|_| in_origin)
-        else {
+        if !in_origin {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let url = url.trim();
-        let path = url
+        if !key.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let url = value.trim().trim_matches('"');
+        let Some(path) = url
             .strip_prefix("https://github.com/")
             .or_else(|| url.strip_prefix("git@github.com:"))
-            .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
-        return path
+            .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        else {
+            return Ok(None);
+        };
+        return Ok(path
             .split('/')
             .next()
             .filter(|owner| !owner.is_empty())
-            .map(str::to_owned);
+            .map(str::to_owned));
     }
-    None
+    Ok(None)
 }
 
+/// How long a collect waits for GitHub's answer.
+const GH_WAITS: Duration = Duration::from_secs(30);
+
 /// The owners' open pull requests, latest change first, from one `gh
-/// search prs`. gh absent, failing, or answering what vessa cannot read is
-/// the warning — never an empty list said as none open.
-fn read_now(owners: &[String]) -> Now {
+/// search prs`; `unread` names the clones whose owner could not be read.
+/// gh absent, failing, slow or answering what vessa cannot read is the
+/// warning — never an empty list said as none open.
+fn read_now(owners: &[String], unread: &[String]) -> Now {
     let mut now = Now {
         owners: owners.to_vec(),
         pull_requests: Vec::new(),
         more: false,
         warning: None,
     };
-    let limit = SEARCH_LIMIT.to_string();
-    let mut command = std::process::Command::new("gh");
-    command.args([
-        "search",
-        "prs",
-        "--state",
-        "open",
-        "--sort",
-        "updated",
-        "--order",
-        "desc",
-        "--limit",
-        &limit,
-        "--json",
-        "repository,number,author,isDraft,title,updatedAt,url",
-    ]);
-    for owner in owners {
-        command.args(["--owner", owner]);
-    }
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) => {
-            now.warning = Some(format!("gh cannot run: {error}"));
-            return now;
+    let mut problems: Vec<String> = unread.to_vec();
+    if !owners.is_empty() {
+        let limit = SEARCH_LIMIT.to_string();
+        let mut command = std::process::Command::new("gh");
+        command.args([
+            "search",
+            "prs",
+            "--state",
+            "open",
+            "--sort",
+            "updated",
+            "--order",
+            "desc",
+            "--limit",
+            &limit,
+            "--json",
+            "repository,number,author,isDraft,title,updatedAt,url",
+        ]);
+        for owner in owners {
+            command.args(["--owner", owner]);
         }
-    };
-    if !output.status.success() {
-        let why = String::from_utf8_lossy(&output.stderr);
-        now.warning = Some(format!(
-            "gh search prs exited {}: {}",
-            output.status.code().unwrap_or(-1),
-            why.lines().next().unwrap_or("").trim()
-        ));
-        return now;
-    }
-    let read: Vec<serde_json::Value> = match serde_json::from_slice(&output.stdout) {
-        Ok(read) => read,
-        Err(error) => {
-            now.warning = Some(format!("gh's answer is not a JSON list: {error}"));
-            return now;
+        match output_within(command, GH_WAITS) {
+            Err(why) => problems.push(why),
+            Ok(output) if !output.status.success() => {
+                let why = String::from_utf8_lossy(&output.stderr);
+                problems.push(format!(
+                    "gh search prs exited {}: {}",
+                    output.status.code().unwrap_or(-1),
+                    why.lines().next().unwrap_or("").trim()
+                ));
+            }
+            Ok(output) => match pull_requests(&output.stdout) {
+                Err(why) => problems.push(why),
+                Ok((read, unreadable)) => {
+                    now.more = read.len() + unreadable >= SEARCH_LIMIT;
+                    now.pull_requests = read;
+                    if unreadable > 0 {
+                        problems.push(format!(
+                            "{} vessa cannot read",
+                            crate::render::many(unreadable, "pull request")
+                        ));
+                    }
+                }
+            },
         }
-    };
-    now.more = read.len() >= SEARCH_LIMIT;
-    for item in &read {
+    }
+    if !problems.is_empty() {
+        now.warning = Some(problems.join("; "));
+    }
+    now
+}
+
+/// The pull requests in gh's answer, latest change first, and how many it
+/// named that vessa cannot read: every field must be there with its type,
+/// none is defaulted. An answer that is not a JSON list is an error.
+fn pull_requests(answer: &[u8]) -> Result<(Vec<OpenPr>, usize), String> {
+    let items: Vec<serde_json::Value> = serde_json::from_slice(answer)
+        .map_err(|error| format!("gh's answer is not a JSON list: {error}"))?;
+    let mut read = Vec::new();
+    let mut unreadable = 0;
+    for item in &items {
         let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-        let (Some(repository), Some(number), Some(updated_at), Some(url)) = (
+        match (
             text(&item["repository"]["nameWithOwner"]),
             item["number"].as_u64(),
+            text(&item["author"]["login"]),
+            item["isDraft"].as_bool(),
+            text(&item["title"]),
             text(&item["updatedAt"]),
             text(&item["url"]),
-        ) else {
-            now.warning = Some("gh named a pull request vessa cannot read".to_owned());
-            continue;
-        };
-        now.pull_requests.push(OpenPr {
-            repository,
-            number,
-            author: text(&item["author"]["login"]).unwrap_or_else(|| "unknown".to_owned()),
-            draft: item["isDraft"].as_bool().unwrap_or(false),
-            title: text(&item["title"]).unwrap_or_default(),
-            updated_at,
-            url,
-        });
+        ) {
+            (
+                Some(repository),
+                Some(number),
+                Some(author),
+                Some(draft),
+                Some(title),
+                Some(updated_at),
+                Some(url),
+            ) => read.push(OpenPr {
+                repository,
+                number,
+                author,
+                draft,
+                title,
+                updated_at,
+                url,
+            }),
+            _ => unreadable += 1,
+        }
     }
-    // GitHub's order, made sure: RFC 3339 in UTC sorts as time.
-    now.pull_requests
-        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    now
+    // RFC 3339 in UTC sorts as time.
+    read.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok((read, unreadable))
+}
+
+/// Run `command` and take its output, stopping it when it has not ended
+/// within `waits`: a stalled program must not hold the collect lock.
+fn output_within(
+    mut command: std::process::Command,
+    waits: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Read as _;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program} cannot run: {error}"))?;
+    // Read both pipes while waiting, so a long answer cannot fill one and
+    // stall the program.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let deadline = std::time::Instant::now() + waits;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{program} did not answer within {} s",
+                    waits.as_secs_f64()
+                ));
+            }
+            Err(error) => return Err(format!("{program} cannot be waited for: {error}")),
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// Every regular file under `dir`, recursively: the count of what waits.
@@ -1020,12 +1136,122 @@ mod tests {
             let dir = config(&format!(
                 "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://github.com/other/demo.git\n[remote \"origin\"]\n\turl = {url}\n"
             ));
-            assert_eq!(github_owner(&dir).as_deref(), owner, "{url}");
+            assert_eq!(github_owner(&dir).unwrap().as_deref(), owner, "{url}");
             std::fs::remove_dir_all(dir).unwrap();
         }
         // No origin: no owner, whatever other remotes say.
         let dir = config("[remote \"upstream\"]\n\turl = https://github.com/other/demo.git\n");
-        assert_eq!(github_owner(&dir), None);
+        assert_eq!(github_owner(&dir).unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Git's own spellings: a quoted value, a capitalised section, `url=`
+    /// without spaces.
+    #[test]
+    fn the_owner_is_read_however_git_writes_the_config() {
+        for text in [
+            "[remote \"origin\"]\n\turl = \"https://github.com/acme/demo.git\"\n",
+            "[Remote \"origin\"]\n\turl=https://github.com/acme/demo.git\n",
+            "[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\turl = git@github.com:acme/demo.git\n",
+        ] {
+            let dir = config(text);
+            assert_eq!(github_owner(&dir).unwrap().as_deref(), Some("acme"), "{text}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A clone whose config cannot be read is said, never skipped: its
+    /// owner might be one nobody asked.
+    #[test]
+    fn a_config_that_cannot_be_read_is_said() {
+        let dir = config("");
+        std::fs::remove_file(dir.join("config")).unwrap();
+        assert!(github_owner(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every field of a pull request is read as GitHub names it; one that
+    /// is missing or of another type is said, never a default.
+    #[test]
+    fn a_pull_request_vessa_cannot_read_is_said_never_defaulted() {
+        let whole = serde_json::json!({
+            "author": {"login": "dima"}, "isDraft": true, "number": 7,
+            "repository": {"name": "demo", "nameWithOwner": "acme/demo"},
+            "title": "Enrol", "updatedAt": "2026-12-02T00:00:00Z",
+            "url": "https://github.com/acme/demo/pull/7"
+        });
+        let (read, problems) = pull_requests(&serde_json::to_vec(&[&whole]).unwrap()).unwrap();
+        assert_eq!((read.len(), problems), (1, 0));
+        assert!(read[0].draft);
+        for field in [
+            "isDraft",
+            "title",
+            "author",
+            "number",
+            "updatedAt",
+            "url",
+            "repository",
+        ] {
+            let mut broken = whole.clone();
+            broken.as_object_mut().unwrap().remove(field);
+            let (read, problems) =
+                pull_requests(&serde_json::to_vec(&[&whole, &broken]).unwrap()).unwrap();
+            assert_eq!((read.len(), problems), (1, 1), "without {field}");
+        }
+        let mut odd = whole.clone();
+        odd["isDraft"] = serde_json::json!("yes");
+        let (_, problems) = pull_requests(&serde_json::to_vec(&[&odd]).unwrap()).unwrap();
+        assert_eq!(problems, 1);
+        assert!(pull_requests(b"{}").is_err(), "not a list");
+    }
+
+    /// With more than one owner, a row names its owner: two `demo#7` of
+    /// two owners are two pull requests.
+    #[test]
+    fn rows_name_the_owner_when_more_than_one_was_asked() {
+        let pr = |owner: &str| OpenPr {
+            repository: format!("{owner}/demo"),
+            number: 7,
+            author: "dima".into(),
+            draft: false,
+            title: "Enrol".into(),
+            updated_at: "2026-12-02T00:00:00Z".into(),
+            url: String::new(),
+        };
+        let as_of = parse("2026-12-02T01:00:00Z").unwrap();
+        let one = Now {
+            owners: vec!["acme".into()],
+            pull_requests: vec![pr("acme")],
+            more: false,
+            warning: None,
+        };
+        assert!(now_text(&one, as_of).contains("  demo#7  dima"));
+        let two = Now {
+            owners: vec!["acme".into(), "beta".into()],
+            pull_requests: vec![pr("acme"), pr("beta")],
+            more: false,
+            warning: None,
+        };
+        let said = now_text(&two, as_of);
+        assert!(
+            said.contains("acme/demo#7") && said.contains("beta/demo#7"),
+            "{said}"
+        );
+    }
+
+    /// A program that does not answer in time is stopped and said.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_hangs_is_stopped_and_said() {
+        let started = std::time::Instant::now();
+        let mut sleeper = std::process::Command::new("sleep");
+        sleeper.arg("5");
+        let said = output_within(sleeper, Duration::from_millis(200));
+        assert!(said.is_err_and(|why| why.contains("did not answer")));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut echo = std::process::Command::new("echo");
+        echo.arg("hi");
+        let out = output_within(echo, Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
     }
 }
