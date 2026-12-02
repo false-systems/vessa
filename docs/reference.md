@@ -58,7 +58,7 @@ Contents:
 | `vessa line` | What happened, for a person at a terminal's opening: the agent sessions started today (UTC) and their usage, one line. See [The terminal line](#the-terminal-line). |
 | `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings; their repositories, judged by `git` and `sykli`; the proposals waiting in ohjaa; and the open pull requests of the repositories' GitHub owners, asked of GitHub through `gh`. |
 | `vessa digest` | What happened since the last digest (`--since` asks instead), from that snapshot: a line per session, who is live, gaps said as gaps. See [The digest](#the-digest). |
-| `vessa share` | Shares your usage in this repository with its team: one record (your git name and email; per session its id, times, branch, provider and model names, token counts and limitation kinds), committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
+| `vessa share` | Shares your usage in this repository with its team: one record (your git name and email; per session its id, its subagents' ids, times, branch, provider and model names, token counts and limitation kinds), committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
 | `vessa team` | What the team shared: each person's latest share, and a team total. `--by agent\|model\|week\|branch`, `--no-fetch`, `--remote`. |
 
 Every command accepts these options:
@@ -542,12 +542,16 @@ contracts. It is
 not this clone's own branch of that name, which may be far behind. Nothing
 is fetched: a clone not fetched lately shows an older commit. An answer
 for another commit than the tip, or a verdict other than those five, is
-one vessa cannot read. Where sykli says with exit 2 that the commit has
-no `sykli.json` (`commit <hex> has no sykli.json`), vessa looks for a
-`sykli.rs` there (one `git ls-tree`, only then): a commit with one has a
-contract vessa does not judge, a gap (`not judged (its contract is
-sykli.rs, which vessa does not judge)`); a commit with neither has no
-contract, the proof is `unknown` and sykli's reason is shown:
+one vessa cannot read. vessa also looks for a `sykli.rs` at the tip (one
+`git ls-tree`): a tip with both contracts is gated by `sykli.rs`, so a
+verdict by its `sykli.json` is a gap (`not judged (both contracts
+present; sykli's gate uses sykli.rs)`). Where sykli says with exit 2 that
+the tip has no `sykli.json`, in its own words of that commit (`commit
+<hex> has no sykli.json`, the hex the tip's id or a prefix of at least 7
+of it; any other wording is a gap), a tip with `sykli.rs` has a contract
+vessa does not judge, a gap (`not judged (its contract is sykli.rs, which
+vessa does not judge)`); a tip with neither has no contract, the proof is
+`unknown` and sykli's reason is shown:
 `… unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
 shows sykli's word for it; and where sykli names no default branch, the
 row says `default branch unknown` with sykli's warning (sykli writes
@@ -587,7 +591,7 @@ taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
 ran in, `sykli status --json` and `sykli status --commit <commit>
 --contract sykli.json --json` once per repository found (and, as said
-above, at most one `git rev-parse` and one `git ls-tree` more per
+above, one `git ls-tree` and at most one `git rev-parse` more per
 repository), and counts the proposal files waiting in
 ohjaa's state, the ones `ohjaa review --list` takes up: the `.md` files
 directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`, and
@@ -613,7 +617,7 @@ owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 (its limitations, as `vessa sessions` names them) or not placed in time, a
 source warning, a repository sykli could not judge (sykli could not run,
 did not answer in time, exited other than 0, exited 2 for any reason but a
-commit with no `sykli.json`, judged a commit governed by `sykli.rs`,
+commit with no `sykli.json`, judged a tip that carries `sykli.rs`,
 listed runs it could not read, answered for another commit, gave a
 verdict it does not document, or answered what vessa cannot read; a
 commit with neither `sykli.json` nor `sykli.rs` is shown with sykli's
@@ -1485,6 +1489,11 @@ say:
 - fork history inherited without its original source;
 - model rerouting that the logs do not record;
 - requests that were never logged;
+- a clone made with `git clone --separate-git-dir`: its common git folder
+  is not a `.git` folder inside its main worktree, so `collect` cannot tell
+  which worktree is the main one and asks sykli in the first worktree a
+  session ran in, where receipts kept only in the main worktree may be
+  missed;
 - agent runs that keep no session file. vessa cannot detect them: their
   sessions and tokens are in no count, and nothing says they ran. `sykli
   review` runs Codex as `codex exec --ephemeral`, which writes no session
