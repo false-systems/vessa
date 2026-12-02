@@ -1440,7 +1440,11 @@ say:
 - schema versions it does not support;
 - fork history inherited without its original source;
 - model rerouting that the logs do not record;
-- requests that were never logged.
+- requests that were never logged;
+- agent runs that keep no session file. vessa cannot detect them: their
+  sessions and tokens are in no count, and nothing says they ran. `sykli
+  review` runs Codex as `codex exec --ephemeral`, which writes no session
+  file, so the reviews it runs with Codex are such runs.
 
 ## Development
 
