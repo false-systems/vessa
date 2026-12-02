@@ -116,14 +116,17 @@ enum Cmd {
     ///
     /// The work: one `git rev-parse --show-toplevel --git-common-dir` per
     /// folder the sessions ran in (the worktrees of one clone are one
-    /// repository), one `sykli status --json` per repository found, and
+    /// repository); per repository found, `sykli status --json` for its
+    /// remote's default branch and `sykli status --commit` for that
+    /// commit's proof; and
     /// the proposals waiting in ohjaa's state, counted as `ohjaa review
     /// --list` lists them. The team's work: one
     /// `gh api search/issues` for the open pull requests of those repositories'
     /// GitHub owners (read from each clone's `origin`), its only network
     /// use. Partial (exit 4, said on stderr): a session read only in part
-    /// or not placed in time, a source warning, a repository no sykli
-    /// judged, proposals that could not be counted, or GitHub not read.
+    /// or not placed in time, a source warning, a repository sykli could
+    /// not be asked about (sykli saying why it cannot judge is shown, not a
+    /// gap), proposals that could not be counted, or GitHub not read.
     Collect {
         /// Started by `digest`: says nothing.
         #[arg(long, hide = true)]

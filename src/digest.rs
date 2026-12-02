@@ -10,7 +10,8 @@
 //! session folders every vessa command reads, it asks other programs for
 //! the work: one `git rev-parse --show-toplevel --git-common-dir` per
 //! folder those sessions ran in (the worktrees of one clone are one
-//! repository), one `sykli status --json` per repository found, and it counts
+//! repository), `sykli status --json` and `sykli status --commit` per
+//! repository found for its remote's default branch, and it counts
 //! ohjaa's proposals as `ohjaa review --list` lists them; and one `gh api search/issues` for the
 //! team's open pull requests, its only network use. A program that is
 //! missing, slow, or answers what vessa cannot read is said, never guessed.
@@ -146,18 +147,36 @@ const SEARCH_LIMIT: usize = 100;
 /// How many of them a digest lists; the rest are counted.
 const NOW_SHOWN: usize = 20;
 
-/// One repository the work touched, as the digest reports it.
+/// One clone the work touched, as the digest reports it.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub(crate) struct RepoState {
-    /// The git root's folder name.
+    /// The clone's name: its main worktree's folder name.
     pub name: String,
-    /// The git root, absolute.
+    /// The worktree sykli was asked in, absolute.
     pub root: String,
-    /// The default branch's proof there, as sykli says it: `proven`,
-    /// `failed`, `none` — or `unknown`, with `warning` saying why.
+    /// The remote sykli judges against, as it names it (`origin`).
+    #[serde(default)]
+    pub remote: Option<String>,
+    /// That remote's default branch, as sykli names it; none when sykli
+    /// names none (`reason` says why).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// The commit that branch points to, as this clone last fetched it.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// That commit's proof, as sykli says it: `proven`, `failed`, `none`,
+    /// `pending`, `conflict`, or `unknown`.
     pub proof: String,
+    /// sykli's own reason, when it gives one: why the proof is unknown or
+    /// a conflict, or why no default branch is named. A fact, not a gap.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// How far this clone's own branch of that name is ahead of and behind
+    /// it; none when the clone has none or sykli could not count.
     pub ahead: Option<u64>,
     pub behind: Option<u64>,
+    /// Why sykli could not be asked, or what it answered that vessa cannot
+    /// read: a gap.
     pub warning: Option<String>,
 }
 
@@ -646,20 +665,9 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         ));
     }
     if !collected.repos.is_empty() {
-        text.push_str("\nthe work\n");
+        text.push_str("\nthe work (each remote's default branch, as this clone last fetched it)\n");
         for repo in &collected.repos {
-            let mut line = format!("  {}  main {}", repo.name, repo.proof);
-            if let Some(ahead) = repo.ahead.filter(|ahead| *ahead > 0) {
-                line.push_str(&format!(", {ahead} ahead"));
-            }
-            if let Some(behind) = repo.behind.filter(|behind| *behind > 0) {
-                line.push_str(&format!(", {behind} behind"));
-            }
-            if let Some(why) = &repo.warning {
-                line.push_str(&format!(" ({why})"));
-            }
-            text.push_str(&line);
-            text.push('\n');
+            text.push_str(&format!("  {}\n", work_line(repo)));
         }
     }
     match collected.waiting {
@@ -785,6 +793,37 @@ fn tokens(counts: &Tokens) -> String {
         .join(" · ")
 }
 
+/// One clone of the work, as the digest says it: its name, then origin's
+/// default branch, its commit and that commit's proof with sykli's reason;
+/// or why sykli names no default branch; or why sykli could not be asked.
+fn work_line(repo: &RepoState) -> String {
+    let clean = crate::render::for_terminal;
+    let mut line = clean(&repo.name);
+    if let Some(why) = &repo.warning {
+        line.push_str(&format!("  not judged ({})", clean(why)));
+        return line;
+    }
+    match (&repo.branch, &repo.commit) {
+        (Some(branch), Some(commit)) => {
+            let branch = match &repo.remote {
+                Some(remote) => format!("{remote}/{branch}"),
+                None => branch.clone(),
+            };
+            line.push_str(&format!(
+                "  {} {} {}",
+                clean(&branch),
+                clean(&commit.chars().take(7).collect::<String>()),
+                clean(&repo.proof)
+            ));
+        }
+        _ => line.push_str("  default branch unknown"),
+    }
+    if let Some(why) = &repo.reason {
+        line.push_str(&format!(" (sykli: {})", clean(why)));
+    }
+    line
+}
+
 /// The latest time any usage record of the family names, as RFC 3339.
 fn last_at<'a>(usage: impl Iterator<Item = &'a model::Usage>) -> Option<String> {
     usage
@@ -878,60 +917,143 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Option<String>, String> {
     ))
 }
 
-/// What this machine's sykli says of the repository at `root`: its default
-/// branch's proof, ahead and behind. Sykli absent, or an answer vessa cannot
-/// read, is a warning in the report — never a guess.
+/// What this machine's sykli says of the clone at `root`: the commit
+/// origin's default branch points to, as the clone last fetched it, and
+/// that commit's proof. Two questions: `sykli status --json` names the
+/// default branch and its commit, and `sykli status --commit REV --json`
+/// judges that commit. sykli's own reason for a proof it cannot give is
+/// kept as `reason`, a fact. sykli absent, failing, or an answer vessa
+/// cannot read is the `warning`, a gap — never a guess.
 fn repo_state(name: &str, root: &Path) -> RepoState {
-    let name = name.to_owned();
-    let mut sykli = std::process::Command::new("sykli");
-    sykli.args(["status", "--json"]).current_dir(root);
-    let said = output_within(sykli, PROGRAM_WAITS);
     let mut state = RepoState {
-        name,
+        name: name.to_owned(),
         root: root.display().to_string(),
+        remote: None,
+        branch: None,
+        commit: None,
         proof: "unknown".to_owned(),
+        reason: None,
         ahead: None,
         behind: None,
         warning: None,
     };
-    let output = match said {
-        Ok(output) => output,
-        Err(why) => {
-            state.warning = Some(why);
-            return state;
-        }
-    };
-    if !output.status.success() {
-        state.warning = Some(format!(
-            "sykli status exited {} in {}",
-            output.status.code().unwrap_or(-1),
-            root.display()
-        ));
-        return state;
+    if let Err(why) = judge(root, &mut state) {
+        state.proof = "unknown".to_owned();
+        state.reason = None;
+        state.warning = Some(why);
     }
-    let read: serde_json::Value = match serde_json::from_slice(&output.stdout) {
-        Ok(read) => read,
-        Err(error) => {
-            state.warning = Some(format!("sykli's answer is not JSON: {error}"));
-            return state;
-        }
-    };
-    // `sykli-branch-status.v1`: the base names the default branch, and the
-    // entry of that branch carries its proof.
-    let base = read["base"]["branch"].as_str().unwrap_or("main").to_owned();
-    let entry = read["branches"]
-        .as_array()
-        .and_then(|branches| {
-            branches
-                .iter()
-                .find(|entry| entry["branch"].as_str() == Some(base.as_str()))
-                .cloned()
-        })
-        .unwrap_or(serde_json::Value::Null);
-    state.proof = entry["proof"].as_str().unwrap_or("unknown").to_owned();
-    state.ahead = entry["ahead"].as_u64();
-    state.behind = entry["behind"].as_u64();
     state
+}
+
+/// Fill `state` from sykli's two answers; an error is a gap.
+fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
+    // `sykli-branch-status.v1`: the remote, its default branch and commit
+    // (`base`, null when sykli cannot name it), and this clone's branches.
+    let read = sykli(root, &["status", "--json"], "sykli-branch-status.v1")?
+        .map_err(|why| format!("sykli status failed in {}: {why}", root.display()))?;
+    state.remote = read["remote"].as_str().map(str::to_owned);
+    let base = &read["base"];
+    if base.is_null() {
+        // sykli says why it names no default branch, among its warnings;
+        // those about this clone's own branches open with the branch's name.
+        let own: Vec<&str> = read["branches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["branch"].as_str())
+            .collect();
+        let why: Vec<&str> = read["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|warning| {
+                !own.iter()
+                    .any(|branch| warning.starts_with(&format!("{branch}: ")))
+            })
+            .collect();
+        state.reason = Some(if why.is_empty() {
+            "sykli names no default branch".to_owned()
+        } else {
+            why.join("; ")
+        });
+        return Ok(());
+    }
+    let (Some(branch), Some(commit)) = (base["branch"].as_str(), base["commit"].as_str()) else {
+        return Err("sykli's base names no branch and commit".to_owned());
+    };
+    state.branch = Some(branch.to_owned());
+    state.commit = Some(commit.to_owned());
+    // This clone's own branch of that name, against it: kept, not the proof.
+    if let Some(own) = read["branches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["branch"].as_str() == Some(branch))
+    {
+        state.ahead = own["ahead"].as_u64();
+        state.behind = own["behind"].as_u64();
+    }
+    // `sykli-commit-status.v1`: the verdict for that commit, or sykli's
+    // reason it cannot give one (exit 2, said on stderr).
+    match sykli(
+        root,
+        &["status", "--commit", commit, "--json"],
+        "sykli-commit-status.v1",
+    )? {
+        Ok(read) => {
+            let Some(verdict) = read["verdict"].as_str() else {
+                return Err("sykli's answer for the commit has no verdict".to_owned());
+            };
+            state.proof = match verdict {
+                "passed" => "proven".to_owned(),
+                other => other.to_owned(),
+            };
+            state.reason = read["conflict"].as_str().map(str::to_owned);
+        }
+        Err(why) => state.reason = Some(why),
+    }
+    Ok(())
+}
+
+/// Ask this machine's sykli, in `root`, for one JSON document of `schema`.
+/// `Ok(Err(why))` is sykli's own reason for not answering: exit 2, with
+/// what it said on stderr. Anything else that is not the document is an
+/// error.
+fn sykli(
+    root: &Path,
+    args: &[&str],
+    schema: &str,
+) -> Result<Result<serde_json::Value, String>, String> {
+    let mut command = std::process::Command::new("sykli");
+    command.args(args).current_dir(root);
+    let output = output_within(command, PROGRAM_WAITS)?;
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.lines().next().unwrap_or("").trim();
+    match output.status.code() {
+        Some(0) => {}
+        Some(2) if !said.is_empty() => {
+            return Ok(Err(said.strip_prefix("error: ").unwrap_or(said).to_owned()));
+        }
+        code => {
+            return Err(format!(
+                "sykli {} exited {}{}",
+                args[..args.len() - 1].join(" "),
+                code.map_or_else(|| "on a signal".to_owned(), |code| code.to_string()),
+                if said.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {said}")
+                }
+            ))
+        }
+    }
+    let read: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("sykli's answer is not JSON: {error}"))?;
+    if read["schema"].as_str() != Some(schema) {
+        return Err(format!("sykli's answer is not {schema}"));
+    }
+    Ok(Ok(read))
 }
 
 /// The digest's `now` section: the open pull requests, latest change first,

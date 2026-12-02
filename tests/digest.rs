@@ -543,26 +543,10 @@ fn the_digest_names_the_work_and_what_waits() {
         }
     });
     std::fs::write(given.join("repo.jsonl"), format!("{user}\n{assistant}\n")).unwrap();
-    // The sykli of the test: one fixed answer, whatever it is asked.
+    // The sykli of the test: origin's main passed.
     let fake = temp("bin");
     std::fs::create_dir_all(&fake).unwrap();
-    let answer = serde_json::json!({
-        "schema": "sykli-branch-status.v1",
-        "base": {"branch": "main", "commit": "0000000000000000000000000000000000000000"},
-        "branches": [{
-            "branch": "main", "current": true,
-            "proof": "proven", "review": "-",
-            "ahead": 0, "behind": 0
-        }],
-        "warnings": []
-    });
-    std::fs::write(
-        fake.join("sykli"),
-        format!("#!/bin/sh\necho '{}'\n", answer),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(fake.join("sykli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    fake_sykli(&fake);
     // Three proposals wait for the person.
     std::fs::create_dir_all(state.join("ohjaa/proposals/mine")).unwrap();
     for name in ["a.md", "b.md", "c.md"] {
@@ -616,7 +600,7 @@ fn the_digest_names_the_work_and_what_waits() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         said.contains(&format!(
-            "{}  main proven",
+            "{}  origin/main abcdef1 proven",
             repo.file_name().unwrap().to_string_lossy()
         )),
         "the digest must name the repository and its proof: {said}"
@@ -908,30 +892,64 @@ fn a_missing_sykli_is_said_not_guessed() {
     std::fs::remove_dir_all(repo).unwrap();
 }
 
-/// A folder of programs for one test: git, a sykli that says main is
-/// proven, and, when `gh` is given, a gh that keeps its arguments in
-/// `gh-args` and answers with `gh`. Nothing else is on PATH.
+/// The commit the fake sykli names as origin's default branch.
+const BASE: &str = "abcdef1234567890abcdef1234567890abcdef12";
+
+/// A sykli for one test, in `bin`: it keeps its arguments in `sykli-args`,
+/// and answers `status --json` with `sykli-answer` and `status --commit REV
+/// --json` with `sykli-commit-answer`, each with that file's `-stderr` on
+/// stderr and its `-exit` as its exit code when they are there. To begin
+/// with, origin's `main` is at [`BASE`], and sykli says it passed.
+#[cfg(unix)]
+fn fake_sykli(bin: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let branches = serde_json::json!({
+        "schema": "sykli-branch-status.v1", "remote": "origin",
+        "base": {"branch": "main", "commit": BASE},
+        "branches": [{"branch": "main", "current": true, "commit": BASE, "proof": "proven",
+                      "review": "-", "ahead": 0, "behind": 0}],
+        "warnings": []
+    });
+    let commit = serde_json::json!({
+        "schema": "sykli-commit-status.v1", "commit": BASE,
+        "verdict": "passed", "conflict": null
+    });
+    // Answers live in files beside the script, which finds them from its
+    // own path: no path or answer is put into shell text.
+    std::fs::write(bin.join("sykli-answer"), branches.to_string()).unwrap();
+    std::fs::write(bin.join("sykli-commit-answer"), commit.to_string()).unwrap();
+    std::fs::write(
+        bin.join("sykli"),
+        concat!(
+            "#!/bin/sh\n",
+            "dir=\"${0%/*}\"\n",
+            "printf '%s\\n' \"$*\" >> \"$dir/sykli-args\"\n",
+            "answer=\"$dir/sykli-answer\"\n",
+            "if [ \"$2\" = --commit ]; then answer=\"$dir/sykli-commit-answer\"; fi\n",
+            "if [ -f \"$answer-stderr\" ]; then\n",
+            "  while IFS= read -r line; do printf '%s\\n' \"$line\" >&2; done < \"$answer-stderr\"\n",
+            "fi\n",
+            "if [ -f \"$answer\" ]; then read -r line < \"$answer\"; printf '%s\\n' \"$line\"; fi\n",
+            "code=0\n",
+            "if [ -f \"$answer-exit\" ]; then read -r code < \"$answer-exit\"; fi\n",
+            "exit \"$code\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("sykli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A folder of programs for one test: git, the fake sykli, and, when `gh`
+/// is given, a gh that keeps its arguments in `gh-args` and answers with
+/// `gh`. Nothing else is on PATH.
 #[cfg(unix)]
 fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let bin = temp("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
-    let proven = serde_json::json!({
-        "schema": "sykli-branch-status.v1",
-        "base": {"branch": "main", "commit": "0000000000000000000000000000000000000000"},
-        "branches": [{"branch": "main", "current": true, "proof": "proven",
-                      "review": "-", "ahead": 0, "behind": 0}],
-        "warnings": []
-    });
-    // Answers live in files beside the scripts, which find them from
-    // their own path: no path or answer is put into shell text.
-    std::fs::write(bin.join("sykli-answer"), proven.to_string()).unwrap();
-    let mut scripts = vec![(
-        "sykli",
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/sykli-args\"\nread -r answer < \"${0%/*}/sykli-answer\"\nprintf '%s\\n' \"$answer\"\n"
-            .to_owned(),
-    )];
+    fake_sykli(&bin);
+    let mut scripts = Vec::new();
     if let Some(answer) = gh {
         std::fs::write(bin.join("gh-answer"), answer.to_string()).unwrap();
         scripts.push((
@@ -945,6 +963,191 @@ fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     bin
+}
+
+/// A session in a fresh git repository, collected with the fake sykli
+/// answering as `answers` says (each a file of [`fake_sykli`] and what it
+/// holds): the collect's exit code, its stderr, the snapshot's one
+/// repository and the digest's text.
+#[cfg(unix)]
+fn the_work_with(answers: &[(&str, &str)]) -> (Option<i32>, String, serde_json::Value, String) {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let repo = temp("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "--quiet"]);
+    session_in(&given, "in-repo", &repo);
+    let bin = programs(None);
+    for (file, holds) in answers {
+        std::fs::write(bin.join(file), holds).unwrap();
+    }
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    let collected = (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
+            .unwrap();
+    let out = vessa_with(
+        &bin,
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = format!(
+        "{}\nasked: {}",
+        stdout(&out),
+        std::fs::read_to_string(bin.join("sykli-args")).unwrap_or_default()
+    );
+    for dir in [state, given, repo, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    (collected.0, collected.1, snapshot["repos"][0].clone(), said)
+}
+
+/// The proof shown is of the commit origin's default branch points to, as
+/// this clone last fetched it, named as sykli names that branch. Before, it
+/// was this clone's own branch called `main` (always `main`), which may be
+/// far behind: "main proven, 22 behind" while origin's tip was unproven.
+#[cfg(unix)]
+#[test]
+fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
+    let branches = serde_json::json!({
+        "schema": "sykli-branch-status.v1", "remote": "origin",
+        "base": {"branch": "trunk", "commit": BASE},
+        "branches": [{"branch": "trunk", "current": true,
+                      "commit": "1111111111111111111111111111111111111111",
+                      "proof": "proven", "review": "-", "ahead": 0, "behind": 22}],
+        "warnings": []
+    });
+    let commit = serde_json::json!({
+        "schema": "sykli-commit-status.v1", "commit": BASE,
+        "verdict": "failed", "conflict": null
+    });
+    let (code, stderr, repo, said) = the_work_with(&[
+        ("sykli-answer", &branches.to_string()),
+        ("sykli-commit-answer", &commit.to_string()),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        said.contains(&format!("status --commit {BASE} --json")),
+        "{said}"
+    );
+    assert_eq!(repo["proof"], "failed", "{repo}");
+    assert_eq!(repo["branch"], "trunk", "{repo}");
+    assert_eq!(repo["commit"], BASE, "{repo}");
+    assert!(said.contains("  origin/trunk abcdef1 failed\n"), "{said}");
+    assert!(!said.contains("main"), "{said}");
+}
+
+/// sykli saying why it cannot judge is a fact, shown with sykli's own
+/// reason; not a gap. Before, the row said `unknown` with no reason, and
+/// sykli's reason was dropped.
+#[cfg(unix)]
+#[test]
+fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
+    let (code, stderr, repo, said) = the_work_with(&[
+        (
+            "sykli-commit-answer-stderr",
+            "error: commit abcdef123456 has no sykli.json\n",
+        ),
+        ("sykli-commit-answer-exit", "2"),
+        ("sykli-commit-answer", ""),
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert_eq!(
+        repo["reason"], "commit abcdef123456 has no sykli.json",
+        "{repo}"
+    );
+    assert!(repo["warning"].is_null(), "{repo}");
+    assert!(
+        said.contains("origin/main abcdef1 unknown (sykli: commit abcdef123456 has no sykli.json)"),
+        "{said}"
+    );
+    assert!(!said.contains("not all read"), "{said}");
+
+    // A conflict carries sykli's word for it.
+    let commit = serde_json::json!({
+        "schema": "sykli-commit-status.v1", "commit": BASE,
+        "verdict": "conflict", "conflict": "a pass no run recorded, and a failure"
+    });
+    let (code, _, repo, said) = the_work_with(&[("sykli-commit-answer", &commit.to_string())]);
+    assert_eq!(code, Some(0));
+    assert_eq!(repo["reason"], "a pass no run recorded, and a failure");
+    assert!(
+        said.contains("abcdef1 conflict (sykli: a pass no run recorded, and a failure)"),
+        "{said}"
+    );
+
+    // No default branch known: sykli's own warning says why, and the
+    // warnings about this clone's own branches stay out of it.
+    let branches = serde_json::json!({
+        "schema": "sykli-branch-status.v1", "remote": "origin", "base": null,
+        "branches": [{"branch": "trunk", "current": true, "commit": BASE,
+                      "proof": "unknown", "review": null, "ahead": null, "behind": null}],
+        "warnings": [
+            "origin's default branch is unknown here: name it with `git remote set-head origin --auto`",
+            "trunk: the proof is unknown: commit abcdef123456 has no sykli.json"
+        ]
+    });
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-answer", &branches.to_string())]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "unknown");
+    assert_eq!(
+        repo["reason"],
+        "origin's default branch is unknown here: name it with `git remote set-head origin --auto`"
+    );
+    assert!(
+        said.contains("default branch unknown (sykli: origin's default branch is unknown here"),
+        "{said}"
+    );
+    assert!(!said.contains("status --commit"), "nothing to ask: {said}");
+}
+
+/// sykli failing, or answering what vessa cannot read, is a gap: said,
+/// exit 4, never a proof.
+#[cfg(unix)]
+#[test]
+fn sykli_failing_is_a_gap() {
+    for answers in [
+        // The branches cannot be listed.
+        &[
+            ("sykli-answer-stderr", "error: not a git repository\n"),
+            ("sykli-answer-exit", "2"),
+            ("sykli-answer", ""),
+        ][..],
+        // The commit's answer is not JSON.
+        &[("sykli-commit-answer", "not json")][..],
+        // Another schema than asked for.
+        &[(
+            "sykli-commit-answer",
+            "{\"schema\": \"sykli-run-status.v1\", \"verdict\": \"passed\"}",
+        )][..],
+        // A failure that says nothing.
+        &[
+            ("sykli-commit-answer-exit", "2"),
+            ("sykli-commit-answer", ""),
+        ][..],
+        // Another exit than sykli's own for a commit it cannot judge.
+        &[
+            ("sykli-commit-answer-stderr", "Segmentation fault\n"),
+            ("sykli-commit-answer-exit", "139"),
+            ("sykli-commit-answer", ""),
+        ][..],
+    ] {
+        let (code, stderr, repo, said) = the_work_with(answers);
+        assert_eq!(code, Some(4), "{answers:?}: {stderr}");
+        assert!(repo["warning"].is_string(), "{answers:?}: {repo}");
+        assert_eq!(repo["proof"], "unknown", "{answers:?}: {repo}");
+        assert!(
+            said.contains("not all read: 1 repository not judged (see the work)"),
+            "{answers:?}: {said}"
+        );
+    }
 }
 
 /// A session with usage, in a fresh git repository whose origin is on

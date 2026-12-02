@@ -512,16 +512,33 @@ command -v vessa >/dev/null && vessa line
 ## The digest
 
 The digest also names the work: the repositories the snapshot's sessions
-ran in, each judged by this machine's sykli (`the work` section — name,
-main's proof, ahead/behind), and counts what waits for the person (`waiting
-for you: 3 proposals in ohjaa`). The repositories come from where the last
-seven days' sessions ran: their working directories, resolved to their
-clones at collect time. The worktrees of one clone are one repository,
-one row, named by its main worktree's folder and asked about there (a
-clone with no main worktree: by its common git folder's name, asked about
-in the first worktree a session ran in). A
-sykli that cannot run, or answers what vessa cannot read, is said as that,
-never guessed. The line carries what waits too: a fresh snapshot appends
+ran in, each judged by this machine's sykli, and counts what waits for the
+person (`waiting for you: 3 proposals in ohjaa`). The repositories come
+from where the last seven days' sessions ran: their working directories,
+resolved to their clones at collect time. The worktrees of one clone are
+one repository, one row, named by its main worktree's folder and asked
+about there (a clone with no main worktree: by its common git folder's
+name, asked about in the first worktree a session ran in).
+
+Each row of `the work` is the remote's default branch as the clone last
+fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and
+the proof of the commit it points to: `sykli status --json` names the
+branch and its commit, and `sykli status --commit <commit> --json` judges
+that commit (`proven`, `failed`, `none`, `pending` or `conflict`). It is
+not this clone's own branch of that name, which may be far behind. Nothing
+is fetched: a clone not fetched lately shows an older commit. Where sykli
+says why it cannot judge (a commit with no `sykli.json`, which it says
+with exit 2), the proof is `unknown` and sykli's reason is shown: `…
+unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
+shows sykli's word for it; and where sykli names no default branch, the
+row says `default branch unknown` with sykli's warning. Those are facts,
+not gaps. sykli that cannot run, does not answer in time, fails
+otherwise, or answers what vessa cannot read is a gap: `not judged (why)`,
+counted in `not all read` and exit 4. With `--json`, each of `repos` has
+`name`, `root` (the worktree sykli was asked in), `remote`, `branch`,
+`commit`, `proof`, `reason` (sykli's), `ahead` and `behind` (this clone's
+own branch of that name against it, null when it has none) and `warning`
+(the gap). The line carries what waits too: a fresh snapshot appends
 `· 3 waiting for you (vessa digest)` to the terminal line, so the terminal
 opening is where the person learns there is something to decide, or `·
 what waits for you is unknown (vessa digest)` when the proposals could not
@@ -543,8 +560,8 @@ sources' warnings and how many sessions no record places in time. One
 collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
-ran in, `sykli
-status --json` once per repository found, and counts the proposals
+ran in, `sykli status --json` and `sykli status --commit <commit> --json`
+once per repository found, and counts the proposals
 waiting in ohjaa's state as `ohjaa review --list` lists them: the `.md`
 files directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`,
 and in each repository's folder under `repo/` (`~/.local/state` when
@@ -561,8 +578,10 @@ another reason than "not a git repository", leaves that work, and so its
 owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 4 partial, said on stderr with each reason: a session read only in part
 (its limitations, as `vessa sessions` names them) or not placed in time, a
-source warning, a repository no sykli judged, proposals not counted, or
-GitHub not read; 1 the
+source warning, a repository sykli could not be asked about (it could not
+run or answered what vessa cannot read; sykli saying why it cannot judge a
+commit is shown, not a gap), proposals not counted, or GitHub not read; 1
+the
 snapshot could not be written.
 
 `now on GitHub` is what the team is doing, on any machine: the open pull
