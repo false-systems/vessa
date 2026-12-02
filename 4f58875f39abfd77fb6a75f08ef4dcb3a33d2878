@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "4f58875f39abfd77fb6a75f08ef4dcb3a33d2878",
+  "head": "1beaf4da3b3f2e7782ba7b2cf89bf8328b10e980",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:964 A response with `total_count: 3`, two readable items and `incomplete_results: false` exits 0 and prints `and at least 0 more`, even though the count shows a pull request is missing from the first page."
+    },
+    {
+      "level": "blocking",
+      "text": "tests/line.rs:255 The Linux test embeds paths in single-quoted shell arguments without escaping apostrophes, so a valid checkout or temporary directory path can break the test."
+    },
+    {
+      "level": "look",
+      "text": "src/digest.rs:1130 The timeout returns control to collect, but a descendant that keeps a pipe open can leave a reader thread running until that descendant exits."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796176553,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
