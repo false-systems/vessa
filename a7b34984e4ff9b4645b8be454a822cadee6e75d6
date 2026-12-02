@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "a7b34984e4ff9b4645b8be454a822cadee6e75d6",
+  "head": "6aad63722a2bf0a29a1c13a7ed8eeeb34ee55985",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:949 — Always judging from the main worktree hides receipts stored only in linked worktrees that were previously checked, so the digest can report `proven` while omitting a newer failing receipt."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:314 — Splitting Git’s output on every newline rejects valid repository paths containing a newline and drops those repositories and their GitHub owners from the snapshot."
+    },
+    {
+      "level": "look",
+      "text": "README.md:164 — The hook checks how Git sourced the message, so a prefilled message opened with `git commit -e -m` can still receive trailers even though the user edits it in the editor."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796213605,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
