@@ -1050,7 +1050,7 @@ fn fake_sykli(bin: &std::path::Path) {
     });
     let commit = serde_json::json!({
         "schema": "sykli-commit-status.v1", "commit": BASE,
-        "verdict": "passed", "conflict": null
+        "verdict": "passed", "conflict": null, "unreadable_runs": []
     });
     // Answers live in files beside the script, which finds them from its
     // own path: no path or answer is put into shell text.
@@ -1163,7 +1163,7 @@ fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
     });
     let commit = serde_json::json!({
         "schema": "sykli-commit-status.v1", "commit": BASE,
-        "verdict": "failed", "conflict": null
+        "verdict": "failed", "conflict": null, "unreadable_runs": []
     });
     let (code, stderr, repo, said) = the_work_with(&[
         ("sykli-answer", &branches.to_string()),
@@ -1211,7 +1211,8 @@ fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
     // A conflict carries sykli's word for it.
     let commit = serde_json::json!({
         "schema": "sykli-commit-status.v1", "commit": BASE,
-        "verdict": "conflict", "conflict": "a pass no run recorded, and a failure"
+        "verdict": "conflict", "conflict": "a pass no run recorded, and a failure",
+        "unreadable_runs": []
     });
     let (code, _, repo, said) = the_work_with(&[("sykli-commit-answer", &commit.to_string())]);
     assert_eq!(code, Some(0));
@@ -1260,6 +1261,16 @@ fn sykli_failing_is_a_gap() {
         ][..],
         // The commit's answer is not JSON.
         &[("sykli-commit-answer", "not json")][..],
+        // A pass, beside runs sykli could not read: evidence missing.
+        &[(
+            "sykli-commit-answer",
+            "{\"schema\": \"sykli-commit-status.v1\", \"verdict\": \"passed\", \"conflict\": null, \"unreadable_runs\": [\"runs/1: permission denied\"]}",
+        )][..],
+        // An answer that does not say whether any run was unreadable.
+        &[(
+            "sykli-commit-answer",
+            "{\"schema\": \"sykli-commit-status.v1\", \"verdict\": \"passed\", \"conflict\": null}",
+        )][..],
         // Another schema than asked for.
         &[(
             "sykli-commit-answer",

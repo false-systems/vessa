@@ -1031,6 +1031,23 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
             let Some(verdict) = read["verdict"].as_str() else {
                 return Err("sykli's answer for the commit has no verdict".to_owned());
             };
+            // Runs of the commit's tree sykli could not read are evidence
+            // missing, whatever the verdict says.
+            let Some(unreadable) = read["unreadable_runs"].as_array() else {
+                return Err(
+                    "sykli's answer for the commit does not say which runs it could not read"
+                        .to_owned(),
+                );
+            };
+            if let Some(first) = unreadable.first() {
+                return Err(format!(
+                    "sykli could not read {} of the commit's tree ({})",
+                    crate::render::many(unreadable.len(), "run"),
+                    first
+                        .as_str()
+                        .map_or_else(|| first.to_string(), str::to_owned)
+                ));
+            }
             state.proof = match verdict {
                 "passed" => "proven".to_owned(),
                 other => other.to_owned(),

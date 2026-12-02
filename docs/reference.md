@@ -541,7 +541,8 @@ has no <contract>`, the proof is `unknown` and sykli's reason is shown:
 shows sykli's word for it; and where sykli names no default branch, the
 row says `default branch unknown` with sykli's warning. Those are facts,
 not gaps. Every other exit 2 (sykli could not read the repository, its
-receipts or its runs) is missing evidence, and so is sykli that cannot
+receipts or its runs) is missing evidence, and so is a verdict beside runs
+sykli lists as unreadable (`unreadable_runs`), and sykli that cannot
 run, does not answer in time, fails otherwise, or answers what vessa
 cannot read: a gap, `not judged (why)` with sykli's words, counted in
 `not all read` and exit 4. With `--json`, each of `repos` has
