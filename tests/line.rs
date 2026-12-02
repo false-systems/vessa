@@ -239,3 +239,77 @@ fn a_piped_terminal_without_always_prints_nothing() {
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
+
+/// `vessa line` as a terminal opening runs it: stdout a terminal (a
+/// pseudo-terminal from `script`), no agent marker set. What it printed.
+fn at_a_terminal(state: &std::path::Path, input: &str) -> String {
+    let vessa = env!("CARGO_BIN_EXE_vessa");
+    let mut command = Command::new("script");
+    if cfg!(target_os = "macos") {
+        command.args(["-q", "/dev/null", vessa, "line", "--input", input]);
+    } else {
+        command.args([
+            "-q",
+            "-e",
+            "-c",
+            &format!("{vessa} line --input {input}"),
+            "/dev/null",
+        ]);
+    }
+    command
+        .env("XDG_STATE_HOME", state)
+        .env_remove("HOME")
+        .stdin(std::process::Stdio::null());
+    for marker in MARKERS {
+        command.env_remove(marker);
+    }
+    let out = command.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Once a day or when it changes, also while proposals wait. Before, the
+/// cursor kept the line with its `· N waiting for you` part and the next
+/// opening compared it with the line without it, so every terminal opening
+/// printed and logged it again.
+#[test]
+fn what_waits_does_not_make_the_line_repeat() {
+    let state = temp("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let given = temp("given");
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, 0, 10, 10);
+    std::fs::create_dir_all(state.join("ohjaa/proposals/ours")).unwrap();
+    std::fs::write(state.join("ohjaa/proposals/ours/one.md"), "x").unwrap();
+    // A fresh snapshot that counts the proposal.
+    let collected = line(&["collect"], &state, given.to_str().unwrap());
+    assert!(collected.status.success(), "{}", stdout(&collected));
+
+    let first = at_a_terminal(&state, given.to_str().unwrap());
+    assert!(
+        first.contains("1 session today") && first.contains("1 waiting for you (vessa digest)"),
+        "{first:?}"
+    );
+    let second = at_a_terminal(&state, given.to_str().unwrap());
+    assert!(
+        !second.contains("session today"),
+        "nothing changed, so the second opening says nothing: {second:?}"
+    );
+    let log = std::fs::read_to_string(state.join("vessa/line-log.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+
+    // What waits changes: the line is due again.
+    std::fs::write(state.join("ohjaa/proposals/ours/two.md"), "x").unwrap();
+    line(&["collect"], &state, given.to_str().unwrap());
+    let third = at_a_terminal(&state, given.to_str().unwrap());
+    assert!(
+        third.contains("2 waiting for you (vessa digest)"),
+        "{third:?}"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}

@@ -190,13 +190,13 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
         return Ok(0);
     }
     let shown_at = now().to_rfc3339();
-    if !always && !due(cursor().ok().flatten().as_ref(), &line.day, &text) {
-        return Ok(0);
-    }
     // What waits for the person rides the line, from the last collect: the
     // terminal opening is where the person actually looks. No process is
     // started here; a snapshot older than half a day says nothing, and the
-    // next digest refreshes it.
+    // next digest refreshes it. It is part of what the line says, so it is
+    // added before the cursor is asked whether the line is due: the cursor
+    // keeps the line as shown, and a line compared without it was due at
+    // every opening while anything waited.
     let mut text = text;
     if let Some(snapshot) = crate::digest::read_snapshot() {
         let fresh = chrono::DateTime::parse_from_rfc3339(&snapshot.at)
@@ -208,6 +208,9 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
                 snapshot.waiting
             ));
         }
+    }
+    if !always && !due(cursor().ok().flatten().as_ref(), &line.day, &text) {
+        return Ok(0);
     }
     println!("{text}");
     keep(&Cursor {
