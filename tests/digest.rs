@@ -1484,6 +1484,34 @@ fn a_tip_with_both_contracts_is_a_gap() {
     assert_eq!(repo["proof"], "proven", "{repo}");
 }
 
+/// "No contract" holds only when sykli says it of the tip asked about (its
+/// id, or a prefix of at least 7) and of `sykli.json`, the contract vessa
+/// named; any other wording is a gap.
+#[cfg(unix)]
+#[test]
+fn no_contract_holds_only_for_the_tip_and_sykli_json() {
+    for said in [
+        "error: commit 1111111111aa has no sykli.json\n",
+        "error: commit TIP has no other.json\n",
+        "error: commit 973f6a has no sykli.json\n",
+    ] {
+        let mut answers = no_sykli_json_at_the_tip();
+        answers[1] = ("sykli-commit-answer-stderr", said);
+        let (code, stderr, repo, _) = the_work_at_tip(&["README"], &answers);
+        assert_eq!(code, Some(4), "{said}: {stderr}");
+        assert!(repo["warning"].is_string(), "{said}: {repo}");
+    }
+    // The tip's whole id is its own too.
+    let mut answers = no_sykli_json_at_the_tip();
+    answers[1] = (
+        "sykli-commit-answer-stderr",
+        "error: commit TIP has no sykli.json\n",
+    );
+    let (code, stderr, repo, _) = the_work_at_tip(&["README"], &answers);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(repo["warning"].is_null(), "{repo}");
+}
+
 /// sykli is asked in the clone's main worktree whenever it is a checkout,
 /// even when the sessions ran only in a linked one: a receipt kept only in
 /// the main worktree's `.sykli/receipts` counts, so a clone's proof does

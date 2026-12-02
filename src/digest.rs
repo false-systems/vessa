@@ -1114,7 +1114,7 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
         // sykli.json contracts, and one governed by sykli.rs was never
         // judged, a gap. Any other reason is sykli not reading what it
         // needs: a gap.
-        Err(why) if no_contract(&why) => {
+        Err(why) if no_contract(&why, commit) => {
             if has_sykli_rs(root, commit)? {
                 return Err("its contract is sykli.rs, which vessa does not judge".to_owned());
             }
@@ -1156,20 +1156,21 @@ fn has_sykli_rs(root: &Path, commit: &str) -> Result<bool, String> {
         .any(|name| name == "sykli.rs"))
 }
 
-/// Whether sykli's reason is that the commit carries no contract, as sykli
-/// words it: `commit <hex> has no <contract>`. vessa knows that one
-/// wording; another reason, or this one worded otherwise, is a gap.
-fn no_contract(why: &str) -> bool {
+/// Whether sykli's reason is that `commit` carries no `sykli.json`, as
+/// sykli words it: `commit <hex> has no sykli.json`, the hex being the
+/// commit's id or a prefix of at least 7 of it. vessa knows that one
+/// wording, of that commit and that contract; anything else is a gap.
+fn no_contract(why: &str, commit: &str) -> bool {
     let Some((hex, contract)) = why
         .strip_prefix("commit ")
         .and_then(|rest| rest.split_once(" has no "))
     else {
         return false;
     };
-    !hex.is_empty()
+    hex.len() >= 7
         && hex.chars().all(|c| c.is_ascii_hexdigit())
-        && !contract.is_empty()
-        && !contract.contains(char::is_whitespace)
+        && commit.starts_with(hex)
+        && contract == "sykli.json"
 }
 
 /// Ask this machine's sykli, in `root`, for one JSON document of `schema`.
