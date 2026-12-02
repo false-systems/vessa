@@ -117,7 +117,7 @@ enum Cmd {
     /// The work: one `git rev-parse --show-toplevel` per folder the
     /// sessions ran in, one `sykli status --json` per repository found, and
     /// the count of files in ohjaa's proposals folder. The team's work: one
-    /// `gh search prs` for the open pull requests of those repositories'
+    /// `gh api search/issues` for the open pull requests of those repositories'
     /// GitHub owners (read from each clone's `origin`), its only network
     /// use. Partial (exit 4, said on stderr): a session read only in part
     /// or not placed in time, a source warning, a repository no sykli

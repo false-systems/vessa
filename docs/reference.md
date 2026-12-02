@@ -538,8 +538,8 @@ collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
 status --json` once per repository found, and counts the files in
-`$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh search
-prs --state open` for the GitHub owners of those repositories, read from
+`$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh api
+search/issues` (open pull requests) for the GitHub owners of those repositories, read from
 each clone's `origin` by `git remote get-url origin` (one per repository;
 it applies `insteadOf` aliases, as a fetch does). Every program it asks gets 30 s; one that does not answer in
 time is stopped and said. git that cannot run, or fails in a folder for
@@ -554,8 +554,9 @@ snapshot could not be written.
 requests of the work's owners as GitHub said at collect time, latest change
 first — how long ago, `repository#number` (`owner/repository#number` when
 more than one owner was asked), author, `draft` when it is one, title — 20
-of them, the rest counted. A collect keeps at most 100 (it asks for 101,
-to know whether there are more) and waits 30 s.
+of them, the rest counted. A collect asks for one page of 100 and waits 30 s;
+GitHub's `total_count` says whether there are more, and its
+`incomplete_results` that the search was cut short, which is a gap.
 When gh is missing, fails, does not answer in time, or answers what vessa
 cannot read (every field must be there, none is defaulted), or a clone's
 origin cannot be read for its owner, the digest says so under `now on

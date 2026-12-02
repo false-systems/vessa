@@ -10,7 +10,7 @@
 //! session folders every vessa command reads, it asks other programs for
 //! the work: one `git rev-parse --show-toplevel` per folder those sessions
 //! ran in, one `sykli status --json` per repository found, and it counts
-//! the files in ohjaa's proposals folder; and one `gh search prs` for the
+//! the files in ohjaa's proposals folder; and one `gh api search/issues` for the
 //! team's open pull requests, its only network use. A program that is
 //! missing, slow, or answers what vessa cannot read is said, never guessed.
 //!
@@ -99,7 +99,7 @@ pub(crate) struct Collected {
 }
 
 /// The open pull requests of the owners of the work's repositories, as one
-/// `gh search prs` said them: what the team is doing, on any machine.
+/// GitHub's search API said them: what the team is doing, on any machine.
 /// GitHub not read is said in `warning`, never as nothing open.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub(crate) struct Now {
@@ -127,7 +127,8 @@ pub(crate) struct OpenPr {
     pub url: String,
 }
 
-/// How many open pull requests a collect asks GitHub for.
+/// How many open pull requests a collect asks GitHub for: one page of the
+/// search API, its largest.
 const SEARCH_LIMIT: usize = 100;
 /// How many of them a digest lists; the rest are counted.
 const NOW_SHOWN: usize = 20;
@@ -884,7 +885,8 @@ fn github_owner(url: &str) -> Result<Option<String>, String> {
     } else {
         return Ok(None);
     };
-    if !host.eq_ignore_ascii_case("github.com") {
+    // ssh.github.com is GitHub's documented SSH-over-443 endpoint.
+    if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("ssh.github.com") {
         return Ok(None);
     }
     let mut parts = path.split('/');
@@ -901,10 +903,12 @@ const GH_WAITS: Duration = Duration::from_secs(30);
 /// How long a collect waits for one git or sykli answer on this machine.
 const PROGRAM_WAITS: Duration = Duration::from_secs(30);
 
-/// The owners' open pull requests, latest change first, from one `gh
-/// search prs`; `unread` names the clones whose owner could not be read.
-/// gh absent, failing, slow or answering what vessa cannot read is the
-/// warning — never an empty list said as none open.
+/// The owners' open pull requests, latest change first, from one question
+/// to GitHub's search API through `gh api` (which, unlike `gh search prs
+/// --json`, keeps GitHub's `incomplete_results` and `total_count`);
+/// `unread` names the clones whose owner could not be read. gh absent,
+/// failing, slow, an answer vessa cannot read, or GitHub saying its results
+/// are incomplete is the warning — never an empty list said as none open.
 fn read_now(owners: &[String], unread: &[String]) -> Now {
     let mut now = Now {
         owners: owners.to_vec(),
@@ -914,50 +918,52 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
     };
     let mut problems: Vec<String> = unread.to_vec();
     if !owners.is_empty() {
-        // One more than is kept: GitHub having more is then known, not
-        // guessed from a full page.
-        let limit = (SEARCH_LIMIT + 1).to_string();
+        let query: Vec<String> = ["is:pr", "is:open"]
+            .iter()
+            .map(|term| (*term).to_owned())
+            .chain(owners.iter().map(|owner| format!("user:{owner}")))
+            .collect();
         let mut command = std::process::Command::new("gh");
         // The owners were found on github.com: ask github.com, whatever
         // host this shell's GH_HOST names.
         command.env("GH_HOST", "github.com");
         command.args([
-            "search",
-            "prs",
-            "--state",
-            "open",
-            "--sort",
-            "updated",
-            "--order",
-            "desc",
-            "--limit",
-            &limit,
-            "--json",
-            "repository,number,author,isDraft,title,updatedAt,url",
+            "api",
+            "-X",
+            "GET",
+            "search/issues",
+            "-f",
+            &format!("q={}", query.join(" ")),
+            "-f",
+            "sort=updated",
+            "-f",
+            "order=desc",
+            "-f",
+            &format!("per_page={SEARCH_LIMIT}"),
         ]);
-        for owner in owners {
-            command.args(["--owner", owner]);
-        }
         match output_within(command, GH_WAITS) {
             Err(why) => problems.push(why),
             Ok(output) if !output.status.success() => {
                 let why = String::from_utf8_lossy(&output.stderr);
                 problems.push(format!(
-                    "gh search prs exited {}: {}",
+                    "gh api search/issues exited {}: {}",
                     output.status.code().unwrap_or(-1),
                     why.lines().next().unwrap_or("").trim()
                 ));
             }
-            Ok(output) => match pull_requests(&output.stdout) {
+            Ok(output) => match search(&output.stdout) {
                 Err(why) => problems.push(why),
-                Ok((mut read, unreadable)) => {
-                    now.more = read.len() + unreadable > SEARCH_LIMIT;
-                    read.truncate(SEARCH_LIMIT);
-                    now.pull_requests = read;
-                    if unreadable > 0 {
+                Ok(read) => {
+                    now.more =
+                        read.total > read.pull_requests.len() as u64 + read.unreadable as u64;
+                    now.pull_requests = read.pull_requests;
+                    if read.incomplete {
+                        problems.push("GitHub said its search results are incomplete".to_owned());
+                    }
+                    if read.unreadable > 0 {
                         problems.push(format!(
                             "{} vessa cannot read",
-                            crate::render::many(unreadable, "pull request")
+                            crate::render::many(read.unreadable, "pull request")
                         ));
                     }
                 }
@@ -970,27 +976,50 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
     now
 }
 
-/// The pull requests in gh's answer, latest change first, and how many it
-/// named that vessa cannot read: every field must be there with its type,
-/// none is defaulted. An answer that is not a JSON list is an error.
-fn pull_requests(answer: &[u8]) -> Result<(Vec<OpenPr>, usize), String> {
-    let items: Vec<serde_json::Value> = serde_json::from_slice(answer)
-        .map_err(|error| format!("gh's answer is not a JSON list: {error}"))?;
-    let mut read = Vec::new();
+/// What one answer of the search API holds.
+struct Search {
+    /// Latest change first.
+    pull_requests: Vec<OpenPr>,
+    /// Items vessa cannot read: every field must be there with its type.
+    unreadable: usize,
+    /// How many GitHub says match, beyond the page it gave.
+    total: u64,
+    /// GitHub's own word that the search timed out before it was whole.
+    incomplete: bool,
+}
+
+/// Read one answer of `GET search/issues`. An answer without its counts or
+/// its items is an error; an item missing a field, or with a field of
+/// another type, is counted, never defaulted.
+fn search(answer: &[u8]) -> Result<Search, String> {
+    let read: serde_json::Value = serde_json::from_slice(answer)
+        .map_err(|error| format!("GitHub's answer is not JSON: {error}"))?;
+    let (Some(total), Some(incomplete), Some(items)) = (
+        read["total_count"].as_u64(),
+        read["incomplete_results"].as_bool(),
+        read["items"].as_array(),
+    ) else {
+        return Err("GitHub's answer lacks its counts or its items".to_owned());
+    };
+    let mut pull_requests = Vec::new();
     let mut unreadable = 0;
-    for item in &items {
+    for item in items {
         let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
         match (
-            text(&item["repository"]["nameWithOwner"]),
+            item["repository_url"]
+                .as_str()
+                .and_then(|url| url.strip_prefix("https://api.github.com/repos/"))
+                .filter(|name| name.split('/').count() == 2)
+                .map(str::to_owned),
             item["number"].as_u64(),
-            text(&item["author"]["login"]),
-            item["isDraft"].as_bool(),
+            text(&item["user"]["login"]),
+            item["draft"].as_bool(),
             text(&item["title"]),
-            item["updatedAt"]
+            item["updated_at"]
                 .as_str()
                 .and_then(parse)
                 .map(|at| at.to_rfc3339()),
-            text(&item["url"]),
+            text(&item["html_url"]),
         ) {
             (
                 Some(repository),
@@ -1000,7 +1029,7 @@ fn pull_requests(answer: &[u8]) -> Result<(Vec<OpenPr>, usize), String> {
                 Some(title),
                 Some(updated_at),
                 Some(url),
-            ) => read.push(OpenPr {
+            ) => pull_requests.push(OpenPr {
                 repository,
                 number,
                 author,
@@ -1012,9 +1041,13 @@ fn pull_requests(answer: &[u8]) -> Result<(Vec<OpenPr>, usize), String> {
             _ => unreadable += 1,
         }
     }
-    // By the time itself: text sorts `…:00+00:00` after `…:00.5+00:00`.
-    read.sort_by_key(|pr| std::cmp::Reverse(parse(&pr.updated_at)));
-    Ok((read, unreadable))
+    pull_requests.sort_by_key(|pr| std::cmp::Reverse(parse(&pr.updated_at)));
+    Ok(Search {
+        pull_requests,
+        unreadable,
+        total,
+        incomplete,
+    })
 }
 
 /// Run `command` and take its output, stopping it when it has not ended
@@ -1253,12 +1286,12 @@ mod tests {
         ] {
             assert_eq!(github_owner(url).unwrap(), None, "{url}");
         }
-        assert_eq!(
-            github_owner("ssh://git@github.com:22/acme/demo")
-                .unwrap()
-                .as_deref(),
-            Some("acme")
-        );
+        for url in [
+            "ssh://git@github.com:22/acme/demo",
+            "ssh://git@ssh.github.com:443/acme/demo.git",
+        ] {
+            assert_eq!(github_owner(url).unwrap().as_deref(), Some("acme"), "{url}");
+        }
         // A token in the URL is read past and never repeated.
         assert_eq!(
             github_owner("https://x-access-token:SECRET@github.com/acme/demo.git")
@@ -1301,64 +1334,95 @@ mod tests {
         std::fs::remove_dir_all(repo).unwrap();
     }
 
+    /// The search API's answer: `items` with the counts GitHub gives.
+    fn answer(items: &[&serde_json::Value]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "total_count": items.len(), "incomplete_results": false, "items": items
+        }))
+        .unwrap()
+    }
+
     /// Every field of a pull request is read as GitHub names it; one that
     /// is missing or of another type is said, never a default.
     #[test]
     fn a_pull_request_vessa_cannot_read_is_said_never_defaulted() {
         let whole = serde_json::json!({
-            "author": {"login": "dima"}, "isDraft": true, "number": 7,
-            "repository": {"name": "demo", "nameWithOwner": "acme/demo"},
-            "title": "Enrol", "updatedAt": "2026-12-02T00:00:00Z",
-            "url": "https://github.com/acme/demo/pull/7"
+            "user": {"login": "dima"}, "draft": true, "number": 7,
+            "repository_url": "https://api.github.com/repos/acme/demo",
+            "title": "Enrol", "updated_at": "2026-12-02T00:00:00Z",
+            "html_url": "https://github.com/acme/demo/pull/7"
         });
-        let (read, problems) = pull_requests(&serde_json::to_vec(&[&whole]).unwrap()).unwrap();
-        assert_eq!((read.len(), problems), (1, 0));
-        assert!(read[0].draft);
+        let read = search(&answer(&[&whole])).unwrap();
+        assert_eq!((read.pull_requests.len(), read.unreadable), (1, 0));
+        assert!(read.pull_requests[0].draft);
+        assert_eq!(read.pull_requests[0].repository, "acme/demo");
         for field in [
-            "isDraft",
+            "draft",
             "title",
-            "author",
+            "user",
             "number",
-            "updatedAt",
-            "url",
-            "repository",
+            "updated_at",
+            "html_url",
+            "repository_url",
         ] {
             let mut broken = whole.clone();
             broken.as_object_mut().unwrap().remove(field);
-            let (read, problems) =
-                pull_requests(&serde_json::to_vec(&[&whole, &broken]).unwrap()).unwrap();
-            assert_eq!((read.len(), problems), (1, 1), "without {field}");
+            let read = search(&answer(&[&whole, &broken])).unwrap();
+            assert_eq!(
+                (read.pull_requests.len(), read.unreadable),
+                (1, 1),
+                "without {field}"
+            );
         }
         let mut odd = whole.clone();
-        odd["isDraft"] = serde_json::json!("yes");
-        let (_, problems) = pull_requests(&serde_json::to_vec(&[&odd]).unwrap()).unwrap();
-        assert_eq!(problems, 1);
+        odd["draft"] = serde_json::json!("yes");
+        assert_eq!(search(&answer(&[&odd])).unwrap().unreadable, 1);
         // A time that is not RFC 3339 is unreadable; one in another offset
         // is read as UTC, so the order is the time's.
         let mut undated = whole.clone();
-        undated["updatedAt"] = serde_json::json!("yesterday");
-        let (_, problems) = pull_requests(&serde_json::to_vec(&[&undated]).unwrap()).unwrap();
-        assert_eq!(problems, 1);
+        undated["updated_at"] = serde_json::json!("yesterday");
+        assert_eq!(search(&answer(&[&undated])).unwrap().unreadable, 1);
         let mut later = whole.clone();
         later["number"] = serde_json::json!(8);
-        later["updatedAt"] = serde_json::json!("2026-12-02T01:30:00+02:00");
+        later["updated_at"] = serde_json::json!("2026-12-02T01:30:00+02:00");
         let mut earlier = whole.clone();
-        earlier["updatedAt"] = serde_json::json!("2026-12-01T23:00:00Z");
-        let (read, _) = pull_requests(&serde_json::to_vec(&[&earlier, &later]).unwrap()).unwrap();
+        earlier["updated_at"] = serde_json::json!("2026-12-01T23:00:00Z");
+        let read = search(&answer(&[&earlier, &later])).unwrap().pull_requests;
         // 01:30+02:00 is 23:30 UTC the day before: after 23:00.
         assert_eq!(read[0].number, 8);
         assert_eq!(read[0].updated_at, "2026-12-01T23:30:00+00:00");
-        // Half a second later is later, though its text sorts first.
+        // Half a second later is later.
         let mut whole_second = whole.clone();
         whole_second["number"] = serde_json::json!(1);
-        whole_second["updatedAt"] = serde_json::json!("2026-12-02T00:00:00Z");
         let mut half_past = whole.clone();
         half_past["number"] = serde_json::json!(2);
-        half_past["updatedAt"] = serde_json::json!("2026-12-02T00:00:00.5Z");
-        let (read, _) =
-            pull_requests(&serde_json::to_vec(&[&whole_second, &half_past]).unwrap()).unwrap();
+        half_past["updated_at"] = serde_json::json!("2026-12-02T00:00:00.5Z");
+        let read = search(&answer(&[&whole_second, &half_past]))
+            .unwrap()
+            .pull_requests;
         assert_eq!(read[0].number, 2);
-        assert!(pull_requests(b"{}").is_err(), "not a list");
+        // Not the API's answer at all: an error.
+        assert!(search(b"[]").is_err());
+        assert!(search(b"{\"items\": []}").is_err(), "no counts");
+    }
+
+    /// GitHub's own word that its results are incomplete, or that it has
+    /// more than it gave, is kept: never read as the whole.
+    #[test]
+    fn an_incomplete_or_longer_search_is_kept_as_such() {
+        let item = serde_json::json!({
+            "user": {"login": "dima"}, "draft": false, "number": 7,
+            "repository_url": "https://api.github.com/repos/acme/demo",
+            "title": "Enrol", "updated_at": "2026-12-02T00:00:00Z",
+            "html_url": "https://github.com/acme/demo/pull/7"
+        });
+        let partial = serde_json::to_vec(&serde_json::json!({
+            "total_count": 250, "incomplete_results": true, "items": [item]
+        }))
+        .unwrap();
+        let read = search(&partial).unwrap();
+        assert!(read.incomplete);
+        assert_eq!(read.total, 250);
     }
 
     /// With more than one owner, a row names its owner: two `demo#7` of

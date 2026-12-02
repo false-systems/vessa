@@ -772,16 +772,19 @@ fn now_is_the_teams_open_work_as_github_says_it() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&given).unwrap();
     let repo = session_in_a_github_repo(&given, "acme");
-    let answer = serde_json::json!([
-        {"author": {"login": "yair"}, "isDraft": false, "number": 3,
-         "repository": {"name": "demo", "nameWithOwner": "acme/demo"},
-         "title": "Older change", "updatedAt": "2026-12-01T10:00:00Z",
-         "url": "https://github.com/acme/demo/pull/3"},
-        {"author": {"login": "dima"}, "isDraft": true, "number": 7,
-         "repository": {"name": "demo", "nameWithOwner": "acme/demo"},
-         "title": "Let a cluster enrol", "updatedAt": "2026-12-02T00:00:00Z",
-         "url": "https://github.com/acme/demo/pull/7"}
-    ]);
+    let answer = serde_json::json!({
+        "total_count": 2, "incomplete_results": false,
+        "items": [
+            {"user": {"login": "yair"}, "draft": false, "number": 3,
+             "repository_url": "https://api.github.com/repos/acme/demo",
+             "title": "Older change", "updated_at": "2026-12-01T10:00:00Z",
+             "html_url": "https://github.com/acme/demo/pull/3"},
+            {"user": {"login": "dima"}, "draft": true, "number": 7,
+             "repository_url": "https://api.github.com/repos/acme/demo",
+             "title": "Let a cluster enrol", "updated_at": "2026-12-02T00:00:00Z",
+             "html_url": "https://github.com/acme/demo/pull/7"}
+        ]
+    });
     let bin = programs(Some(&answer));
     let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
     assert_eq!(
@@ -792,9 +795,8 @@ fn now_is_the_teams_open_work_as_github_says_it() {
     );
     let asked = std::fs::read_to_string(bin.join("gh-args")).unwrap();
     assert_eq!(asked.lines().count(), 1, "one question to GitHub: {asked}");
-    assert!(asked.starts_with("search prs"), "{asked}");
-    assert!(asked.contains("--owner acme"), "{asked}");
-    assert!(asked.contains("--state open"), "{asked}");
+    assert!(asked.starts_with("api -X GET search/issues"), "{asked}");
+    assert!(asked.contains("q=is:pr is:open user:acme"), "{asked}");
 
     let out = vessa_with(
         &bin,
