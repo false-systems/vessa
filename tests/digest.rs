@@ -411,6 +411,10 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collected_at"], an_hour_ago.as_str());
     assert_eq!(record["collect_pending"], true, "{record}");
+    assert_eq!(
+        record["collect_unfinished"], "a collect goes on in the background",
+        "{record}"
+    );
     let age = record["snapshot_age_seconds"].as_i64().unwrap();
     assert!((3_600..3_700).contains(&age), "{age}");
     until_no_collect(&state);
@@ -422,6 +426,7 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     );
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collect_pending"], false, "{record}");
+    assert!(record["collect_unfinished"].is_null(), "{record}");
     assert!(
         record["snapshot_age_seconds"].as_i64().is_some(),
         "{record}"
@@ -447,6 +452,12 @@ fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
     let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collect_pending"], false, "{record}");
+    assert!(
+        record["collect_unfinished"]
+            .as_str()
+            .is_some_and(|why| why.contains("ended without a new snapshot")),
+        "{record}"
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(8),
         "no need to wait for a collect that ended"

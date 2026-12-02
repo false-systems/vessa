@@ -643,9 +643,12 @@ its lock, or the sessions could not be read) is said as that, and the
 digest stops waiting for it; one that could not be started is said with
 why. With `--json`, `collected_at` is the snapshot's time,
 `snapshot_age_seconds` its age when the digest shows it (below zero only
-when the clock went back), and `collect_pending` is true only while a
-collect the digest started is still running when it stops waiting (also
-in the `"collected": false` record). The cursor
+when the clock went back), `collect_pending` is true only while a collect
+the digest started is still running when it stops waiting, and
+`collect_unfinished` says what became of a collect it started that gave
+no new snapshot (still running, ended without one, or could not start;
+null otherwise). The last two are also in the `"collected": false`
+record. The cursor
 (`vessa/digest.json`, `vessa-digest-cursor.v1`) moves only when a person
 at a terminal catches up — `--since` answers a question, and an agent's
 shell moves nothing. Exit codes: 0 all read; 4 partial — what collect

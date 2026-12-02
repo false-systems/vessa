@@ -561,6 +561,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
                     "schema": "vessa-digest.v1",
                     "collected": false,
                     "collect_pending": pending,
+                    "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
                 }))?
             );
         } else {
@@ -739,6 +740,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         "collected_at": collected.at,
         "snapshot_age_seconds": age,
         "collect_pending": pending,
+        "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
         "sessions": in_window.iter().map(|session| serde_json::json!({
             "agent": session.agent, "id": session.id,
             "started_at": session.started_at, "last_at": session.last_at,
