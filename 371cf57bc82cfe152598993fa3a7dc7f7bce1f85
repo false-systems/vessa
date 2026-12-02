@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "371cf57bc82cfe152598993fa3a7dc7f7bce1f85",
+  "head": "54028f564de7715ef4352906b3814a53e5a49029",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "[src/digest.rs:890](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:890) The parser accepts any nonempty first path segment as an owner, so a GitHub origin with no repository can trigger an unrelated search instead of producing a gap."
+    },
+    {
+      "level": "blocking",
+      "text": "[src/digest.rs:793](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:793) The GitHub heading prints owner strings from local Git config without terminal sanitization, allowing control characters to alter the displayed digest."
+    },
+    {
+      "level": "blocking",
+      "text": "[src/digest.rs:270](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:270) A spawn failure can come from an inaccessible or vanished working directory, so breaking on every `git cannot run` error can skip all later repositories and their GitHub owners."
+    },
+    {
+      "level": "look",
+      "text": "[src/digest.rs:1042](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:1042) The deadline releases the collector while descendants that inherited its pipes can keep running and leave the reader threads blocked."
+    },
+    {
+      "level": "look",
+      "text": "[tests/digest.rs:790](/Users/yair/projects/_worktrees/vessa-truth/tests/digest.rs:790) The command-level test exercises only one owner, so it leaves the multi-owner search arguments unverified."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796175977,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
