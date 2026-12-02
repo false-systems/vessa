@@ -66,6 +66,9 @@ pub(crate) struct SnapSession {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
+    /// Absent in a snapshot from a vessa that did not keep it: unknown.
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
     pub cwd: String,
     pub limitations: usize,
 }
@@ -199,13 +202,15 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         }
     };
     for family in model::families(&report.sessions) {
-        let (mut input, mut output, mut cache_read) = (Some(0u64), Some(0u64), Some(0u64));
+        let (mut input, mut output) = (Some(0u64), Some(0u64));
+        let (mut cache_read, mut cache_write) = (Some(0u64), Some(0u64));
         let mut timed = 0usize;
         for usage in family.usage() {
             timed += 1;
             input = model::add(input, usage.entry.input_tokens)?;
             output = model::add(output, usage.entry.output_tokens)?;
             cache_read = model::add(cache_read, usage.entry.cache_read_tokens)?;
+            cache_write = model::add(cache_write, usage.entry.cache_write_tokens)?;
         }
         let unknown = |sum: Option<u64>| if timed == 0 { None } else { sum };
         let last_at = last_at(family.usage());
@@ -233,6 +238,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             input_tokens: unknown(input),
             output_tokens: unknown(output),
             cache_read_tokens: unknown(cache_read),
+            cache_write_tokens: unknown(cache_write),
             cwd: family.main.cwd.clone(),
             limitations: family.main.limitations.len().saturating_add(
                 family
@@ -504,14 +510,12 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| session.cwd.clone());
-        let tokens = match (&session.input_tokens, &session.output_tokens) {
-            (Some(input), Some(output)) => format!(
-                "{} in · {} out",
-                crate::line::magnitude(*input),
-                crate::line::magnitude(*output)
-            ),
-            _ => "usage unknown".to_owned(),
-        };
+        let tokens = tokens(&Tokens {
+            input: session.input_tokens,
+            cache_read: session.cache_read_tokens,
+            cache_write: session.cache_write_tokens,
+            output: session.output_tokens,
+        });
         let subagents = match session.subagents {
             0 => String::new(),
             n => format!("  ({})", crate::render::many(n, "subagent")),
@@ -521,38 +525,39 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             session.agent
         ));
     }
-    let mut by_agent: Vec<(&str, usize, Option<u64>, Option<u64>)> = Vec::new();
+    let mut by_agent: Vec<(&str, usize, Tokens)> = Vec::new();
     for session in &in_window {
         let entry = by_agent
             .iter_mut()
             .find(|(agent, ..)| *agent == session.agent);
         match entry {
-            Some((_, sessions, input, output)) => {
+            Some((_, sessions, sum)) => {
                 *sessions += 1;
-                *input = model::add(*input, session.input_tokens)?;
-                *output = model::add(*output, session.output_tokens)?;
+                sum.input = model::add(sum.input, session.input_tokens)?;
+                sum.cache_read = model::add(sum.cache_read, session.cache_read_tokens)?;
+                sum.cache_write = model::add(sum.cache_write, session.cache_write_tokens)?;
+                sum.output = model::add(sum.output, session.output_tokens)?;
             }
             None => by_agent.push((
                 &session.agent,
                 1,
-                session.input_tokens,
-                session.output_tokens,
+                Tokens {
+                    input: session.input_tokens,
+                    cache_read: session.cache_read_tokens,
+                    cache_write: session.cache_write_tokens,
+                    output: session.output_tokens,
+                },
             )),
         }
     }
     if !by_agent.is_empty() {
         let parts: Vec<String> = by_agent
             .iter()
-            .map(|(agent, sessions, input, output)| {
+            .map(|(agent, sessions, sum)| {
                 format!(
-                    "{agent}: {} · {} in · {} out",
+                    "{agent}: {} · {}",
                     crate::render::many(*sessions, "session"),
-                    input
-                        .map(crate::line::magnitude)
-                        .unwrap_or_else(|| "unknown".into()),
-                    output
-                        .map(crate::line::magnitude)
-                        .unwrap_or_else(|| "unknown".into()),
+                    tokens(sum)
                 )
             })
             .collect();
@@ -627,11 +632,13 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             "input_tokens": session.input_tokens,
             "output_tokens": session.output_tokens,
             "cache_read_tokens": session.cache_read_tokens,
+            "cache_write_tokens": session.cache_write_tokens,
             "cwd": session.cwd, "limitations": session.limitations,
         })).collect::<Vec<_>>(),
-        "by_agent": by_agent.iter().map(|(agent, sessions, input, output)| serde_json::json!({
+        "by_agent": by_agent.iter().map(|(agent, sessions, sum)| serde_json::json!({
             "agent": agent, "sessions": sessions,
-            "input_tokens": input, "output_tokens": output,
+            "input_tokens": sum.input, "output_tokens": sum.output,
+            "cache_read_tokens": sum.cache_read, "cache_write_tokens": sum.cache_write,
         })).collect::<Vec<_>>(),
         "live": live.iter().map(|session| session.agent.clone()).collect::<Vec<_>>(),
         "warnings": collected.warnings,
@@ -663,6 +670,38 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         )?;
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
+}
+
+/// A session's or an agent's token counts, as recorded: each category
+/// unknown (`None`) when any record lacks it, never zero.
+struct Tokens {
+    input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    output: Option<u64>,
+}
+
+/// Every category, measured, in one order: uncached input, cache reads,
+/// cache writes, output. One unknown is said as unknown; all unknown is
+/// `usage unknown`.
+fn tokens(counts: &Tokens) -> String {
+    let categories = [
+        (counts.input, "in"),
+        (counts.cache_read, "cache read"),
+        (counts.cache_write, "cache write"),
+        (counts.output, "out"),
+    ];
+    if categories.iter().all(|(count, _)| count.is_none()) {
+        return "usage unknown".to_owned();
+    }
+    categories
+        .iter()
+        .map(|(count, what)| match count {
+            Some(count) => format!("{} {what}", crate::line::magnitude(*count)),
+            None => format!("unknown {what}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The latest time any usage record of the family names, as RFC 3339.

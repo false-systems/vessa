@@ -64,8 +64,23 @@ fn vessa(args: &[&str], state: &std::path::Path, input: &str) -> Output {
 }
 
 /// A Claude-shaped transcript: one session, started `hours_ago`, one usage
-/// record `minutes_after` its start.
+/// record a minute after its start, recording input and output only.
 fn transcript(dir: &std::path::Path, id: &str, hours_ago: i64, input: u64, output: u64) -> PathBuf {
+    transcript_usage(
+        dir,
+        id,
+        hours_ago,
+        serde_json::json!({"input_tokens": input, "output_tokens": output}),
+    )
+}
+
+/// The same, with the usage record as given.
+fn transcript_usage(
+    dir: &std::path::Path,
+    id: &str,
+    hours_ago: i64,
+    usage: serde_json::Value,
+) -> PathBuf {
     let start = now().timestamp() - hours_ago * 3_600;
     let at = chrono::DateTime::from_timestamp(start, 0)
         .unwrap()
@@ -84,7 +99,7 @@ fn transcript(dir: &std::path::Path, id: &str, hours_ago: i64, input: u64, outpu
         "message": {
             "id": format!("m-{id}"), "role": "assistant", "model": "demo-model",
             "content": [{"type": "text", "text": "done"}],
-            "usage": {"input_tokens": input, "output_tokens": output}
+            "usage": usage
         }
     });
     let file = dir.join(format!("{id}.jsonl"));
@@ -132,10 +147,10 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     let said = stdout(&out);
-    assert!(said.contains("fresh  1.4M in · 302k out"), "{said}");
+    assert!(said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"), "{said}");
     assert!(!said.contains("older"), "{said}");
     assert!(
-        said.contains("by agent: claude: 1 session · 1.4M in · 302k out"),
+        said.contains("by agent: claude: 1 session · 1.4M in · unknown cache read · unknown cache write · 302k out"),
         "{said}"
     );
     // A piped stdout is not a person at a terminal: no cursor moves.
@@ -148,8 +163,85 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
         given.to_str().unwrap(),
     );
     let said = stdout(&out);
-    assert!(said.contains("older  900 in · 100 out"), "{said}");
+    assert!(said.contains("older  900 in · unknown cache read · unknown cache write · 100 out"), "{said}");
     assert!(!state.join("vessa/digest.json").exists());
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// Every token category a session recorded is shown, measured: cache
+/// reads and writes beside input and output. Before, a session that read
+/// hundreds of millions of tokens from cache showed only its uncached input
+/// and its output. A category no record holds is unknown, never zero.
+#[test]
+fn the_digest_shows_cache_reads_and_writes() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    for (id, read, write) in [("one", 834_000_000u64, 1_000_000u64), ("two", 800_000, 200_000)] {
+        transcript_usage(
+            &given,
+            id,
+            0,
+            serde_json::json!({
+                "input_tokens": 3_000, "output_tokens": 1_400_000,
+                "cache_read_input_tokens": read, "cache_creation_input_tokens": write
+            }),
+        );
+    }
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = stdout(&out);
+    assert!(
+        said.contains("one  3.0k in · 834M cache read · 1.0M cache write · 1.4M out"),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "by agent: claude: 2 sessions · 6.0k in · 835M cache read · 1.2M cache write · 2.8M out"
+        ),
+        "{said}"
+    );
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["by_agent"][0]["cache_read_tokens"], 834_800_000);
+    assert_eq!(record["by_agent"][0]["cache_write_tokens"], 1_200_000);
+    let one = record["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["id"] == "one")
+        .unwrap();
+    assert_eq!(one["cache_read_tokens"], 834_000_000);
+    assert_eq!(one["cache_write_tokens"], 1_000_000);
+
+    // A session that recorded no cache counts: unknown, and so is the sum.
+    transcript(&given, "plain", 0, 10, 10);
+    vessa(&["collect"], &state, given.to_str().unwrap());
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let said = stdout(&out);
+    assert!(
+        said.contains("plain  10 in · unknown cache read · unknown cache write · 10 out"),
+        "{said}"
+    );
+    assert!(
+        said.contains("claude: 3 sessions · 6.0k in · unknown cache read · unknown cache write"),
+        "{said}"
+    );
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -223,7 +315,7 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
         String::from_utf8_lossy(&out.stderr)
     );
     let said = stdout(&out);
-    assert!(said.contains("fresh  1.4M in · 302k out"), "{said}");
+    assert!(said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"), "{said}");
     // The digest's collect refreshed the snapshot.
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())

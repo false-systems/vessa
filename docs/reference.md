@@ -572,6 +572,14 @@ no repository of the work has its origin on GitHub (then nothing is asked
 and the digest says nothing of it); `now` is null only in a snapshot
 written by a vessa that did not ask, which is a gap.
 
+Tokens are shown as recorded, in four categories: uncached input (`in`),
+`cache read`, `cache write` and output (`out`), with the session's
+subagents. A category that a record of the session lacks is `unknown`,
+and so is any total that includes it; it is never zero. With `--json`,
+each session and each `by_agent` entry carries `input_tokens`,
+`cache_read_tokens`, `cache_write_tokens` and `output_tokens`, null when
+unknown. Tokens only: no prices or costs.
+
 `digest` shows what happened since the last digest (or the last 24 h the
 first time): one line per session — when, the agent, the folder it worked
 in, its tokens — a day at a time, then by-agent totals, who is live on
