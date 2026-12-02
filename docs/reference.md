@@ -50,7 +50,7 @@ Contents:
 | `vessa report --output FILE` | Writes a standalone, private HTML report. Refuses to overwrite. |
 | `vessa receipt` | Emits one session's usage as an `agent-usage.v1` receipt. |
 | `vessa messages` | Lists the messages people typed, each with the agent reply it follows. `--since`, `--raw`, `--commit REV`. |
-| `vessa hook install` | Writes a `prepare-commit-msg` hook into this clone: each commit made in it then points to the agent sessions that made it. A clone without the hook gets no pointers. See [Commit pointers](#commit-pointers). |
+| `vessa hook install` | Writes a `prepare-commit-msg` hook into this clone: a commit made in it then points to the agent sessions of the clone active since its parent, when the hook finds any. A clone without the hook gets no pointers. See [Commit pointers](#commit-pointers). |
 | `vessa hook prepare-commit-msg FILE [SOURCE [SHA]]` | What that hook runs: adds an `Agent-Session` trailer per session. Never stops a commit. |
 | `vessa claude-statusline` | Renders Claude Code's status-line JSON from stdin. |
 | `vessa backup` | Copies every kept imported receipt into a directory of your choosing, with a manifest. Restore by importing again. |
@@ -601,9 +601,11 @@ another reason than "not a git repository", leaves that work, and so its
 owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 4 partial, said on stderr with each reason: a session read only in part
 (its limitations, as `vessa sessions` names them) or not placed in time, a
-source warning, a repository sykli could not be asked about (it could not
-run or answered what vessa cannot read; sykli saying why it cannot judge a
-commit is shown, not a gap), proposals not counted, or GitHub not read; 1
+source warning, a repository sykli could not judge (sykli could not run,
+did not answer in time, exited other than 0, exited 2 for any reason but a
+commit with no contract, listed runs it could not read, or answered what
+vessa cannot read; a commit with no contract is shown with sykli's reason,
+not a gap), proposal files not all read, or GitHub not read; 1
 the
 snapshot could not be written.
 
@@ -1004,7 +1006,8 @@ The briefing in a launch prompt starts in one of two ways:
 
 A commit can point to the agent sessions that made it, and from there to
 what people asked in them, when it is made in a clone where `vessa hook
-install` has run: only those commits carry `Agent-Session` trailers. Only the pointers go into the commit, and so to
+install` has run, and the hook finds a session of the clone active since
+the commit's parent: only those commits carry `Agent-Session` trailers. Only the pointers go into the commit, and so to
 wherever it is pushed. The words stay on this machine, where
 `vessa messages --commit` lists them.
 
