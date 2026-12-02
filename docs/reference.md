@@ -540,7 +540,8 @@ rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
 status --json` once per repository found, and counts the files in
 `$XDG_STATE_HOME/ohjaa/proposals/`. Its one network use is one `gh search
 prs --state open` for the GitHub owners of those repositories, read from
-each clone's `origin` in its git config file (no git call more). Exit
+each clone's `origin` by `git config --get remote.origin.url` (one per
+repository). Exit
 codes: 0 all read; 4 partial, said on stderr: a session read only in part
 (its limitations, as `vessa sessions` names them) or not placed in time, a
 source warning, a repository no sykli judged, or GitHub not read; 1 the
@@ -553,12 +554,14 @@ more than one owner was asked), author, `draft` when it is one, title — 20
 of them, the rest counted. A collect asks for at most 100 and waits 30 s.
 When gh is missing, fails, does not answer in time, or answers what vessa
 cannot read (every field must be there, none is defaulted), or a clone's
-git config cannot be read for its owner, the digest says so under `now on
+origin cannot be read for its owner, the digest says so under `now on
 GitHub` and counts it as a gap; it never says none are open unless GitHub
 said so. With `--json`, `now` holds `owners`,
 `pull_requests` (`repository` as `owner/name`, `number`, `author`, `draft`,
-`title`, `updated_at`, `url`), `more` and `warning`; it is null when no
-repository of the work has its origin on GitHub.
+`title`, `updated_at`, `url`), `more` and `warning`. `owners` is empty when
+no repository of the work has its origin on GitHub (then nothing is asked
+and the digest says nothing of it); `now` is null only in a snapshot
+written by a vessa that did not ask, which is a gap.
 
 `digest` shows what happened since the last digest (or the last 24 h the
 first time): one line per session — when, the agent, the folder it worked

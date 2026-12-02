@@ -32,8 +32,9 @@ session files.
 No build dependency on any other repository. At run time `collect` (and a
 `digest` that collects) asks other programs only as programs on PATH: `git
 rev-parse` per session folder and `sykli status --json` per repository, and
-it counts the files in ohjaa's proposals folder; a missing one is said,
-never guessed. `collect` also asks GitHub once, through `gh search prs`,
+it counts the files in ohjaa's proposals folder (none there counts as none
+waiting); a program that is missing, slow or unreadable is said, never
+guessed. `collect` also asks GitHub once, through `gh search prs`,
 for the open pull requests of the work's GitHub owners: what teammates are
 doing (Yair, 2026-12-02; ohjaa's digest showed it until 2026-11-12).
 GitHub not read is a gap, exit 4, never "none open". No database or

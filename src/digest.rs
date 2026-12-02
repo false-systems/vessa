@@ -87,9 +87,9 @@ pub(crate) struct Collected {
     /// Decisions waiting for the person: proposals in ohjaa's state.
     #[serde(default)]
     pub waiting: usize,
-    /// The team's open work, as GitHub said at collect time. Absent when no
-    /// repository of the work has its origin on GitHub, and in an older
-    /// snapshot.
+    /// The team's open work, as GitHub said at collect time; `owners` is
+    /// empty when no repository of the work has its origin on GitHub.
+    /// Absent only in a snapshot from a vessa that did not ask: a gap.
     #[serde(default)]
     pub now: Option<Now>,
 }
@@ -242,40 +242,30 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // each). A session that cannot be placed in time still names its
     // repository.
     let mut roots: Vec<PathBuf> = Vec::new();
-    // The GitHub owners of those repositories, from each clone's own config
-    // file (the same `rev-parse` names its git folder; no git call more).
+    for cwd in &folders {
+        if let Ok(root) = git(
+            cwd,
+            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+        ) {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    // The GitHub owners of those repositories, as git itself reads each
+    // clone's `origin` (one `git config` per repository: git's config
+    // syntax is git's to parse).
     let mut owners: Vec<String> = Vec::new();
     let mut unread_owners: Vec<String> = Vec::new();
-    for cwd in &folders {
-        let Ok(said) = git(
-            cwd,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-common-dir",
-            ],
-        ) else {
-            continue;
-        };
-        let said = said.to_string_lossy().into_owned();
-        let mut lines = said.lines();
-        let (Some(root), Some(common)) = (lines.next(), lines.next()) else {
-            continue;
-        };
-        let root = PathBuf::from(root);
-        if roots.contains(&root) {
-            continue;
-        }
-        match github_owner(Path::new(common)) {
-            Ok(Some(owner)) if !owners.contains(&owner) => owners.push(owner),
+    for root in &roots {
+        match origin_url(root).and_then(|url| url.map(|url| github_owner(&url)).transpose()) {
+            Ok(Some(Some(owner))) if !owners.contains(&owner) => owners.push(owner),
             Ok(_) => {}
             Err(why) => unread_owners.push(format!(
                 "the GitHub owner of {} is unknown: {why}",
                 root.display()
             )),
         }
-        roots.push(root);
     }
     roots.sort();
     owners.sort();
@@ -283,8 +273,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // The team's open work: one question to GitHub for all owners, the one
     // network use of a collect (Yair, 2026-12-02: vessa shows what
     // teammates are doing, as ohjaa's digest did until 2026-11-12).
-    let team = (!owners.is_empty() || !unread_owners.is_empty())
-        .then(|| read_now(&owners, &unread_owners));
+    let team = Some(read_now(&owners, &unread_owners));
     // Waiting for the person: proposals in ohjaa's state, counted, nothing
     // else read of them.
     let waiting = state_dir()
@@ -370,10 +359,11 @@ fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSe
             }
         ));
     }
+    // GitHub not read, or never asked by the vessa that wrote the snapshot.
     if collected
         .now
         .as_ref()
-        .is_some_and(|now| now.warning.is_some())
+        .is_none_or(|now| now.warning.is_some())
     {
         said.push("GitHub not read (see now)".to_owned());
     }
@@ -526,8 +516,11 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         ));
     }
     // The team's open work, on any machine, as GitHub said at collect time.
-    if let Some(team) = &collected.now {
-        text.push_str(&now_text(team, as_of));
+    match &collected.now {
+        Some(team) => text.push_str(&now_text(team, as_of)),
+        None => text.push_str(
+            "\nnow on GitHub: not asked (this snapshot is from a vessa that did not ask; vessa collect asks)\n",
+        ),
     }
     // The work: the repositories the sessions ran in, each judged by sykli.
     // Said whatever the snapshot holds, however old — a collect refreshes it.
@@ -716,6 +709,10 @@ fn repo_state(root: &Path) -> RepoState {
 /// [`NOW_SHOWN`] of them and the rest counted; or why GitHub was not read.
 fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
     let clean = crate::render::for_terminal;
+    // No repository of the work is on GitHub: nothing was asked.
+    if team.owners.is_empty() && team.warning.is_none() {
+        return String::new();
+    }
     if let Some(why) = &team.warning {
         if team.pull_requests.is_empty() {
             return format!("\nnow on GitHub: not read ({})\n", clean(why));
@@ -767,53 +764,51 @@ fn age(delta: chrono::TimeDelta) -> String {
     }
 }
 
-/// The GitHub owner of a clone's `origin`, read from its git config file
-/// in `common` (the clone's git folder): `https://github.com/OWNER/…`,
-/// `git@github.com:OWNER/…` or `ssh://git@github.com/OWNER/…`, quoted or
-/// not. `Ok(None)` for no origin or another host; an error when the file
-/// cannot be read, so the clone is said rather than skipped.
-fn github_owner(common: &Path) -> Result<Option<String>, String> {
-    let path = common.join("config");
-    let config = std::fs::read_to_string(&path)
-        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
-    let mut in_origin = false;
-    for line in config.lines() {
-        let line = line.trim();
-        if let Some(header) = line.strip_prefix('[') {
-            // `[remote "origin"]`: the section's name is any case, the
-            // subsection's exact.
-            let header = header.trim_end_matches(']').trim();
-            in_origin = header
-                .split_once(char::is_whitespace)
-                .is_some_and(|(section, sub)| {
-                    section.eq_ignore_ascii_case("remote") && sub.trim() == "\"origin\""
-                });
-            continue;
-        }
-        if !in_origin {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case("url") {
-            continue;
-        }
-        let url = value.trim().trim_matches('"');
-        let Some(path) = url
-            .strip_prefix("https://github.com/")
-            .or_else(|| url.strip_prefix("git@github.com:"))
-            .or_else(|| url.strip_prefix("ssh://git@github.com/"))
-        else {
-            return Ok(None);
-        };
-        return Ok(path
+/// The URL of the clone's `origin` at `root`, as `git config` reads it;
+/// `None` when it has none. Any other failure is an error, said.
+fn origin_url(root: &Path) -> Result<Option<String>, String> {
+    let output = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.url"])
+        .current_dir(root)
+        .output()
+        .map_err(|error| format!("git cannot run: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        )),
+        // `git config --get`: 1 is "no such key".
+        Some(1) => Ok(None),
+        code => Err(format!(
+            "git config exited {}: {}",
+            code.unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+        )),
+    }
+}
+
+/// The GitHub owner in an `origin` URL: `https://github.com/OWNER/…`,
+/// `git@github.com:OWNER/…` or `ssh://git@github.com/OWNER/…`. `Ok(None)`
+/// for another host; an error for a github.com URL vessa cannot read, so
+/// an owner is never dropped unsaid.
+fn github_owner(url: &str) -> Result<Option<String>, String> {
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"));
+    match path {
+        Some(path) => path
             .split('/')
             .next()
             .filter(|owner| !owner.is_empty())
-            .map(str::to_owned));
+            .map(|owner| Some(owner.to_owned()))
+            .ok_or_else(|| format!("no owner in {url}")),
+        None if url.contains("github.com") => Err(format!("{url} is not a GitHub URL vessa reads")),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 /// How long a collect waits for GitHub's answer.
@@ -942,14 +937,19 @@ fn output_within(
         .map_err(|error| format!("{program} cannot run: {error}"))?;
     // Read both pipes while waiting, so a long answer cannot fill one and
     // stall the program.
+    // A program's child may keep a pipe open after it ends: the reads get
+    // the same deadline, through a channel, and a reader still blocked is
+    // left behind rather than waited for.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut bytes);
             }
-            bytes
-        })
+            let _ = send.send(bytes);
+        });
+        receive
     };
     let stdout = drain(
         child
@@ -981,10 +981,20 @@ fn output_within(
             Err(error) => return Err(format!("{program} cannot be waited for: {error}")),
         }
     };
+    let left = |receive: std::sync::mpsc::Receiver<Vec<u8>>| {
+        receive
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .map_err(|_| {
+                format!(
+                    "{program} ended, but its output did not within {} s",
+                    waits.as_secs_f64()
+                )
+            })
+    };
     Ok(std::process::Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: left(stdout)?,
+        stderr: left(stderr)?,
     })
 }
 
@@ -1116,58 +1126,45 @@ impl Drop for Lock {
 mod tests {
     use super::*;
 
-    fn config(text: &str) -> PathBuf {
-        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("vessa-owner-{}-{call}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config"), text).unwrap();
-        dir
-    }
-
     #[test]
-    fn the_owner_is_read_from_origin_on_github_only() {
+    fn the_owner_is_read_from_github_urls_only() {
         for (url, owner) in [
             ("https://github.com/acme/demo.git", Some("acme")),
             ("git@github.com:acme/demo.git", Some("acme")),
             ("ssh://git@github.com/acme/demo", Some("acme")),
             ("https://gitlab.com/acme/demo.git", None),
         ] {
-            let dir = config(&format!(
-                "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://github.com/other/demo.git\n[remote \"origin\"]\n\turl = {url}\n"
-            ));
-            assert_eq!(github_owner(&dir).unwrap().as_deref(), owner, "{url}");
-            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(github_owner(url).unwrap().as_deref(), owner, "{url}");
         }
-        // No origin: no owner, whatever other remotes say.
-        let dir = config("[remote \"upstream\"]\n\turl = https://github.com/other/demo.git\n");
-        assert_eq!(github_owner(&dir).unwrap(), None);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Git's own spellings: a quoted value, a capitalised section, `url=`
-    /// without spaces.
-    #[test]
-    fn the_owner_is_read_however_git_writes_the_config() {
-        for text in [
-            "[remote \"origin\"]\n\turl = \"https://github.com/acme/demo.git\"\n",
-            "[Remote \"origin\"]\n\turl=https://github.com/acme/demo.git\n",
-            "[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\turl = git@github.com:acme/demo.git\n",
-        ] {
-            let dir = config(text);
-            assert_eq!(github_owner(&dir).unwrap().as_deref(), Some("acme"), "{text}");
-            std::fs::remove_dir_all(dir).unwrap();
+        // A github.com URL vessa cannot read is said, never taken as
+        // another host.
+        for url in ["https://www.github.com/acme/demo", "https://github.com/"] {
+            assert!(github_owner(url).is_err(), "{url}");
         }
     }
 
-    /// A clone whose config cannot be read is said, never skipped: its
-    /// owner might be one nobody asked.
+    /// git reads its own config: a quoted URL and comments, which a parser
+    /// of vessa's own missed, give the owner; no origin gives none.
+    #[cfg(unix)]
     #[test]
-    fn a_config_that_cannot_be_read_is_said() {
-        let dir = config("");
-        std::fs::remove_file(dir.join("config")).unwrap();
-        assert!(github_owner(&dir).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+    fn git_reads_origin_however_the_config_spells_it() {
+        let repo = std::env::temp_dir().join(format!("vessa-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(origin_url(&repo).unwrap(), None);
+        let config = repo.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(
+            "[Remote \"origin\"] # the team's\n\turl = \"git@github.com:acme/demo.git\" ; quoted\n",
+        );
+        std::fs::write(&config, text).unwrap();
+        let url = origin_url(&repo).unwrap().unwrap();
+        assert_eq!(github_owner(&url).unwrap().as_deref(), Some("acme"));
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     /// Every field of a pull request is read as GitHub names it; one that
@@ -1248,6 +1245,13 @@ mod tests {
         sleeper.arg("5");
         let said = output_within(sleeper, Duration::from_millis(200));
         assert!(said.is_err_and(|why| why.contains("did not answer")));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // A child that keeps the pipe open after the program ended.
+        let started = std::time::Instant::now();
+        let mut held = std::process::Command::new("sh");
+        held.args(["-c", "sleep 5 & echo hi"]);
+        let said = output_within(held, Duration::from_millis(300));
+        assert!(said.is_err_and(|why| why.contains("output did not")));
         assert!(started.elapsed() < Duration::from_secs(3));
         let mut echo = std::process::Command::new("echo");
         echo.arg("hi");

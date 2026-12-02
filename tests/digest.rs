@@ -862,3 +862,37 @@ fn github_not_read_is_a_gap_never_nothing_open() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A snapshot from a vessa that did not ask GitHub is a gap: the digest
+/// says GitHub was not asked, and exits 4, rather than an all-clear.
+#[test]
+fn a_snapshot_that_never_asked_github_is_a_gap() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, "old", 0, 10, 10);
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    // The same snapshot as an older vessa wrote it: no `now` at all.
+    let path = state.join("vessa/collected.json");
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(
+        snapshot["now"].is_object(),
+        "a collect now always records it"
+    );
+    snapshot.as_object_mut().unwrap().remove("now");
+    std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let said = stdout(&out);
+    assert!(said.contains("now on GitHub: not asked"), "{said}");
+    assert!(said.contains("GitHub not read (see now)"), "{said}");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
