@@ -1,0 +1,35 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "cde2f3622ac11cc7112fe752f03431a568474c1a",
+  "head": "edf5219d58f5124fe573363a1ecc7a4b84a836ff",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1056 — When the tip contains both contract files, Vessa can report `proven` using `sykli.json` even though Sykli’s gate uses `sykli.rs`."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1157 — The no-contract check accepts any hexadecimal commit prefix and any single-word filename, so a response about a different commit or contract can incorrectly produce exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:917 — Main-worktree detection assumes the common Git directory is a `.git` directory inside that worktree, so clones created with `--separate-git-dir` can miss receipts kept only in the main checkout."
+    },
+    {
+      "level": "look",
+      "text": "docs/reference.md:61 — The `share` command table omits subagent IDs from its description of the data sent to the team."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796212865,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
