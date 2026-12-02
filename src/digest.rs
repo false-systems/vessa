@@ -251,7 +251,6 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         // A folder that is gone or in no repository names none. git that
         // fails otherwise, or does not answer, leaves that folder's
         // repository unknown, said; the other folders are still asked.
-        // git that cannot run at all cannot answer for any of them.
         match std::fs::metadata(cwd) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => continue,
@@ -267,10 +266,8 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         ) {
             Ok(Some(root)) if !roots.contains(&root) => roots.push(root),
             Ok(_) => {}
-            Err(why) if why.starts_with("git cannot run") => {
-                unread_folders.push(why);
-                break;
-            }
+            // Every folder is asked: a failure, even git not starting, may
+            // be that folder's alone.
             Err(why) => unread_folders.push(why),
         }
     }
@@ -790,7 +787,7 @@ fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
     }
     let mut text = format!(
         "\nnow on GitHub (open pull requests of {}, latest change first)\n",
-        team.owners.join(", ")
+        clean(&team.owners.join(", "))
     );
     if team.pull_requests.is_empty() {
         text.push_str("  none open\n");
@@ -887,11 +884,13 @@ fn github_owner(url: &str) -> Result<Option<String>, String> {
     if !host.eq_ignore_ascii_case("github.com") {
         return Ok(None);
     }
-    path.split('/')
-        .next()
-        .filter(|owner| !owner.is_empty())
-        .map(|owner| Some(owner.to_owned()))
-        .ok_or_else(|| "its origin on github.com names no owner".to_owned())
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next()) {
+        (Some(owner), Some(repository)) if !owner.is_empty() && !repository.is_empty() => {
+            Ok(Some(owner.to_owned()))
+        }
+        _ => Err("its origin on github.com names no owner/repository".to_owned()),
+    }
 }
 
 /// How long a collect waits for GitHub's answer.
@@ -1230,9 +1229,15 @@ mod tests {
         ] {
             assert_eq!(github_owner(url).unwrap().as_deref(), owner, "{url}");
         }
-        // github.com with no owner is said; a host that only contains
-        // the name is another host.
-        assert!(github_owner("https://github.com/").is_err());
+        // github.com with no owner, or no repository, is said; a host that
+        // only contains the name is another host.
+        for url in [
+            "https://github.com/",
+            "https://github.com/acme",
+            "git@github.com:acme/",
+        ] {
+            assert!(github_owner(url).is_err(), "{url}");
+        }
         for url in [
             "https://www.github.com/acme/demo",
             "https://git.example.org/github.com/demo.git",
@@ -1363,6 +1368,14 @@ mod tests {
             warning: None,
         };
         assert!(now_text(&one, as_of).contains("  demo#7  dima"));
+        // An owner from a clone's config is cleaned before it is printed.
+        let odd = Now {
+            owners: vec!["ac\u{1b}[2Jme".into()],
+            pull_requests: vec![],
+            more: false,
+            warning: None,
+        };
+        assert!(!now_text(&odd, as_of).contains('\u{1b}'));
         let two = Now {
             owners: vec!["acme".into(), "beta".into()],
             pull_requests: vec![pr("acme"), pr("beta")],
