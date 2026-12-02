@@ -1076,9 +1076,17 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
             };
             state.reason = read["conflict"].as_str().map(str::to_owned);
         }
-        // A commit that carries no contract is a fact about it; any other
-        // reason is sykli not reading what it needs: a gap.
-        Err(why) if no_contract(&why) => state.reason = Some(why),
+        // A commit that carries no contract is a fact about it, once git
+        // says the commit has no sykli.rs either: vessa judges only
+        // sykli.json contracts, and one governed by sykli.rs was never
+        // judged, a gap. Any other reason is sykli not reading what it
+        // needs: a gap.
+        Err(why) if no_contract(&why) => {
+            if has_sykli_rs(root, commit)? {
+                return Err("its contract is sykli.rs, which vessa does not judge".to_owned());
+            }
+            state.reason = Some(why);
+        }
         Err(why) => {
             return Err(format!(
                 "sykli cannot judge {}: {why}",
@@ -1087,6 +1095,32 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `commit` carries a `sykli.rs` at its top, as `git ls-tree` in
+/// `root` lists it: one git call, made only when sykli finds no
+/// `sykli.json` there. git failing is an error, never "no".
+fn has_sykli_rs(root: &Path, commit: &str) -> Result<bool, String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["ls-tree", "--name-only", commit, "--", "sykli.rs"])
+        .current_dir(root)
+        .env("LC_ALL", "C");
+    let output = output_within(command, PROGRAM_WAITS)?;
+    if !output.status.success() {
+        return Err(format!(
+            "git could not look for sykli.rs in {}: {}",
+            commit.chars().take(12).collect::<String>(),
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|name| name == "sykli.rs"))
 }
 
 /// Whether sykli's reason is that the commit carries no contract, as sykli

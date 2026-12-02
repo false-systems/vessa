@@ -1189,6 +1189,24 @@ fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
 /// repository and the digest's text.
 #[cfg(unix)]
 fn the_work_with(answers: &[(&str, &str)]) -> (Option<i32>, String, serde_json::Value, String) {
+    the_work(None, answers)
+}
+
+/// The same, in a repository whose one commit holds `files`: `TIP` and
+/// `SHORT` in the answers stand for that commit, whole and its first 12.
+#[cfg(unix)]
+fn the_work_at_tip(
+    files: &[&str],
+    answers: &[(&str, &str)],
+) -> (Option<i32>, String, serde_json::Value, String) {
+    the_work(Some(files), answers)
+}
+
+#[cfg(unix)]
+fn the_work(
+    tip: Option<&[&str]>,
+    answers: &[(&str, &str)],
+) -> (Option<i32>, String, serde_json::Value, String) {
     let state = temp("state");
     let given = temp("given");
     std::fs::create_dir_all(&state).unwrap();
@@ -1196,9 +1214,39 @@ fn the_work_with(answers: &[(&str, &str)]) -> (Option<i32>, String, serde_json::
     let repo = temp("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git_in(&repo, &["init", "--quiet"]);
+    let mut sha = String::new();
+    if let Some(files) = tip {
+        for file in files {
+            std::fs::write(repo.join(file), "x").unwrap();
+            git_in(&repo, &["add", file]);
+        }
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=Demo",
+                "-c",
+                "user.email=demo@example.org",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "tip",
+            ],
+        );
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    }
     session_in(&given, "in-repo", &repo);
     let bin = programs(None);
     for (file, holds) in answers {
+        let holds = holds
+            .replace("TIP", &sha)
+            .replace("SHORT", &sha[..sha.len().min(12)]);
         std::fs::write(bin.join(file), holds).unwrap();
     }
     let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
@@ -1269,23 +1317,17 @@ fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
 #[cfg(unix)]
 #[test]
 fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
-    let (code, stderr, repo, said) = the_work_with(&[
-        (
-            "sykli-commit-answer-stderr",
-            "error: commit abcdef123456 has no sykli.json\n",
-        ),
-        ("sykli-commit-answer-exit", "2"),
-        ("sykli-commit-answer", ""),
-    ]);
+    let (code, stderr, repo, said) = the_work_at_tip(&[], &no_sykli_json_at_the_tip());
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(repo["proof"], "unknown", "{repo}");
-    assert_eq!(
-        repo["reason"], "commit abcdef123456 has no sykli.json",
+    let reason = repo["reason"].as_str().unwrap().to_owned();
+    assert!(
+        reason.starts_with("commit ") && reason.ends_with(" has no sykli.json"),
         "{repo}"
     );
     assert!(repo["warning"].is_null(), "{repo}");
     assert!(
-        said.contains("origin/main abcdef1 unknown (sykli: commit abcdef123456 has no sykli.json)"),
+        said.contains(&format!("unknown (sykli: {reason})")),
         "{said}"
     );
     assert!(!said.contains("not all read"), "{said}");
@@ -1327,6 +1369,50 @@ fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
         "{said}"
     );
     assert!(!said.contains("status --commit"), "nothing to ask: {said}");
+}
+
+/// sykli's answers for a tip that has no `sykli.json`: its branch status
+/// names the tip, and its judgement says the commit has none (exit 2).
+#[cfg(unix)]
+fn no_sykli_json_at_the_tip() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "sykli-answer",
+            "{\"schema\": \"sykli-branch-status.v1\", \"remote\": \"origin\", \"base\": {\"branch\": \"main\", \"commit\": \"TIP\"}, \"branches\": [], \"warnings\": []}",
+        ),
+        (
+            "sykli-commit-answer-stderr",
+            "error: commit SHORT has no sykli.json\n",
+        ),
+        ("sykli-commit-answer-exit", "2"),
+        ("sykli-commit-answer", ""),
+    ]
+}
+
+/// vessa judges only `sykli.json` contracts, the ones sykli can judge a
+/// commit by. A tip with no `sykli.json` and no `sykli.rs` has no contract:
+/// a fact. One that carries `sykli.rs` has a contract vessa does not judge:
+/// its proof is unknown, a gap, never "no contract".
+#[cfg(unix)]
+#[test]
+fn a_tip_governed_by_sykli_rs_is_a_gap_not_no_contract() {
+    let (code, stderr, repo, said) = the_work_at_tip(&["sykli.rs"], &no_sykli_json_at_the_tip());
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert!(
+        repo["warning"]
+            .as_str()
+            .is_some_and(|why| why.contains("its contract is sykli.rs, which vessa does not judge")),
+        "{repo}"
+    );
+    assert!(
+        said.contains("not all read: 1 repository not judged"),
+        "{said}"
+    );
+    // Without one, the same answers are the fact.
+    let (code, stderr, repo, _) = the_work_at_tip(&["README"], &no_sykli_json_at_the_tip());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(repo["warning"].is_null(), "{repo}");
 }
 
 /// sykli failing, or answering what vessa cannot read, is a gap: said,
