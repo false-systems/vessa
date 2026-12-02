@@ -56,7 +56,7 @@ Contents:
 | `vessa backup` | Copies every kept imported receipt into a directory of your choosing, with a manifest. Restore by importing again. |
 | `vessa import` | Keeps a usage receipt from elsewhere (`agent-usage.v1`, exactly as `vessa receipt` writes it) in vessa's own state, one per session, so `usage` and `stats` count sessions that ran on another machine. Strict: only that schema, no money. |
 | `vessa line` | What happened, for a person at a terminal's opening: the agent sessions started today (UTC) and their usage, one line. See [The terminal line](#the-terminal-line). |
-| `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings; and their repositories, judged by `git` and `sykli`. |
+| `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings; their repositories, judged by `git` and `sykli`; the proposals waiting in ohjaa; and the open pull requests of the repositories' GitHub owners, asked of GitHub through `gh`. |
 | `vessa digest` | What happened since the last digest (`--since` asks instead), from that snapshot: a line per session, who is live, gaps said as gaps. See [The digest](#the-digest). |
 | `vessa share` | Shares your usage in this repository with its team: one record of numbers, committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
 | `vessa team` | What the team shared: each person's latest share, and a team total. `--by agent\|model\|week\|branch`, `--no-fetch`, `--remote`. |
@@ -118,7 +118,7 @@ are never counted as zero.
 | 0 | The command ran and its evidence is complete as far as vessa can tell. |
 | 1 | The command failed. |
 | 2 | `import` only: a receipt file was refused, said on stderr; the other files given were still kept. |
-| 4 | The evidence is partial: a source warning or a session limitation. Each is printed to stderr, and the last line counts them. |
+| 4 | The evidence is partial: a source warning or a session limitation. Each is printed to stderr, and the last line counts them. `collect` and `digest` also exit 4 for the gaps [The digest](#the-digest) lists (the work, proposals, GitHub), and `digest` when nothing was collected yet. |
 
 Use the printed limitations to judge coverage.
 
@@ -489,8 +489,9 @@ The human view ohjaa once kept (its `line`, `digest` and `collect`) moved
 here with ohjaa's 0.9.0 cut; this is its first piece, built only from what
 vessa owns: the sessions the agents left on this machine and the usage they
 recorded. It reads the same folders every command reads (`--input` names
-others), and nothing else: no git, no network, no other tool's state. It
-starts nothing.
+others), and of vessa's own state its cursor and the last snapshot `collect`
+wrote (for what waits), and nothing else: no git, no network, no other
+tool's state. It starts nothing.
 
 A line is for a person. It prints only when stdout is a terminal and no
 agent session's marker is in the environment (an agent's shell reads
@@ -1415,10 +1416,14 @@ digest](#the-digest)). Every other command works offline.
 
 ## Privacy
 
-- vessa reads local files and writes only where you tell it to: stdout, the
-  `--output` file of `report`, for `share` its record under this
-  repository's `refs/vessa/usage/`, for `hook install` the hook, and for
-  the hook the `Agent-Session` trailers in the message git gives it.
+- vessa reads local files, and `collect` asks git, sykli and GitHub (see
+  [The digest](#the-digest)). It writes stdout; the `--output` file of
+  `report`; the `--to` folder of `backup`; for `share` its record under
+  this repository's `refs/vessa/usage/`; for `hook install` the hook, and
+  for the hook the `Agent-Session` trailers in the message git gives it;
+  and its own state under `$XDG_STATE_HOME/vessa/` (or
+  `~/.local/state/vessa/`): the imported receipts, the snapshot and its
+  lock, the digest's cursor, and the line's cursor and log.
 - A commit holds pointers only: an agent, a session id, a count and a time
   (see [Commit pointers](#commit-pointers)).
 - Only `messages` prints conversation text, and it redacts secret-looking
@@ -1463,4 +1468,7 @@ generated reports do not belong in this repository.
 
 The exports use these schemas: `vessa-usage.v2`, `vessa-status.v2`,
 `vessa-statistics.v2`, `vessa-session-headers.v1`, `vessa-messages.v1`,
-`vessa-team-usage.v1`, `vessa-team.v1` and `agent-usage.v1`. Consumers must check the schema.
+`vessa-digest.v1`, `vessa-line.v1`, `vessa-backup.v1`,
+`vessa-team-usage.v1`, `vessa-team.v1` and `agent-usage.v1`. vessa's own
+state uses `vessa-collected.v1`, `vessa-digest-cursor.v1` and
+`vessa-line-cursor.v1`. Consumers must check the schema.

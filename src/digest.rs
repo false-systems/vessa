@@ -12,8 +12,9 @@
 //! folder those sessions ran in (the worktrees of one clone are one
 //! repository), `sykli status --json` and `sykli status --commit` per
 //! repository found for its remote's default branch, and it counts
-//! ohjaa's proposals as `ohjaa review --list` lists them; and one `gh api search/issues` for the
-//! team's open pull requests, its only network use. A program that is
+//! ohjaa's proposals as `ohjaa review --list` lists them; one `git remote
+//! get-url origin` per repository for its GitHub owner; and one `gh api
+//! search/issues` for the team's open pull requests, its only network use. A program that is
 //! missing, slow, or answers what vessa cannot read is said, never guessed.
 //!
 //! `digest` shows what happened since the last digest (or `--since`, which
