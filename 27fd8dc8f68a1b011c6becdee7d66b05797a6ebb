@@ -1,0 +1,31 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "27fd8dc8f68a1b011c6becdee7d66b05797a6ebb",
+  "head": "e2e7cb8fa4ed0743b0af7a772745969ae9aa3a92",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "[src/digest.rs:707](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:707) The prefix match also accepts Git’s `fatal: not a git repository: <path>` error for a broken worktree pointer, silently omitting that repository and its GitHub owner."
+    },
+    {
+      "level": "blocking",
+      "text": "[src/digest.rs:894](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:894) Any nonempty owner segment is accepted and inserted verbatim into the GitHub search, so a malformed origin containing whitespace can add search terms and produce a successful digest for the wrong scope."
+    },
+    {
+      "level": "blocking",
+      "text": "[src/digest.rs:794](/Users/yair/projects/_worktrees/vessa-truth/src/digest.rs:794) A response with a positive `total_count`, no items and `incomplete_results: false` prints `none open` and exits 0 even though GitHub reported matching pull requests."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796176423,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
