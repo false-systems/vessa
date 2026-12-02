@@ -1,0 +1,47 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "7e25549c57dd5a9496a628d5ed169456f8c1977f",
+  "head": "abb014d85dbb0cece1742a4ec89ff7684786c922",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:255 `is_dir()` treats permission and metadata errors like missing folders, so `collect` can silently omit an inaccessible repository and its GitHub owner and exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:376 The gap summary prints unsanitized Git diagnostics and folder names, allowing terminal control characters through even though the work section sanitizes the same warning."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:689 Matching the entire stderr for “not a git repository” suppresses unrelated failures when that phrase occurs in a path printed by Git."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:868 Searching the whole URL for `github.com` misclassifies other hosts when the string appears in their hostname or repository path, causing a spurious exit 4."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:896 The search inherits `GH_HOST`, so it can query a GitHub Enterprise instance for owners discovered on `github.com` and report the wrong pull requests or “none open” with exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:989 Sorting normalized RFC 3339 strings puts an exact-second timestamp ahead of a later fractional timestamp in the same second, which can change which pull requests make the display cutoff."
+    },
+    {
+      "level": "look",
+      "text": "tests/line.rs:255 The Linux pseudo-terminal test interpolates unquoted paths into a shell command, so the test fails on a checkout or temporary directory whose path contains spaces."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796175858,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
