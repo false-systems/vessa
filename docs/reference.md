@@ -524,9 +524,10 @@ ran in, each judged by this machine's sykli, and counts what waits for the
 person (`waiting for you: 3 proposal files in ohjaa`). The repositories come
 from where the last seven days' sessions ran: their working directories,
 resolved to their clones at collect time. The worktrees of one clone are
-one repository, one row, named by its main worktree's folder and asked
-about there (a clone with no main worktree: by its common git folder's
-name, asked about in the first worktree a session ran in).
+one repository, one row, named by the folder that holds its `.git` (its main worktree's;
+a clone with none is named by its common git folder, less `.git`), and
+asked about in its main worktree when a session ran there, else in the
+first worktree a session ran in.
 
 Each row of `the work` is the remote's default branch as the clone last
 fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and

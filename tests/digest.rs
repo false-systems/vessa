@@ -1549,6 +1549,89 @@ fn the_work_is_one_row_per_clone_however_many_worktrees() {
     }
 }
 
+/// A clone whose common folder is a bare repository named `.git` has no
+/// main worktree: sykli is asked in the worktree a session ran in, never in
+/// the folder that holds the bare repository.
+#[cfg(unix)]
+#[test]
+fn sykli_is_asked_in_a_worktree_a_session_ran_in() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let source = temp("source");
+    std::fs::create_dir_all(&source).unwrap();
+    git_in(&source, &["init", "--quiet"]);
+    git_in(
+        &source,
+        &[
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.org",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "first",
+        ],
+    );
+    let holder = temp("holder");
+    std::fs::create_dir_all(&holder).unwrap();
+    git_in(
+        &holder,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            source.to_str().unwrap(),
+            ".git",
+        ],
+    );
+    let worktree = temp("linked");
+    git_in(
+        &holder.join(".git"),
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "w",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    session_in(&given, "linked", &worktree);
+    let bin = programs(None);
+    // The fake sykli also says where it was asked.
+    let script = std::fs::read_to_string(bin.join("sykli")).unwrap();
+    let said_where = script.replacen(
+        "dir=\"${0%/*}\"\n",
+        "dir=\"${0%/*}\"\nprintf '%s\\n' \"$PWD\" >> \"$dir/sykli-cwd\"\n",
+        1,
+    );
+    assert_ne!(script, said_where);
+    std::fs::write(bin.join("sykli"), said_where).unwrap();
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let asked_in = std::fs::read_to_string(bin.join("sykli-cwd")).unwrap();
+    let linked = std::fs::canonicalize(&worktree).unwrap();
+    assert!(
+        !asked_in.is_empty()
+            && asked_in
+                .lines()
+                .all(|cwd| std::fs::canonicalize(cwd).unwrap() == linked),
+        "{asked_in}"
+    );
+    for dir in [state, given, source, holder, worktree, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// The team's open work, as GitHub says it: the open pull requests of the
 /// owners of the work's repositories, asked once per collect, latest
 /// change first. Yair, 2026-12-02: vessa shows what teammates are doing.

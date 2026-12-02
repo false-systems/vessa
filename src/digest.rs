@@ -884,27 +884,31 @@ struct WorkClone {
 }
 
 impl WorkClone {
-    /// The main worktree, where a clone has one (its common folder is the
-    /// `.git` inside it): else the first worktree a session ran in.
-    fn main(&self) -> Option<PathBuf> {
+    /// The folder that holds the common folder when it is named `.git`: the
+    /// main worktree of a clone that has one, or the folder a bare
+    /// repository named `.git` sits in.
+    fn holder(&self) -> Option<&Path> {
         (self.common.file_name()? == ".git")
-            .then(|| self.common.parent().map(Path::to_path_buf))
+            .then(|| self.common.parent())
             .flatten()
-            .filter(|main| main.is_dir())
     }
 
-    /// The worktree vessa asks about the clone in.
+    /// The worktree vessa asks about the clone in: its main worktree when
+    /// a session ran there, else the first worktree a session ran in. Only
+    /// a folder git named as a worktree: the folder a bare repository named
+    /// `.git` sits in is none.
     fn root(&self) -> PathBuf {
-        self.main().unwrap_or_else(|| self.worktrees[0].clone())
+        self.holder()
+            .and_then(|main| self.worktrees.iter().find(|root| root.as_path() == main))
+            .unwrap_or(&self.worktrees[0])
+            .clone()
     }
 
-    /// The clone's name: its main worktree's folder name; for a clone
-    /// without one, its common folder's name less `.git`.
+    /// The clone's name: the folder that holds its `.git` (the main
+    /// worktree's, for a clone that has one); else its common folder's name
+    /// less `.git`.
     fn name(&self) -> String {
-        let named = match self.main() {
-            Some(main) => main,
-            None => self.common.clone(),
-        };
+        let named = self.holder().unwrap_or(&self.common);
         let name = named
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
