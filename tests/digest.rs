@@ -514,6 +514,74 @@ fn a_session_read_in_part_is_a_gap_never_an_all_clear() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
+/// The work is the repositories of the snapshot's sessions, not of every
+/// transcript on disk: a session older than the snapshot keeps names no
+/// repository (and costs no git call).
+#[test]
+fn the_work_is_the_snapshots_repositories_only() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let mut roots = Vec::new();
+    for (name, hours_ago) in [("recent", 1i64), ("old", 24 * 30)] {
+        let repo = temp(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let start = now().timestamp() - hours_ago * 3_600;
+        let at = |offset: i64| {
+            chrono::DateTime::from_timestamp(start + offset, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+        let user = serde_json::json!({
+            "type": "user", "uuid": format!("u-{name}"), "sessionId": name,
+            "cwd": repo.display().to_string(), "timestamp": at(0),
+            "message": {"role": "user", "content": "hi"}
+        });
+        let assistant = serde_json::json!({
+            "type": "assistant", "uuid": format!("a-{name}"), "requestId": format!("r-{name}"),
+            "sessionId": name, "timestamp": at(60),
+            "message": {
+                "id": format!("m-{name}"), "role": "assistant", "model": "demo-model",
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }
+        });
+        std::fs::write(
+            given.join(format!("{name}.jsonl")),
+            format!("{user}\n{assistant}\n"),
+        )
+        .unwrap();
+        roots.push(repo);
+    }
+    vessa(&["collect"], &state, given.to_str().unwrap());
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
+            .unwrap();
+    let named: Vec<String> = snapshot["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["name"].as_str().unwrap().to_owned())
+        .collect();
+    let name = |root: &PathBuf| root.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        named,
+        vec![name(&roots[0])],
+        "only the recent session's repository"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+    for root in roots {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn a_missing_sykli_is_said_not_guessed() {
     let state = temp("state");

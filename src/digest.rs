@@ -136,6 +136,17 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     let now = line::now();
     let mut sessions = Vec::new();
     let mut unplaced = 0;
+    // The folders the snapshot's sessions worked in, an unplaced one's
+    // included: the work is theirs, not every transcript's on disk.
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut note = |family: &model::Family| {
+        for session in std::iter::once(family.main).chain(family.subagents.iter().copied()) {
+            let cwd = PathBuf::from(&session.cwd);
+            if !cwd.as_os_str().is_empty() && !folders.contains(&cwd) {
+                folders.push(cwd);
+            }
+        }
+    };
     for family in model::families(&report.sessions) {
         let (mut input, mut output, mut cache_read) = (Some(0u64), Some(0u64), Some(0u64));
         let mut timed = 0usize;
@@ -156,10 +167,11 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         match placed {
             None => {
                 unplaced += 1;
+                note(&family);
                 continue;
             }
             Some(at) if now - at > KEPT => continue,
-            Some(_) => {}
+            Some(_) => note(&family),
         }
         sessions.push(SnapSession {
             agent: family.main.agent.clone(),
@@ -181,18 +193,15 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         });
     }
     sessions.sort_by(|a, b| b.last_at.cmp(&a.last_at));
-    // The work: the repositories the sessions ran in, each judged by this
-    // machine's sykli (the repos part of the human view; a session's folder
-    // is where it ran, resolved to its git root). Collected apart, so a
-    // session that cannot be placed in time still names its repository.
+    // The work: the repositories the snapshot's sessions ran in, each judged
+    // by this machine's sykli (the repos part of the human view; a session's
+    // folder is where it ran, resolved to its git root by one `git rev-parse`
+    // each). A session that cannot be placed in time still names its
+    // repository.
     let mut roots: Vec<PathBuf> = Vec::new();
-    for session in &report.sessions {
-        let cwd = PathBuf::from(&session.cwd);
-        if cwd.as_os_str().is_empty() || roots.iter().any(|known| known == &cwd) {
-            continue;
-        }
+    for cwd in &folders {
         if let Ok(root) = git(
-            &cwd,
+            cwd,
             &["rev-parse", "--path-format=absolute", "--show-toplevel"],
         ) {
             if !roots.contains(&root) {
