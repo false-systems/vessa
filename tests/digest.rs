@@ -606,7 +606,7 @@ fn the_digest_names_the_work_and_what_waits() {
         "the digest must name the repository and its proof: {said}"
     );
     assert!(
-        said.contains("waiting for you: 3 proposals in ohjaa"),
+        said.contains("waiting for you: 3 proposal files in ohjaa"),
         "the digest must count what waits: {said}"
     );
     // The line carries what waits, from the fresh snapshot.
@@ -667,7 +667,7 @@ fn proposals_are_counted_as_ohjaa_lists_them() {
     );
     let said = stdout(&out);
     assert!(
-        said.contains("waiting for you: 4 proposals in ohjaa"),
+        said.contains("waiting for you: 4 proposal files in ohjaa"),
         "{said}"
     );
 

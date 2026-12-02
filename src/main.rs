@@ -120,8 +120,8 @@ enum Cmd {
     /// repository); per repository found, `sykli status --json` for its
     /// remote's default branch and `sykli status --commit` for that
     /// commit's proof; and
-    /// the proposals waiting in ohjaa's state, counted as `ohjaa review
-    /// --list` lists them. The team's work: one
+    /// the proposal files in ohjaa's state that `ohjaa review --list` takes
+    /// up. The team's work: one
     /// `gh api search/issues` for the open pull requests of those repositories'
     /// GitHub owners (read from each clone's `origin`), its only network
     /// use. Partial (exit 4, said on stderr): a session read only in part

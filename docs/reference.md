@@ -521,7 +521,7 @@ command -v vessa >/dev/null && vessa line
 
 The digest also names the work: the repositories the snapshot's sessions
 ran in, each judged by this machine's sykli, and counts what waits for the
-person (`waiting for you: 3 proposals in ohjaa`). The repositories come
+person (`waiting for you: 3 proposal files in ohjaa`). The repositories come
 from where the last seven days' sessions ran: their working directories,
 resolved to their clones at collect time. The worktrees of one clone are
 one repository, one row, named by its main worktree's folder and asked
@@ -571,15 +571,19 @@ collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
 ran in, `sykli status --json` and `sykli status --commit <commit> --json`
-once per repository found, and counts the proposals
-waiting in ohjaa's state as `ohjaa review --list` lists them: the `.md`
-files directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`,
-and in each repository's folder under `repo/` (`~/.local/state` when
+once per repository found, and counts the proposal files waiting in
+ohjaa's state, the ones `ohjaa review --list` takes up: the `.md` files
+directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`, and
+in each repository's folder under `repo/` (`~/.local/state` when
 `XDG_STATE_HOME` is not set, as ohjaa finds it). A folder that is not
 there holds none, as ohjaa reads it; one that cannot be read leaves what
-waits unknown (`waiting for you: unknown (why)`), a gap. A proposed node
-already inside a knowledge scope, and whether each file reads as a
-proposal, are ohjaa's to say: `ohjaa review --list` lists them. Its one network use is one `gh api
+waits unknown (`waiting for you: unknown (why)`), a gap. vessa does not
+read ohjaa's format, so each file counts: one ohjaa cannot read as a
+proposal waits on a person too, to fix it, and `ohjaa review --list` says
+which. Proposed nodes already inside a knowledge scope are ohjaa's to
+list. A snapshot an older vessa wrote (`vessa-collected.v1`) followed
+other rules and is not read: a digest collects anew, and `--no-collect`
+says nothing was collected. Its one network use is one `gh api
 search/issues` (open pull requests) for the GitHub owners of those repositories, read from
 each clone's `origin` by `git remote get-url origin` (one per repository;
 it applies `insteadOf` aliases, as a fetch does). Every program it asks gets 30 s; one that does not answer in

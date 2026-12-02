@@ -12,7 +12,7 @@
 //! folder those sessions ran in (the worktrees of one clone are one
 //! repository), `sykli status --json` and `sykli status --commit` per
 //! repository found for its remote's default branch, and it counts
-//! ohjaa's proposals as `ohjaa review --list` lists them; one `git remote
+//! the proposal files `ohjaa review --list` takes up; one `git remote
 //! get-url origin` per repository for its GitHub owner; and one `gh api
 //! search/issues` for the team's open pull requests, its only network use. A program that is
 //! missing, slow, or answers what vessa cannot read is said, never guessed.
@@ -94,10 +94,11 @@ pub(crate) struct Collected {
     /// or answer): then they, and their owners, are unknown, never none.
     #[serde(default)]
     pub work_unread: Option<String>,
-    /// Decisions waiting for the person: proposals in ohjaa's state, as
-    /// `ohjaa review --list` lists them. Unknown when they could not be
-    /// counted (`waiting_unread` says why), or in a snapshot from a vessa
-    /// that did not count them.
+    /// What waits for the person: the proposal files in ohjaa's state that
+    /// `ohjaa review --list` takes up. Each waits on a person, to decide or,
+    /// when ohjaa cannot read it as a proposal, to fix; which is ohjaa's to
+    /// say. Unknown when they could not be counted (`waiting_unread` says
+    /// why).
     #[serde(default)]
     pub waiting: Option<usize>,
     /// Why the proposals could not be counted.
@@ -675,7 +676,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         Some(0) => {}
         Some(waiting) => text.push_str(&format!(
             "\nwaiting for you: {} in ohjaa (`ohjaa review`)\n",
-            crate::render::many(waiting, "proposal")
+            crate::render::many(waiting, "proposal file")
         )),
         None => text.push_str(&format!(
             "\nwaiting for you: unknown ({})\n",
@@ -1482,12 +1483,14 @@ fn ohjaa_proposals() -> Result<PathBuf, String> {
     Ok(state.join("ohjaa").join("proposals"))
 }
 
-/// The proposals waiting for a person, counted as `ohjaa review --list`
-/// lists them: the `.md` files directly in the `mine` and `machine`
-/// folders, and in each repository's folder under `repo`. A folder that is
-/// not there holds none, as ohjaa reads it; one that cannot be read is an
-/// error, never none. Proposed nodes already inside a knowledge scope, and
-/// whether each file reads as a proposal, are ohjaa's to say.
+/// The proposal files waiting for a person, the ones `ohjaa review --list`
+/// takes up: the `.md` files directly in the `mine` and `machine` folders,
+/// and in each repository's folder under `repo`. A folder that is not
+/// there holds none, as ohjaa reads it; one that cannot be read is an
+/// error, never none. vessa does not read ohjaa's format: whether each
+/// file reads as a proposal (ohjaa lists one that does not as unreadable,
+/// for a person to fix), and proposed nodes already inside a knowledge
+/// scope, are ohjaa's to say.
 fn count_proposals(proposals: &Path) -> Result<usize, String> {
     let mut count = 0;
     for scope in ["mine", "machine"] {
