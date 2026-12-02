@@ -841,6 +841,58 @@ fn proposals_are_counted_as_ohjaa_lists_them() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
+/// A proposal entry that cannot be looked at is a gap, never a file or a
+/// folder that is not there: before, `is_file` and `is_dir` read an error
+/// as "no", so a folder vessa could list but not look into counted none.
+#[cfg(unix)]
+#[test]
+fn a_proposal_entry_that_cannot_be_looked_at_is_a_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript_usage(
+        &given,
+        "fresh",
+        0,
+        serde_json::json!({"input_tokens": 1, "output_tokens": 1,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
+    );
+    let proposals = state.join("ohjaa/proposals");
+    // `mine` holds a file, `repo` a repository's folder; each is made
+    // readable but not searchable: listed, but nothing in it looked at.
+    for (folder, entry) in [("mine", "a.md"), ("repo", "L1dvcmsvd2lkZ2V0")] {
+        let dir = proposals.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        if folder == "repo" {
+            std::fs::create_dir_all(dir.join(entry)).unwrap();
+            std::fs::write(dir.join(entry).join("b.md"), "x").unwrap();
+        } else {
+            std::fs::write(dir.join(entry), "x").unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if std::fs::metadata(dir.join(entry)).is_ok() {
+            // Permissions do not hold here (run as root): nothing to show.
+            eprintln!("{folder}: permissions are not enforced here");
+        } else {
+            let out = vessa(&["collect"], &state, given.to_str().unwrap());
+            assert_eq!(out.status.code(), Some(4), "{folder}: {}", stdout(&out));
+            let out = vessa(
+                &["digest", "--no-collect", "--since", "24h", "--json"],
+                &state,
+                given.to_str().unwrap(),
+            );
+            let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(record["waiting"].is_null(), "{folder}: {record}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
 /// A session read only in part (a malformed line in its transcript) is a gap
 /// in the digest as it is in `vessa sessions`: counted, said, exit 4. Before,
 /// `sessions` exited 4 on the same file while `collect` and `digest` exited 0

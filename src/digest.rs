@@ -1542,12 +1542,22 @@ fn count_proposals(proposals: &Path) -> Result<usize, String> {
             let path = entry
                 .map_err(|error| format!("{} cannot be read: {error}", proposals.display()))?
                 .path();
-            if path.is_dir() {
+            if looked_at(&path)?.is_some_and(|meta| meta.is_dir()) {
                 count += count_markdown(&path)?;
             }
         }
     }
     Ok(count)
+}
+
+/// What `path` is, following a link as ohjaa does: `None` when nothing is
+/// there (a link to nothing), an error when it cannot be looked at.
+fn looked_at(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{} cannot be looked at: {error}", path.display())),
+    }
 }
 
 /// The `.md` files directly in `dir`, as ohjaa takes them; none when `dir`
@@ -1561,7 +1571,9 @@ fn count_markdown(dir: &Path) -> Result<usize, String> {
         let path = entry
             .map_err(|error| format!("{} cannot be read: {error}", dir.display()))?
             .path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+        if path.extension().is_some_and(|ext| ext == "md")
+            && looked_at(&path)?.is_some_and(|meta| meta.is_file())
+        {
             count += 1;
         }
     }
