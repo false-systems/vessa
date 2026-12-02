@@ -252,8 +252,14 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         // fails otherwise, or does not answer, leaves that folder's
         // repository unknown, said; the other folders are still asked.
         // git that cannot run at all cannot answer for any of them.
-        if !cwd.is_dir() {
-            continue;
+        match std::fs::metadata(cwd) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unread_folders.push(format!("{} cannot be looked at: {error}", cwd.display()));
+                continue;
+            }
         }
         match git(
             cwd,
@@ -339,13 +345,20 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     if !background && !gaps.is_empty() {
         for repo in &collected.repos {
             if let Some(why) = &repo.warning {
-                eprintln!("vessa: {}: {why}", repo.name);
+                eprintln!(
+                    "vessa: {}: {}",
+                    crate::render::for_terminal(&repo.name),
+                    crate::render::for_terminal(why)
+                );
             }
         }
         if let Some(why) = collected.now.as_ref().and_then(|now| now.warning.as_ref()) {
-            eprintln!("vessa: GitHub: {why}");
+            eprintln!("vessa: GitHub: {}", crate::render::for_terminal(why));
         }
-        eprintln!("vessa: not all read: {gaps}");
+        eprintln!(
+            "vessa: not all read: {}",
+            crate::render::for_terminal(&gaps)
+        );
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
 }
@@ -594,7 +607,10 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     // `vessa sessions` and the line.
     let gaps = not_read(&collected, in_window.iter().copied());
     if !gaps.is_empty() {
-        text.push_str(&format!("\nnot all read: {gaps}\n"));
+        text.push_str(&format!(
+            "\nnot all read: {}\n",
+            crate::render::for_terminal(&gaps)
+        ));
     }
     if let Some(pending) = pending {
         text.push_str(&format!("\n{pending}\n"));
@@ -686,7 +702,11 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> {
         )));
     }
     let why = String::from_utf8_lossy(&output.stderr);
-    if why.contains("not a git repository") {
+    if why
+        .lines()
+        .next()
+        .is_some_and(|first| first.starts_with("fatal: not a git repository"))
+    {
         return Ok(None);
     }
     Err(format!(
@@ -845,31 +865,33 @@ fn origin_url(root: &Path) -> Result<Option<String>, String> {
 /// for another host; an error for a github.com URL vessa cannot read, so
 /// an owner is never dropped unsaid.
 fn github_owner(url: &str) -> Result<Option<String>, String> {
-    // `https://[user[:token]@]github.com/…`: what is before `@` is read
-    // past, and no message repeats the URL, which may hold a token.
-    let https = url.strip_prefix("https://").map(|rest| {
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        match rest[..host_end].rfind('@') {
-            Some(at) => &rest[at + 1..],
-            None => rest,
+    // The host and the path after it, for the three forms git writes:
+    // `https://[user[:token]@]host[:port]/path`, `ssh://[user@]host/path`
+    // and `user@host:path`. What is before `@` is read past, and no
+    // message repeats the URL, which may hold a token.
+    let (host, path) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://"))
+    {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        (host.split(':').next().unwrap_or(host), path)
+    } else if let Some((authority, path)) = url.split_once(':') {
+        if authority.contains('/') {
+            return Ok(None);
         }
-    });
-    let path = https
-        .and_then(|rest| rest.strip_prefix("github.com/"))
-        .or_else(|| url.strip_prefix("git@github.com:"))
-        .or_else(|| url.strip_prefix("ssh://git@github.com/"));
-    match path {
-        Some(path) => path
-            .split('/')
-            .next()
-            .filter(|owner| !owner.is_empty())
-            .map(|owner| Some(owner.to_owned()))
-            .ok_or_else(|| "its origin on github.com names no owner".to_owned()),
-        None if url.contains("github.com") => {
-            Err("its origin is on github.com in a form vessa does not read".to_owned())
-        }
-        None => Ok(None),
+        (authority.rsplit('@').next().unwrap_or(authority), path)
+    } else {
+        return Ok(None);
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return Ok(None);
     }
+    path.split('/')
+        .next()
+        .filter(|owner| !owner.is_empty())
+        .map(|owner| Some(owner.to_owned()))
+        .ok_or_else(|| "its origin on github.com names no owner".to_owned())
 }
 
 /// How long a collect waits for GitHub's answer.
@@ -894,6 +916,9 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
         // guessed from a full page.
         let limit = (SEARCH_LIMIT + 1).to_string();
         let mut command = std::process::Command::new("gh");
+        // The owners were found on github.com: ask github.com, whatever
+        // host this shell's GH_HOST names.
+        command.env("GH_HOST", "github.com");
         command.args([
             "search",
             "prs",
@@ -985,8 +1010,8 @@ fn pull_requests(answer: &[u8]) -> Result<(Vec<OpenPr>, usize), String> {
             _ => unreadable += 1,
         }
     }
-    // RFC 3339 in UTC sorts as time.
-    read.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    // By the time itself: text sorts `…:00+00:00` after `…:00.5+00:00`.
+    read.sort_by_key(|pr| std::cmp::Reverse(parse(&pr.updated_at)));
     Ok((read, unreadable))
 }
 
@@ -1205,11 +1230,23 @@ mod tests {
         ] {
             assert_eq!(github_owner(url).unwrap().as_deref(), owner, "{url}");
         }
-        // A github.com URL vessa cannot read is said, never taken as
-        // another host.
-        for url in ["https://www.github.com/acme/demo", "https://github.com/"] {
-            assert!(github_owner(url).is_err(), "{url}");
+        // github.com with no owner is said; a host that only contains
+        // the name is another host.
+        assert!(github_owner("https://github.com/").is_err());
+        for url in [
+            "https://www.github.com/acme/demo",
+            "https://git.example.org/github.com/demo.git",
+            "git@notgithub.com:acme/demo.git",
+            "https://github.com.evil.example/acme/demo",
+        ] {
+            assert_eq!(github_owner(url).unwrap(), None, "{url}");
         }
+        assert_eq!(
+            github_owner("ssh://git@github.com:22/acme/demo")
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
         // A token in the URL is read past and never repeated.
         assert_eq!(
             github_owner("https://x-access-token:SECRET@github.com/acme/demo.git")
@@ -1217,7 +1254,7 @@ mod tests {
                 .as_deref(),
             Some("acme")
         );
-        let why = github_owner("https://user:SECRET@www.github.com/acme/demo").unwrap_err();
+        let why = github_owner("https://user:SECRET@github.com/").unwrap_err();
         assert!(!why.contains("SECRET") && !why.contains("user"), "{why}");
     }
 
@@ -1292,6 +1329,16 @@ mod tests {
         // 01:30+02:00 is 23:30 UTC the day before: after 23:00.
         assert_eq!(read[0].number, 8);
         assert_eq!(read[0].updated_at, "2026-12-01T23:30:00+00:00");
+        // Half a second later is later, though its text sorts first.
+        let mut whole_second = whole.clone();
+        whole_second["number"] = serde_json::json!(1);
+        whole_second["updatedAt"] = serde_json::json!("2026-12-02T00:00:00Z");
+        let mut half_past = whole.clone();
+        half_past["number"] = serde_json::json!(2);
+        half_past["updatedAt"] = serde_json::json!("2026-12-02T00:00:00.5Z");
+        let (read, _) =
+            pull_requests(&serde_json::to_vec(&[&whole_second, &half_past]).unwrap()).unwrap();
+        assert_eq!(read[0].number, 2);
         assert!(pull_requests(b"{}").is_err(), "not a list");
     }
 

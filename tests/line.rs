@@ -252,7 +252,7 @@ fn at_a_terminal(state: &std::path::Path, input: &str) -> String {
             "-q",
             "-e",
             "-c",
-            &format!("{vessa} line --input {input}"),
+            &format!("'{vessa}' line --input '{input}'"),
             "/dev/null",
         ]);
     }
