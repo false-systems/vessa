@@ -50,7 +50,7 @@ Contents:
 | `vessa report --output FILE` | Writes a standalone, private HTML report. Refuses to overwrite. |
 | `vessa receipt` | Emits one session's usage as an `agent-usage.v1` receipt. |
 | `vessa messages` | Lists the messages people typed, each with the agent reply it follows. `--since`, `--raw`, `--commit REV`. |
-| `vessa hook install` | Writes a `prepare-commit-msg` hook into this clone: each commit then points to the agent sessions that made it. See [Commit pointers](#commit-pointers). |
+| `vessa hook install` | Writes a `prepare-commit-msg` hook into this clone: each commit made in it then points to the agent sessions that made it. A clone without the hook gets no pointers. See [Commit pointers](#commit-pointers). |
 | `vessa hook prepare-commit-msg FILE [SOURCE [SHA]]` | What that hook runs: adds an `Agent-Session` trailer per session. Never stops a commit. |
 | `vessa claude-statusline` | Renders Claude Code's status-line JSON from stdin. |
 | `vessa backup` | Copies every kept imported receipt into a directory of your choosing, with a manifest. Restore by importing again. |
@@ -975,7 +975,8 @@ The briefing in a launch prompt starts in one of two ways:
 ## Commit pointers
 
 A commit can point to the agent sessions that made it, and from there to
-what people asked in them. Only the pointers go into the commit, and so to
+what people asked in them, when it is made in a clone where `vessa hook
+install` has run: only those commits carry `Agent-Session` trailers. Only the pointers go into the commit, and so to
 wherever it is pushed. The words stay on this machine, where
 `vessa messages --commit` lists them.
 

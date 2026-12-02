@@ -155,7 +155,7 @@ one job and works alone.
 - **toimija** starts the session and tells the agent where the work stands.
 - **sykli** decides whether a change may reach main: it runs the declared checks, keeps the proof and has a second agent review the change, and its hook refuses a push to main without both. Deploys run through it too.
 - **ohjaa** holds what agents are told, and writes it into each agent's own instruction file. A person decides it.
-- **vessa** counts what agents used, and points each commit back to the agent sessions behind it.
+- **vessa** counts what agents used and, in a clone where `vessa hook install` has run, points each commit back to the agent sessions behind it. Commits made elsewhere carry no `Agent-Session` trailers.
 
 [Your first loop](https://github.com/false-systems/toimija/blob/main/docs/first-loop.md) walks one change through all four tools.
 
