@@ -818,8 +818,14 @@ fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
         .total
         .unwrap_or(team.pull_requests.len() as u64)
         .saturating_sub(shown);
+    // GitHub's count is exact only when nothing was left unread.
     if rest > 0 {
-        text.push_str(&format!("  and {rest} more\n"));
+        let at_least = if team.warning.is_some() {
+            "at least "
+        } else {
+            ""
+        };
+        text.push_str(&format!("  and {at_least}{rest} more\n"));
     }
     if let Some(why) = &team.warning {
         text.push_str(&format!("  not all read: {}\n", clean(why)));
@@ -973,6 +979,9 @@ fn read_now(owners: &[String], unread: &[String]) -> Now {
                     now.pull_requests = read.pull_requests;
                     // A page holds up to 100: fewer than the count allows is
                     // a list cut short, said, never taken as the whole.
+                    if listed > read.total {
+                        problems.push(format!("GitHub listed {listed} but counted {}", read.total));
+                    }
                     if listed < read.total.min(SEARCH_LIMIT as u64) {
                         problems.push(format!(
                             "GitHub counted {} open and listed {listed}",

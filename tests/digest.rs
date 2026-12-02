@@ -684,14 +684,20 @@ fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
                       "review": "-", "ahead": 0, "behind": 0}],
         "warnings": []
     });
-    let mut scripts = vec![("sykli", format!("#!/bin/sh\necho '{proven}'\n"))];
+    // Answers live in files beside the scripts, which find them from
+    // their own path: no path or answer is put into shell text.
+    std::fs::write(bin.join("sykli-answer"), proven.to_string()).unwrap();
+    let mut scripts = vec![(
+        "sykli",
+        "#!/bin/sh\nread -r answer < \"${0%/*}/sykli-answer\"\nprintf '%s\\n' \"$answer\"\n"
+            .to_owned(),
+    )];
     if let Some(answer) = gh {
+        std::fs::write(bin.join("gh-answer"), answer.to_string()).unwrap();
         scripts.push((
             "gh",
-            format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\necho '{answer}'\n",
-                bin.join("gh-args").display()
-            ),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/gh-args\"\nread -r answer < \"${0%/*}/gh-answer\"\nprintf '%s\\n' \"$answer\"\n"
+                .to_owned(),
         ));
     }
     for (name, script) in scripts {
@@ -1032,8 +1038,8 @@ fn fewer_listed_than_counted_is_said() {
     );
     let said = stdout(&out);
     assert!(said.contains("counted 3 open and listed 2"), "{said}");
-    assert!(said.contains("and 1 more"), "{said}");
-    assert!(!said.contains("at least"), "{said}");
+    // With part of the list missing, the rest is a floor, not a count.
+    assert!(said.contains("and at least 1 more"), "{said}");
     for dir in [state, given, repo, bin] {
         std::fs::remove_dir_all(dir).unwrap();
     }

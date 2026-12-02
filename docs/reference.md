@@ -557,7 +557,9 @@ more than one owner was asked), author, `draft` when it is one, title — 20
 of them, the rest counted. A collect asks for one page of 100 and waits 30 s;
 GitHub's `total_count` says how many more there are (`and N more`), and
 its `incomplete_results`, or a page listing fewer than the count allows,
-that the list was cut short, which is a gap.
+that the list was cut short, which is a gap; then the rest is `and at
+least N more`. GitHub searches only what the `gh` login may see: "none
+open" holds for that login's view, not for repositories it cannot read.
 When gh is missing, fails, does not answer in time, or answers what vessa
 cannot read (every field must be there, none is defaulted), or a clone's
 origin cannot be read for its owner, the digest says so under `now on
