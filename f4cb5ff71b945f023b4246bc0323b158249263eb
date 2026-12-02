@@ -1,0 +1,39 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "f4cb5ff71b945f023b4246bc0323b158249263eb",
+  "head": "d67dd679430046e16a617d34f00277521fc3d776",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:1034` accepts Sykli’s verdict without checking `unreadable_runs`, so Vessa can report `proven` and exit 0 even when Sykli explicitly reports missing evidence."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:1547` uses `Path::is_file`, which turns metadata errors into `false`, so an unreadable proposal directory can produce a count of zero and exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:741` reduces a failed refresh to `collect_pending: false`, so a JSON caller can receive an old snapshot with exit 0 and no indication that the refresh failed."
+    },
+    {
+      "level": "look",
+      "text": "`src/digest.rs:887` assumes a common Git directory named `.git` belongs to a main worktree, so a bare repository named `.git` sends the checks to its parent directory instead of the linked worktree."
+    },
+    {
+      "level": "look",
+      "text": "`src/main.rs:129` says Sykli’s reasons for being unable to judge are outside the gap count, although the implementation counts exit 2 as a gap except when the commit has no contract."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796211420,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
