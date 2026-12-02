@@ -675,11 +675,7 @@ fn the_digest_names_the_work_and_what_waits() {
     // A git repository the session ran in: sykli says its main is proven.
     let repo = temp("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    std::process::Command::new("git")
-        .args(["init", "--quiet"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
+    git_init(&repo);
     commit_base(&repo);
     let cwd = repo.display().to_string();
     let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
@@ -970,11 +966,7 @@ fn the_work_is_the_snapshots_repositories_only() {
     for (name, hours_ago) in [("recent", 1i64), ("old", 24 * 30)] {
         let repo = temp(name);
         std::fs::create_dir_all(&repo).unwrap();
-        std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(&repo)
-            .output()
-            .unwrap();
+        git_init(&repo);
         let start = now().timestamp() - hours_ago * 3_600;
         let at = |offset: i64| {
             chrono::DateTime::from_timestamp(start + offset, 0)
@@ -1033,11 +1025,7 @@ fn a_missing_sykli_is_said_not_guessed() {
     std::fs::create_dir_all(&given).unwrap();
     let repo = temp("repo2");
     std::fs::create_dir_all(&repo).unwrap();
-    std::process::Command::new("git")
-        .args(["init", "--quiet"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
+    git_init(&repo);
     let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
         .unwrap()
         .to_rfc3339();
@@ -1115,6 +1103,39 @@ fn a_missing_sykli_is_said_not_guessed() {
 /// commit made the same way in every test repository ([`commit_base`]), so
 /// git finds it there and its id is known.
 const BASE: &str = "973f6a73b498795d3e454af0bc48f2e5805bf318";
+
+/// `git init` for a test repository.
+fn git_init(dir: &std::path::Path) {
+    git_init_with(dir, &[]);
+}
+
+/// `git init` in `dir` with `env` set: SHA-1 objects whatever the
+/// machine's default, so [`BASE`] is the same everywhere.
+fn git_init_with(dir: &std::path::Path, env: &[(&str, &str)]) {
+    let out = Command::new("git")
+        .args(["init", "--quiet", "--object-format=sha1"])
+        .envs(env.iter().copied())
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git init: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A machine whose git makes SHA-256 repositories by default still gets
+/// [`BASE`]: the test repositories are SHA-1. Before, the fixture's commit
+/// id came out otherwise there and every test that uses it failed.
+#[test]
+fn the_fixture_commit_is_the_same_whatever_gits_default() {
+    let repo = temp("sha256-default");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with(&repo, &[("GIT_DEFAULT_HASH", "sha256")]);
+    commit_base(&repo);
+    std::fs::remove_dir_all(repo).unwrap();
+}
 
 /// Make [`BASE`] the commit HEAD points to in `repo`, with git's plumbing
 /// only (no hook, no signature, no configuration of this machine), and
@@ -1249,7 +1270,7 @@ fn the_work(
     std::fs::create_dir_all(&given).unwrap();
     let repo = temp("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    git_in(&repo, &["init", "--quiet"]);
+    git_init(&repo);
     let mut sha = String::new();
     if tip.is_none() {
         commit_base(&repo);
@@ -1526,7 +1547,7 @@ fn sykli_is_asked_in_the_main_worktree_when_it_is_a_checkout() {
     std::fs::create_dir_all(&given).unwrap();
     let main = temp("main");
     std::fs::create_dir_all(&main).unwrap();
-    git_in(&main, &["init", "--quiet"]);
+    git_init(&main);
     commit_base(&main);
     let linked = temp("linked");
     git_in(
@@ -1669,21 +1690,16 @@ fn sykli_failing_is_a_gap() {
 fn session_in_a_github_repo(given: &std::path::Path, owner: &str) -> PathBuf {
     let repo = temp("repo-gh");
     std::fs::create_dir_all(&repo).unwrap();
-    for args in [
-        &["init", "--quiet"][..],
+    git_init(&repo);
+    git_in(
+        &repo,
         &[
             "remote",
             "add",
             "origin",
             &format!("https://github.com/{owner}/demo.git"),
         ],
-    ] {
-        Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-    }
+    );
     commit_base(&repo);
     let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
         .unwrap()
@@ -1775,7 +1791,7 @@ fn the_work_is_one_row_per_clone_however_many_worktrees() {
     std::fs::create_dir_all(&given).unwrap();
     let main = temp("widget");
     std::fs::create_dir_all(&main).unwrap();
-    git_in(&main, &["init", "--quiet"]);
+    git_init(&main);
     commit_base(&main);
     let mut worktrees = Vec::new();
     for name in ["one", "two"] {
@@ -1841,7 +1857,7 @@ fn sykli_is_asked_in_a_worktree_a_session_ran_in() {
     std::fs::create_dir_all(&given).unwrap();
     let source = temp("source");
     std::fs::create_dir_all(&source).unwrap();
-    git_in(&source, &["init", "--quiet"]);
+    git_init(&source);
     commit_base(&source);
     let holder = temp("holder");
     std::fs::create_dir_all(&holder).unwrap();
