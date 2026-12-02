@@ -653,12 +653,14 @@ the digest started is still running when it stops waiting, and
 `collect_unfinished` says what became of a collect it started that gave
 no new snapshot (still running, ended without one, or could not start;
 null otherwise). The last two are also in the `"collected": false`
-record. The cursor
+record. A refresh that ended without a snapshot or could not start is a
+gap (exit 4, `not all read: no fresh snapshot`); one still running is
+not, and the snapshot's own gaps decide the exit. The cursor
 (`vessa/digest.json`, `vessa-digest-cursor.v1`) moves only when a person
 at a terminal catches up — `--since` answers a question, and an agent's
 shell moves nothing. Exit codes: 0 all read; 4 partial — what collect
 counts as partial, with the sessions read only in part taken from the
-digest's window — or nothing collected yet. `not all read:` says each gap
+digest's window — a refresh that failed, or nothing collected yet. `not all read:` says each gap
 and where to look: `vessa sessions` for the sessions, the work section for
 the repositories.
 

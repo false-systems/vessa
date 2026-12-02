@@ -546,8 +546,13 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         }
     }
     // Still running when the digest stopped waiting: what is shown is older
-    // than what is coming.
+    // than what is coming, and no failure. One that ended without a
+    // snapshot, or could not start, is a refresh that failed: a gap.
     let pending = matches!(unfinished, Some(Unfinished::Running));
+    let refresh_failed = unfinished
+        .as_ref()
+        .filter(|unfinished| !matches!(unfinished, Unfinished::Running))
+        .map(Unfinished::said);
     let Some(collected) = collected else {
         if json {
             println!(
@@ -705,7 +710,15 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     }
     // The window's sessions read only in part are gaps too, as they are in
     // `vessa sessions` and the line.
-    let gaps = not_read(&collected, in_window.iter().copied());
+    let mut gaps = not_read(&collected, in_window.iter().copied());
+    if refresh_failed.is_some() {
+        let failed = "no fresh snapshot (said below)";
+        gaps = if gaps.is_empty() {
+            failed.to_owned()
+        } else {
+            format!("{failed}; {gaps}")
+        };
+    }
     if !gaps.is_empty() {
         text.push_str(&format!(
             "\nnot all read: {}\n",

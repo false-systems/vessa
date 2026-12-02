@@ -357,7 +357,9 @@ fn an_hour_old_snapshot(state: &std::path::Path) -> String {
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
             "schema": "vessa-collected.v2", "at": an_hour_ago,
-            "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0
+            "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0,
+            "now": {"owners": [], "pull_requests": [], "more": false,
+                    "total": null, "warning": null}
         }))
         .unwrap(),
     )
@@ -408,6 +410,9 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     let an_hour_ago = an_hour_old_snapshot(&state);
     let bin = slow_git(12.0);
     let out = vessa_with(&bin, &["digest", "--json"], &state, given.to_str().unwrap());
+    // A refresh still running is no failure: the snapshot's own gaps
+    // (none) decide the exit.
+    assert_eq!(out.status.code(), Some(0));
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collected_at"], an_hour_ago.as_str());
     assert_eq!(record["collect_pending"], true, "{record}");
@@ -450,6 +455,8 @@ fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
     std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
     let started = std::time::Instant::now();
     let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
+    // A refresh that failed is a gap, whatever the old snapshot holds.
+    assert_eq!(out.status.code(), Some(4));
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collect_pending"], false, "{record}");
     assert!(
@@ -463,11 +470,13 @@ fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
         "no need to wait for a collect that ended"
     );
     let out = vessa(&["digest"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
     let said = stdout(&out);
     assert!(
         said.contains("the collect this digest started ended without a new snapshot"),
         "{said}"
     );
+    assert!(said.contains("not all read: no fresh snapshot"), "{said}");
     assert!(!said.contains("goes on in the background"), "{said}");
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();

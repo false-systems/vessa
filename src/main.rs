@@ -142,7 +142,8 @@ enum Cmd {
     /// waiting at most 10 s; past that it shows the old snapshot, says how
     /// old it is, and the collect goes on in the background (with --json:
     /// collect_pending and snapshot_age_seconds). Exit codes: 0 all read, 4
-    /// partial or nothing collected.
+    /// partial, its refresh failed (the collect ended without a snapshot or
+    /// could not start), or nothing collected.
     Digest {
         /// Show everything since then instead (`7d`, `24h`, a date or an
         /// RFC 3339 time); the cursor does not move.
