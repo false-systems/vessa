@@ -515,8 +515,11 @@ The digest also names the work: the repositories the snapshot's sessions
 ran in, each judged by this machine's sykli (`the work` section — name,
 main's proof, ahead/behind), and counts what waits for the person (`waiting
 for you: 3 proposals in ohjaa`). The repositories come from where the last
-seven days' sessions ran: their working directories, resolved to their git
-roots at collect time. A
+seven days' sessions ran: their working directories, resolved to their
+clones at collect time. The worktrees of one clone are one repository,
+one row, named by its main worktree's folder and asked about there (a
+clone with no main worktree: by its common git folder's name, asked about
+in the first worktree a session ran in). A
 sykli that cannot run, or answers what vessa cannot read, is said as that,
 never guessed. The line carries what waits too: a fresh snapshot appends
 `· 3 waiting for you (vessa digest)` to the terminal line, so the terminal
@@ -539,7 +542,8 @@ category unknown, never zero) and the last time a record names, plus the
 sources' warnings and how many sessions no record places in time. One
 collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
-rev-parse --show-toplevel` once per folder those sessions ran in, `sykli
+rev-parse --show-toplevel --git-common-dir` once per folder those sessions
+ran in, `sykli
 status --json` once per repository found, and counts the proposals
 waiting in ohjaa's state as `ohjaa review --list` lists them: the `.md`
 files directly in `$XDG_STATE_HOME/ohjaa/proposals/mine/` and `machine/`,

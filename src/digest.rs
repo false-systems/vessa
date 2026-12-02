@@ -8,8 +8,9 @@
 //! sessions of the last seven days, each with its subagents, its usage and
 //! the last time a record names, and the sources' warnings. Beyond the
 //! session folders every vessa command reads, it asks other programs for
-//! the work: one `git rev-parse --show-toplevel` per folder those sessions
-//! ran in, one `sykli status --json` per repository found, and it counts
+//! the work: one `git rev-parse --show-toplevel --git-common-dir` per
+//! folder those sessions ran in (the worktrees of one clone are one
+//! repository), one `sykli status --json` per repository found, and it counts
 //! ohjaa's proposals as `ohjaa review --list` lists them; and one `gh api search/issues` for the
 //! team's open pull requests, its only network use. A program that is
 //! missing, slow, or answers what vessa cannot read is said, never guessed.
@@ -256,12 +257,13 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         });
     }
     sessions.sort_by(|a, b| b.last_at.cmp(&a.last_at));
-    // The work: the repositories the snapshot's sessions ran in, each judged
-    // by this machine's sykli (the repos part of the human view; a session's
-    // folder is where it ran, resolved to its git root by one `git rev-parse`
-    // each). A session that cannot be placed in time still names its
-    // repository.
-    let mut roots: Vec<PathBuf> = Vec::new();
+    // The work: the clones the snapshot's sessions ran in, each judged by
+    // this machine's sykli (the repos part of the human view; a session's
+    // folder is where it ran, resolved to its worktree and its clone's
+    // common git folder by one `git rev-parse` each: the worktrees of one
+    // clone are one repository). A session that cannot be placed in time
+    // still names its repository.
+    let mut clones: Vec<WorkClone> = Vec::new();
     let mut unread_folders: Vec<String> = Vec::new();
     for cwd in &folders {
         // A folder that is gone or in no repository names none. git that
@@ -278,10 +280,33 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         }
         match git(
             cwd,
-            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
         ) {
-            Ok(Some(root)) if !roots.contains(&root) => roots.push(root),
-            Ok(_) => {}
+            Ok(Some(said)) => match said.lines().collect::<Vec<_>>()[..] {
+                [root, common] if !root.is_empty() && !common.is_empty() => {
+                    let (root, common) = (PathBuf::from(root), PathBuf::from(common));
+                    match clones.iter_mut().find(|clone| clone.common == common) {
+                        Some(clone) if !clone.worktrees.contains(&root) => {
+                            clone.worktrees.push(root)
+                        }
+                        Some(_) => {}
+                        None => clones.push(WorkClone {
+                            common,
+                            worktrees: vec![root],
+                        }),
+                    }
+                }
+                _ => unread_folders.push(format!(
+                    "git rev-parse in {} named no worktree and common folder",
+                    cwd.display()
+                )),
+            },
+            Ok(None) => {}
             // Every folder is asked: a failure, even git not starting, may
             // be that folder's alone.
             Err(why) => unread_folders.push(why),
@@ -301,6 +326,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // syntax is git's to parse).
     let mut owners: Vec<String> = Vec::new();
     let mut unread_owners: Vec<String> = Vec::new();
+    let mut roots: Vec<PathBuf> = clones.iter().map(WorkClone::root).collect();
     for root in &roots {
         match origin_url(root).and_then(|url| url.map(|url| github_owner(&url)).transpose()) {
             Ok(Some(Some(owner))) if !owners.contains(&owner) => owners.push(owner),
@@ -312,8 +338,12 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         }
     }
     roots.sort();
+    clones.sort_by_key(WorkClone::root);
     owners.sort();
-    let repos: Vec<RepoState> = roots.iter().map(|root| repo_state(root)).collect();
+    let repos: Vec<RepoState> = clones
+        .iter()
+        .map(|clone| repo_state(&clone.name(), &clone.root()))
+        .collect();
     // The team's open work: one question to GitHub for all owners, the one
     // network use of a collect (Yair, 2026-12-02: vessa shows what
     // teammates are doing, as ohjaa's digest did until 2026-11-12).
@@ -779,18 +809,59 @@ fn parse(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .map(|at| at.with_timezone(&chrono::Utc))
 }
 
-/// `git rev-parse` in `cwd`: the path it prints, `None` when `cwd` is in no
-/// repository, an error for any other failure (dubious ownership, a broken
-/// repository, no answer in time) so it is said, never read as "none".
-/// git's messages are asked for in English (`LC_ALL=C`) to tell them apart.
-fn git(cwd: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> {
+/// One clone the work touched: its common git folder, and the worktrees of
+/// it that sessions ran in, in the order found.
+struct WorkClone {
+    common: PathBuf,
+    worktrees: Vec<PathBuf>,
+}
+
+impl WorkClone {
+    /// The main worktree, where a clone has one (its common folder is the
+    /// `.git` inside it): else the first worktree a session ran in.
+    fn main(&self) -> Option<PathBuf> {
+        (self.common.file_name()? == ".git")
+            .then(|| self.common.parent().map(Path::to_path_buf))
+            .flatten()
+            .filter(|main| main.is_dir())
+    }
+
+    /// The worktree vessa asks about the clone in.
+    fn root(&self) -> PathBuf {
+        self.main().unwrap_or_else(|| self.worktrees[0].clone())
+    }
+
+    /// The clone's name: its main worktree's folder name; for a clone
+    /// without one, its common folder's name less `.git`.
+    fn name(&self) -> String {
+        let named = match self.main() {
+            Some(main) => main,
+            None => self.common.clone(),
+        };
+        let name = named
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| named.display().to_string());
+        match name.strip_suffix(".git") {
+            Some(bare) if !bare.is_empty() => bare.to_owned(),
+            _ => name,
+        }
+    }
+}
+
+/// `git rev-parse` in `cwd`: what it prints, trimmed, `None` when `cwd` is
+/// in no repository, an error for any other failure (dubious ownership, a
+/// broken repository, no answer in time) so it is said, never read as
+/// "none". git's messages are asked for in English (`LC_ALL=C`) to tell
+/// them apart.
+fn git(cwd: &Path, args: &[&str]) -> Result<Option<String>, String> {
     let mut command = std::process::Command::new("git");
     command.args(args).current_dir(cwd).env("LC_ALL", "C");
     let output = output_within(command, PROGRAM_WAITS)?;
     if output.status.success() {
-        return Ok(Some(PathBuf::from(
-            String::from_utf8_lossy(&output.stdout).trim(),
-        )));
+        return Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        ));
     }
     let why = String::from_utf8_lossy(&output.stderr);
     if why.lines().next().is_some_and(|first| {
@@ -810,11 +881,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> {
 /// What this machine's sykli says of the repository at `root`: its default
 /// branch's proof, ahead and behind. Sykli absent, or an answer vessa cannot
 /// read, is a warning in the report — never a guess.
-fn repo_state(root: &Path) -> RepoState {
-    let name = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.display().to_string());
+fn repo_state(name: &str, root: &Path) -> RepoState {
+    let name = name.to_owned();
     let mut sykli = std::process::Command::new("sykli");
     sykli.args(["status", "--json"]).current_dir(root);
     let said = output_within(sykli, PROGRAM_WAITS);

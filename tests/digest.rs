@@ -929,7 +929,7 @@ fn programs(gh: Option<&serde_json::Value>) -> PathBuf {
     std::fs::write(bin.join("sykli-answer"), proven.to_string()).unwrap();
     let mut scripts = vec![(
         "sykli",
-        "#!/bin/sh\nread -r answer < \"${0%/*}/sykli-answer\"\nprintf '%s\\n' \"$answer\"\n"
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/sykli-args\"\nread -r answer < \"${0%/*}/sykli-answer\"\nprintf '%s\\n' \"$answer\"\n"
             .to_owned(),
     )];
     if let Some(answer) = gh {
@@ -1005,6 +1005,123 @@ fn vessa_with(
         .env_remove("AI_AGENT")
         .output()
         .unwrap()
+}
+
+/// A session with usage, recorded in `cwd`.
+fn session_in(given: &std::path::Path, id: &str, cwd: &std::path::Path) {
+    let at = chrono::DateTime::from_timestamp(now().timestamp(), 0)
+        .unwrap()
+        .to_rfc3339();
+    let user = serde_json::json!({
+        "type": "user", "uuid": format!("u-{id}"), "sessionId": id,
+        "cwd": cwd.display().to_string(), "timestamp": at,
+        "message": {"role": "user", "content": "hi"}
+    });
+    let assistant = serde_json::json!({
+        "type": "assistant", "uuid": format!("a-{id}"), "requestId": format!("r-{id}"),
+        "sessionId": id, "timestamp": at,
+        "message": {"id": format!("m-{id}"), "role": "assistant", "model": "demo-model",
+                    "content": [{"type": "text", "text": "done"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1}}
+    });
+    std::fs::write(
+        given.join(format!("{id}.jsonl")),
+        format!("{user}\n{assistant}\n"),
+    )
+    .unwrap();
+}
+
+/// git in `dir`, which must succeed.
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The work is one row per clone: sessions in three worktrees of one
+/// clone are one repository, named by its main worktree, judged once.
+/// Before, each worktree was a row of its own, each with the same proof.
+#[cfg(unix)]
+#[test]
+fn the_work_is_one_row_per_clone_however_many_worktrees() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let main = temp("widget");
+    std::fs::create_dir_all(&main).unwrap();
+    git_in(&main, &["init", "--quiet"]);
+    git_in(
+        &main,
+        &[
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.org",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "first",
+        ],
+    );
+    let mut worktrees = Vec::new();
+    for name in ["one", "two"] {
+        let worktree = temp(&format!("widget-{name}"));
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                name,
+                worktree.to_str().unwrap(),
+            ],
+        );
+        session_in(&given, name, &worktree);
+        worktrees.push(worktree);
+    }
+    session_in(&given, "main", &main);
+    let bin = programs(None);
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
+            .unwrap();
+    let repos = snapshot["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 1, "one clone, one row: {repos:?}");
+    assert_eq!(
+        repos[0]["name"],
+        main.file_name().unwrap().to_string_lossy().as_ref()
+    );
+    let asked = std::fs::read_to_string(bin.join("sykli-args")).unwrap();
+    assert_eq!(
+        asked
+            .lines()
+            .filter(|line| *line == "status --json")
+            .count(),
+        1,
+        "sykli is asked once per clone: {asked}"
+    );
+    for dir in [state, given, main, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    for worktree in worktrees {
+        std::fs::remove_dir_all(worktree).unwrap();
+    }
 }
 
 /// The team's open work, as GitHub says it: the open pull requests of the

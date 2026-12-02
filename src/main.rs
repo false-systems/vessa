@@ -114,8 +114,9 @@ enum Cmd {
     /// requests, from one question to GitHub. One collect at a time. Exit
     /// codes: 0 all read, 4 partial, 1 the snapshot could not be written.
     ///
-    /// The work: one `git rev-parse --show-toplevel` per folder the
-    /// sessions ran in, one `sykli status --json` per repository found, and
+    /// The work: one `git rev-parse --show-toplevel --git-common-dir` per
+    /// folder the sessions ran in (the worktrees of one clone are one
+    /// repository), one `sykli status --json` per repository found, and
     /// the proposals waiting in ohjaa's state, counted as `ohjaa review
     /// --list` lists them. The team's work: one
     /// `gh api search/issues` for the open pull requests of those repositories'
