@@ -2853,10 +2853,11 @@ const ALERTS: &str = "## Before anything else (from the launcher)\n";
 /// branch flag, validation, still-running, orphaned and warned sessions,
 /// Knowledge (whose preamble also opens scoped knowledge), the last session
 /// here, how the session works, sibling worktrees, and the system perimeter.
-/// toimija appends the briefing after the task, so in a prompt whose
-/// briefing has no sentinel line the first of these after a blank line ends
-/// the task.
-const BRIEFING: [&str; 10] = [
+/// The last two said "at launch" until ohjaa 3c2cc96 (2026-12-02) and "when
+/// asked" since: a transcript is history, so both are known. toimija
+/// appends the briefing after the task, so in a prompt whose briefing has
+/// no sentinel line the first of these after a blank line ends the task.
+const BRIEFING: [&str; 12] = [
     "FLAG: ",
     "Validation here (sykli's word, asked at launch;",
     "STILL RUNNING: session ",
@@ -2867,6 +2868,8 @@ const BRIEFING: [&str; 10] = [
     "How this session works (ohjaa):",
     "Sessions in the other worktrees of this clone at launch",
     "System perimeter (derived by ohjaa at launch;",
+    "Sessions in the other worktrees of this clone when asked",
+    "System perimeter (derived by ohjaa when asked;",
 ];
 /// How the line ohjaa's briefing opens with begins and ends. ohjaa writes
 /// `<!-- ohjaa-briefing v1 -->` to say

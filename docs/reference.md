@@ -916,9 +916,11 @@ The briefing in a launch prompt starts in one of two ways:
   `STILL RUNNING: session `, `ORPHANED: session `, `WARNING from `,
   `Knowledge (ohjaa, knowledge-node.v1):`, `Last session here (`,
   `How this session works (ohjaa):`,
-  `Sessions in the other worktrees of this clone at launch`,
-  `System perimeter (derived by ohjaa at launch; …`. In this case a task
-  that contains a blank line followed by one of those openings ends early.
+  `Sessions in the other worktrees of this clone at launch` or `… when
+  asked`, `System perimeter (derived by ohjaa at launch; …` or `… when
+  asked; …` (ohjaa said "at launch" until 2026-12-02, and transcripts keep
+  both). In this case a task that contains a blank line followed by one of
+  those openings ends early.
 
 ## Commit pointers
 

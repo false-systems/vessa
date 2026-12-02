@@ -4210,6 +4210,9 @@ fn every_opening_of_an_older_briefing_ends_the_task() {
         "How this session works (ohjaa):\nIntent: demo.",
         "Sessions in the other worktrees of this clone at launch: none",
         "System perimeter (derived by ohjaa at launch; demo):",
+        // ohjaa renamed these two on 2026-12-02; transcripts keep both.
+        "Sessions in the other worktrees of this clone when asked (toimija liveness): none",
+        "System perimeter (derived by ohjaa when asked; demo):",
     ];
     let tasks: Vec<String> = (0..openings.len()).map(|i| format!("task {i}")).collect();
     let prompts: Vec<String> = openings
