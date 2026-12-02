@@ -433,7 +433,9 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         anyhow::bail!("neither XDG_STATE_HOME nor HOME names a state directory");
     };
     let now = line::now();
-    let mut pending = None;
+    // A collect this digest started had not written its snapshot when the
+    // digest stopped waiting: what is shown is older than what is coming.
+    let mut pending = false;
     let mut collected = read(&dir);
     if !no_collect
         && collected.as_ref().is_none_or(|c| {
@@ -449,7 +451,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                pending = Some("a collect goes on in the background; the snapshot is as it was");
+                pending = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -461,11 +463,15 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "schema": "vessa-digest.v1",
-                    "collected": false
+                    "collected": false,
+                    "collect_pending": pending,
                 }))?
             );
         } else {
             println!("vessa digest: nothing was collected yet; run vessa collect");
+        if pending {
+            println!("a collect goes on in the background");
+        }
         }
         return Ok(4);
     };
@@ -618,13 +624,24 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             crate::render::for_terminal(&gaps)
         ));
     }
-    if let Some(pending) = pending {
-        text.push_str(&format!("\n{pending}\n"));
+    // How old the snapshot is, in whole seconds; unknown when its time
+    // cannot be read.
+    let age = parse(&collected.at).map(|at| (now - at).num_seconds());
+    if pending {
+        text.push_str(&format!(
+            "\na collect goes on in the background; this snapshot is from {}\n",
+            age.map_or_else(
+                || "an unknown time".to_owned(),
+                |age| format!("{} ago", self::age(chrono::TimeDelta::seconds(age)))
+            )
+        ));
     }
     let record = serde_json::json!({
         "schema": "vessa-digest.v1",
         "since": from.to_rfc3339(),
         "collected_at": collected.at,
+        "snapshot_age_seconds": age,
+        "collect_pending": pending,
         "sessions": in_window.iter().map(|session| serde_json::json!({
             "agent": session.agent, "id": session.id,
             "started_at": session.started_at, "last_at": session.last_at,

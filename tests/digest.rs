@@ -335,6 +335,51 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
+/// A digest that shows an old snapshot while a collect goes on says so in
+/// its JSON too, with the snapshot's age: before, only the text said it,
+/// and a program reading `--json` took an hour-old snapshot as current.
+#[test]
+fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(state.join("vessa")).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, "fresh", 0, 10, 10);
+    let an_hour_ago = chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0)
+        .unwrap()
+        .to_rfc3339();
+    std::fs::write(
+        state.join("vessa/collected.json"),
+        serde_json::to_string(&serde_json::json!({
+            "schema": "vessa-collected.v1", "at": an_hour_ago,
+            "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Another collect holds the lock: the digest's own cannot finish, so
+    // the digest stops waiting and shows the hour-old snapshot.
+    std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
+    let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["collected_at"], an_hour_ago.as_str());
+    assert_eq!(record["collect_pending"], true, "{record}");
+    let age = record["snapshot_age_seconds"].as_i64().unwrap();
+    assert!((3_600..3_700).contains(&age), "{age}");
+    // As it is, asked with --no-collect: nothing pending, and its age.
+    std::fs::remove_file(state.join("vessa/collect.lock")).unwrap();
+    let out = vessa(
+        &["digest", "--no-collect", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["collect_pending"], false, "{record}");
+    assert!(record["snapshot_age_seconds"].as_i64().unwrap() >= 3_600);
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
 #[test]
 fn nothing_collected_yet_is_said_and_nothing_is_invented() {
     let state = temp("state");
@@ -348,6 +393,15 @@ fn nothing_collected_yet_is_said_and_nothing_is_invented() {
         "{}",
         stdout(&out)
     );
+    let out = vessa(
+        &["digest", "--no-collect", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["collected"], false);
+    assert_eq!(record["collect_pending"], false, "{record}");
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }

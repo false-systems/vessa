@@ -131,8 +131,9 @@ enum Cmd {
     /// cursor): one line per session, a day at a time, who is live on this
     /// machine, the team's open pull requests on GitHub, and the gaps said
     /// as gaps. Collects first when the snapshot is old,
-    /// waiting at most 10 s; past that it shows the old snapshot and the
-    /// collect goes on in the background. Exit codes: 0 all read, 4
+    /// waiting at most 10 s; past that it shows the old snapshot, says how
+    /// old it is, and the collect goes on in the background (with --json:
+    /// collect_pending and snapshot_age_seconds). Exit codes: 0 all read, 4
     /// partial or nothing collected.
     Digest {
         /// Show everything since then instead (`7d`, `24h`, a date or an
