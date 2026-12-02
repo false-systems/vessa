@@ -1,0 +1,27 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "eead772b2a759d68885625cbf0189938787c6ff9",
+  "head": "6eebb84d9f9eff52fafbafecfa0b641c2c71ff89",
+  "base": "2dcf0781c3ac80cb8160a9c0380eabaaab830007",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:887` silently skips owners whose remotes use GitHub’s documented `ssh.github.com:443` endpoint, so collect can exit 0 without searching GitHub for them. [GitHub SSH documentation](https://docs.github.com/en/authentication/troubleshooting-ssh/using-ssh-over-the-https-port)"
+    },
+    {
+      "level": "blocking",
+      "text": "`src/digest.rs:951` treats a successful `gh search prs --json` response as complete even when GitHub flagged it as partial, because the CLI exports only the items, so the digest can exit 0 with missing pull requests or report “none open.” [GitHub Search API](https://docs.github.com/en/rest/search/search#timeouts-and-incomplete-results), [GitHub CLI JSON export](https://github.com/cli/cli/blob/trunk/pkg/cmd/search/shared/shared.go#L87-L89)"
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796176187,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
