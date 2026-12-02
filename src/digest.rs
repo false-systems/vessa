@@ -510,9 +510,9 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         anyhow::bail!("neither XDG_STATE_HOME nor HOME names a state directory");
     };
     let now = line::now();
-    // A collect this digest started had not written its snapshot when the
-    // digest stopped waiting: what is shown is older than what is coming.
-    let mut pending = false;
+    // What became of a collect this digest started, when its snapshot did
+    // not come: none when it came or none was started.
+    let mut unfinished: Option<Unfinished> = None;
     let mut collected = read(&dir);
     if !no_collect
         && collected.as_ref().is_none_or(|c| {
@@ -520,20 +520,39 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         })
     {
         let before = collected.as_ref().map(|c| c.at.clone());
-        start_collect(paths);
+        let mut started = start_collect(paths);
         let deadline = std::time::Instant::now() + WAITS;
         loop {
             collected = read(&dir);
             if collected.as_ref().map(|c| c.at.clone()) != before {
                 break;
             }
+            let ended = match &mut started {
+                Err(why) => {
+                    unfinished = Some(Unfinished::NotStarted(why.clone()));
+                    break;
+                }
+                Ok(child) => matches!(child.try_wait(), Ok(Some(_))),
+            };
+            // It ended: a snapshot it wrote just before is read once more;
+            // else it ended without one.
+            if ended {
+                collected = read(&dir);
+                if collected.as_ref().map(|c| c.at.clone()) == before {
+                    unfinished = Some(Unfinished::Ended);
+                }
+                break;
+            }
             if std::time::Instant::now() >= deadline {
-                pending = true;
+                unfinished = Some(Unfinished::Running);
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    // Still running when the digest stopped waiting: what is shown is older
+    // than what is coming.
+    let pending = matches!(unfinished, Some(Unfinished::Running));
     let Some(collected) = collected else {
         if json {
             println!(
@@ -546,8 +565,8 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             );
         } else {
             println!("vessa digest: nothing was collected yet; run vessa collect");
-            if pending {
-                println!("a collect goes on in the background");
+            if let Some(unfinished) = &unfinished {
+                println!("{}", unfinished.said());
             }
         }
         return Ok(4);
@@ -700,12 +719,14 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             crate::render::for_terminal(&gaps)
         ));
     }
-    // How old the snapshot is, in whole seconds; unknown when its time
-    // cannot be read.
-    let age = parse(&collected.at).map(|at| (now - at).num_seconds());
-    if pending {
+    // How old the snapshot is, in whole seconds, by the clock read now,
+    // after any wait: its collect may have begun after `now`. Unknown when
+    // its time cannot be read; below zero only when the clock went back.
+    let age = parse(&collected.at).map(|at| (line::now() - at).num_seconds());
+    if let Some(unfinished) = &unfinished {
         text.push_str(&format!(
-            "\na collect goes on in the background; this snapshot is from {}\n",
+            "\n{}; this snapshot is from {}\n",
+            unfinished.said(),
             age.map_or_else(
                 || "an unknown time".to_owned(),
                 |age| format!("{} ago", self::age(chrono::TimeDelta::seconds(age)))
@@ -1577,23 +1598,49 @@ fn cursor(dir: &Path) -> Option<Cursor> {
     (cursor.schema == CURSOR_SCHEMA).then_some(cursor)
 }
 
+/// What became of a collect a digest started when no new snapshot came.
+enum Unfinished {
+    /// Still running when the digest stopped waiting.
+    Running,
+    /// Ended without writing one: another collect may hold the lock, or
+    /// the sessions could not be read (`vessa collect` says why).
+    Ended,
+    /// It could not be started, and why.
+    NotStarted(String),
+}
+
+impl Unfinished {
+    fn said(&self) -> String {
+        match self {
+            Unfinished::Running => "a collect goes on in the background".to_owned(),
+            Unfinished::Ended => "the collect this digest started ended without a new snapshot \
+                 (another collect may hold its lock; vessa collect says why)"
+                .to_owned(),
+            Unfinished::NotStarted(why) => format!(
+                "a collect could not be started ({})",
+                crate::render::for_terminal(why)
+            ),
+        }
+    }
+}
+
 /// Start a collect detached, as `digest` does: it finishes whether or not
-/// this waits for it. Nothing is said where it fails: the digest says the
-/// snapshot is as it was.
-fn start_collect(paths: &[PathBuf]) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
+/// this waits for it. The child, so the digest can tell it running from
+/// ended, or why it could not start.
+fn start_collect(paths: &[PathBuf]) -> Result<std::process::Child, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("this vessa's own path is unknown: {error}"))?;
     let mut command = std::process::Command::new(exe);
     command.arg("collect").arg("--background");
     for path in paths {
         command.arg("--input").arg(path);
     }
-    let _ = command
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+        .map_err(|error| error.to_string())
 }
 
 /// One collect at a time: a lock file made whole, taken over when its

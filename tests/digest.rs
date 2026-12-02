@@ -347,19 +347,12 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
-/// A digest that shows an old snapshot while a collect goes on says so in
-/// its JSON too, with the snapshot's age: before, only the text said it,
-/// and a program reading `--json` took an hour-old snapshot as current.
-#[test]
-fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
-    let state = temp("state");
-    let given = temp("given");
-    std::fs::create_dir_all(state.join("vessa")).unwrap();
-    std::fs::create_dir_all(&given).unwrap();
-    transcript(&given, "fresh", 0, 10, 10);
+/// A snapshot an hour old, as this vessa writes them, holding nothing.
+fn an_hour_old_snapshot(state: &std::path::Path) -> String {
     let an_hour_ago = chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0)
         .unwrap()
         .to_rfc3339();
+    std::fs::create_dir_all(state.join("vessa")).unwrap();
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
@@ -369,17 +362,59 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
         .unwrap(),
     )
     .unwrap();
-    // Another collect holds the lock: the digest's own cannot finish, so
-    // the digest stops waiting and shows the hour-old snapshot.
-    std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
-    let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
+    an_hour_ago
+}
+
+/// A git for one test, in a folder of its own: it waits `seconds`, then
+/// says the folder is in no repository. A collect that asks it is slow.
+#[cfg(unix)]
+fn slow_git(seconds: f64) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = temp("slow-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\n/bin/sleep {seconds}\necho 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// Wait until no collect holds the lock in `state`, so a test does not
+/// remove a folder a collect still writes in.
+fn until_no_collect(state: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while state.join("vessa/collect.lock").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A digest that shows an old snapshot while its collect goes on says so in
+/// its JSON too, with the snapshot's age: before, only the text said it,
+/// and a program reading `--json` took an hour-old snapshot as current.
+#[cfg(unix)]
+#[test]
+fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    // A session in a folder that exists: the collect asks git of it, and
+    // this git takes longer than a digest waits.
+    session_in(&given, "slow", &given);
+    let an_hour_ago = an_hour_old_snapshot(&state);
+    let bin = slow_git(12.0);
+    let out = vessa_with(&bin, &["digest", "--json"], &state, given.to_str().unwrap());
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collected_at"], an_hour_ago.as_str());
     assert_eq!(record["collect_pending"], true, "{record}");
     let age = record["snapshot_age_seconds"].as_i64().unwrap();
     assert!((3_600..3_700).contains(&age), "{age}");
+    until_no_collect(&state);
     // As it is, asked with --no-collect: nothing pending, and its age.
-    std::fs::remove_file(state.join("vessa/collect.lock")).unwrap();
     let out = vessa(
         &["digest", "--no-collect", "--json"],
         &state,
@@ -387,7 +422,77 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     );
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(record["collect_pending"], false, "{record}");
-    assert!(record["snapshot_age_seconds"].as_i64().unwrap() >= 3_600);
+    assert!(
+        record["snapshot_age_seconds"].as_i64().is_some(),
+        "{record}"
+    );
+    for dir in [state, given, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A collect the digest started that ends without a snapshot (here a lock
+/// left by a collect that died minutes ago) is not one still running: the
+/// digest stops waiting, says so, and its JSON says nothing is pending.
+#[test]
+fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, "fresh", 0, 10, 10);
+    an_hour_old_snapshot(&state);
+    std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
+    let started = std::time::Instant::now();
+    let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["collect_pending"], false, "{record}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "no need to wait for a collect that ended"
+    );
+    let out = vessa(&["digest"], &state, given.to_str().unwrap());
+    let said = stdout(&out);
+    assert!(
+        said.contains("the collect this digest started ended without a new snapshot"),
+        "{said}"
+    );
+    assert!(!said.contains("goes on in the background"), "{said}");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// The snapshot's age is taken when the digest shows it, not before its
+/// collect: a snapshot whose collect began after the digest read the clock
+/// is not from the future. Each try starts the digest just before a second
+/// begins, so the collect it starts reads the clock in the next one.
+#[test]
+fn a_fresh_snapshots_age_is_never_negative() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, "fresh", 0, 10, 10);
+    for _ in 0..6 {
+        an_hour_old_snapshot(&state);
+        let into_second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_millis();
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(
+            (1_990 - into_second) % 1_000,
+        )));
+        let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
+        let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(record["collect_pending"], false, "{record}");
+        let age = record["snapshot_age_seconds"].as_i64().unwrap();
+        assert!(
+            (0..5).contains(&age),
+            "age {age}: {}",
+            record["collected_at"]
+        );
+        until_no_collect(&state);
+    }
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }

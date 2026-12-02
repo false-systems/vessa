@@ -637,10 +637,14 @@ older than five minutes is collected first: the digest starts a collect
 and waits at most 10 s, then shows the snapshot it has while the collect
 goes on in the background (a collect over many repositories takes longer
 than that, so the digest then shows the older snapshot, and says how old
-it is). With `--json`, `collected_at` is the snapshot's time,
-`snapshot_age_seconds` its age when the digest ran, and `collect_pending`
-is true when a collect the digest started had not written its snapshot
-within those 10 s (also in the `"collected": false` record). The cursor
+it is). A collect that ends without a new snapshot (another collect holds
+its lock, or the sessions could not be read) is said as that, and the
+digest stops waiting for it; one that could not be started is said with
+why. With `--json`, `collected_at` is the snapshot's time,
+`snapshot_age_seconds` its age when the digest shows it (below zero only
+when the clock went back), and `collect_pending` is true only while a
+collect the digest started is still running when it stops waiting (also
+in the `"collected": false` record). The cursor
 (`vessa/digest.json`, `vessa-digest-cursor.v1`) moves only when a person
 at a terminal catches up — `--since` answers a question, and an agent's
 shell moves nothing. Exit codes: 0 all read; 4 partial — what collect
