@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "6f1a08dd0c9027e015b9235133aa46776fa5d89d",
+  "head": "e7b81a0f7564fb123a1d494dc6e3aa698a2df8db",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1036 — Sykli also exits 2 when it cannot read the repository or its proof records, so treating every exit 2 with stderr as a normal unknown proof lets `collect` exit 0 with missing evidence."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1496 — Counting regular `.md` files as proposals includes malformed files that `ohjaa review --list` reports separately as broken, so `collect` can publish an inflated count and exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:102 — Snapshots from before this change still supply a numeric proposal count, so `digest --no-collect` can present a zero produced by the old unreadable-folder fallback as a known count."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:527 — The timeout sets `collect_pending` to true even if the child has already exited, including when it encounters a leftover lock and no collector is running."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:701 — Snapshot age uses the clock sampled before the refresh, so a successful collect that starts in a later second can produce a negative `snapshot_age_seconds`."
+    },
+    {
+      "level": "look",
+      "text": "docs/reference.md:61 — The command table still calls `share` a record of numbers even though the record includes the sender’s Git name and email and each agent’s session ID."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796210870,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
