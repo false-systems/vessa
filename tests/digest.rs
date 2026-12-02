@@ -373,7 +373,18 @@ fn the_digest_names_the_work_and_what_waits() {
         "cwd": cwd, "timestamp": at,
         "message": {"role": "user", "content": "hi"}
     });
-    std::fs::write(given.join("repo.jsonl"), format!("{user}\n")).unwrap();
+    // With its usage recorded: a session without any is read only in part,
+    // and this test is about the work, not about gaps.
+    let assistant = serde_json::json!({
+        "type": "assistant", "uuid": "a-r", "requestId": "r-r", "sessionId": "in-a-repo",
+        "timestamp": at,
+        "message": {
+            "id": "m-r", "role": "assistant", "model": "demo-model",
+            "content": [{"type": "text", "text": "done"}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }
+    });
+    std::fs::write(given.join("repo.jsonl"), format!("{user}\n{assistant}\n")).unwrap();
     // The sykli of the test: one fixed answer, whatever it is asked.
     let fake = temp("bin");
     std::fs::create_dir_all(&fake).unwrap();
@@ -468,6 +479,41 @@ fn the_digest_names_the_work_and_what_waits() {
     std::fs::remove_dir_all(repo).unwrap();
 }
 
+/// A session read only in part (a malformed line in its transcript) is a gap
+/// in the digest as it is in `vessa sessions`: counted, said, exit 4. Before,
+/// `sessions` exited 4 on the same file while `collect` and `digest` exited 0
+/// and said nothing.
+#[test]
+fn a_session_read_in_part_is_a_gap_never_an_all_clear() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let file = transcript(&given, "part", 0, 10, 10);
+    let mut written = std::fs::read_to_string(&file).unwrap();
+    written.push_str("{not json\n");
+    std::fs::write(&file, written).unwrap();
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4), "{}", stdout(&out));
+    let out = vessa(
+        &["digest", "--no-collect", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["sessions"][0]["limitations"], 1);
+    let out = vessa(&["digest", "--no-collect"], &state, given.to_str().unwrap());
+    assert_eq!(out.status.code(), Some(4));
+    assert!(
+        stdout(&out).contains("not all read: 1 session with limitations"),
+        "{}",
+        stdout(&out)
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
 #[test]
 fn a_missing_sykli_is_said_not_guessed() {
     let state = temp("state");
@@ -489,7 +535,17 @@ fn a_missing_sykli_is_said_not_guessed() {
         "cwd": repo.display().to_string(), "timestamp": at,
         "message": {"role": "user", "content": "hi"}
     });
-    std::fs::write(given.join("repo2.jsonl"), format!("{user}\n")).unwrap();
+    // With its usage recorded, so the only gap is the missing sykli.
+    let assistant = serde_json::json!({
+        "type": "assistant", "uuid": "a-r2", "requestId": "r-r2", "sessionId": "in-a-repo2",
+        "timestamp": at,
+        "message": {
+            "id": "m-r2", "role": "assistant", "model": "demo-model",
+            "content": [{"type": "text", "text": "done"}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        }
+    });
+    std::fs::write(given.join("repo2.jsonl"), format!("{user}\n{assistant}\n")).unwrap();
     // A PATH with git but no sykli: the repository is found, its judge is
     // not, and that is said.
     let fake = temp("bin2");
@@ -506,8 +562,11 @@ fn a_missing_sykli_is_said_not_guessed() {
         .env_remove("PI_SESSION_ID")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
+    // A repository no sykli judged is part of the snapshot not read: exit 4,
+    // as the digest's own exit says of the same snapshot.
+    assert_eq!(
+        out.status.code(),
+        Some(4),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -522,6 +581,20 @@ fn a_missing_sykli_is_said_not_guessed() {
             .is_some_and(|why| why.contains("sykli")),
         "the missing sykli must be said: {repos:?}"
     );
+    // The digest names the gap, and points where it is said: not an empty
+    // list sent to a command that does not report it.
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let said = stdout(&out);
+    assert!(
+        said.contains("not all read: 1 repository not judged (see the work)"),
+        "{said}"
+    );
+    assert!(!said.contains("not all read:  ("), "{said}");
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
     std::fs::remove_dir_all(repo).unwrap();

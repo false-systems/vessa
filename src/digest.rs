@@ -236,13 +236,57 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             eprintln!("vessa: {warning}");
         }
     }
-    Ok(
-        if collected.warnings.is_empty() && collected.unplaced == 0 {
-            0
-        } else {
-            4
-        },
-    )
+    let gaps = not_read(&collected, collected.sessions.iter());
+    if !background && !gaps.is_empty() {
+        eprintln!("vessa: not all read: {gaps}");
+    }
+    Ok(if gaps.is_empty() { 0 } else { 4 })
+}
+
+/// What a snapshot could not read, said as one phrase, empty when it read
+/// everything: `sessions` read only in part (their limitations), those no
+/// record places in time, the sources' warnings, and the repositories no
+/// sykli judged. Every gap counts towards exit 4; each is named where it can
+/// be looked into.
+fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSession>) -> String {
+    let many = crate::render::many;
+    let mut of_sessions = Vec::new();
+    let limited = sessions.filter(|session| session.limitations > 0).count();
+    if limited > 0 {
+        of_sessions.push(format!("{} with limitations", many(limited, "session")));
+    }
+    if collected.unplaced > 0 {
+        of_sessions.push(format!(
+            "{} not placed in time",
+            many(collected.unplaced, "session")
+        ));
+    }
+    if !collected.warnings.is_empty() {
+        of_sessions.push(many(collected.warnings.len(), "source warning"));
+    }
+    let mut said = Vec::new();
+    if !of_sessions.is_empty() {
+        said.push(format!(
+            "{} (vessa sessions says more)",
+            of_sessions.join(", ")
+        ));
+    }
+    let unjudged = collected
+        .repos
+        .iter()
+        .filter(|repo| repo.warning.is_some())
+        .count();
+    if unjudged > 0 {
+        said.push(format!(
+            "{} not judged (see the work)",
+            if unjudged == 1 {
+                "1 repository".to_owned()
+            } else {
+                format!("{unjudged} repositories")
+            }
+        ));
+    }
+    said.join("; ")
 }
 
 /// `vessa digest`: what happened since the person last looked.
@@ -415,30 +459,11 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             crate::render::many(collected.waiting, "proposal")
         ));
     }
-    let repos_unread = collected
-        .repos
-        .iter()
-        .filter(|repo| repo.warning.is_some())
-        .count();
-    let gaps = collected.warnings.len() + collected.unplaced + repos_unread;
-    if gaps > 0 {
-        let mut said = Vec::new();
-        if collected.unplaced > 0 {
-            said.push(format!(
-                "{} not placed in time",
-                crate::render::many(collected.unplaced, "session")
-            ));
-        }
-        if !collected.warnings.is_empty() {
-            said.push(crate::render::many(
-                collected.warnings.len(),
-                "source warning",
-            ));
-        }
-        text.push_str(&format!(
-            "\nnot all read: {} (vessa sessions says more)\n",
-            said.join(", ")
-        ));
+    // The window's sessions read only in part are gaps too, as they are in
+    // `vessa sessions` and the line.
+    let gaps = not_read(&collected, in_window.iter().copied());
+    if !gaps.is_empty() {
+        text.push_str(&format!("\nnot all read: {gaps}\n"));
     }
     if let Some(pending) = pending {
         text.push_str(&format!("\n{pending}\n"));
@@ -468,7 +493,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     });
     if json {
         println!("{}", serde_json::to_string_pretty(&record)?);
-        return Ok(if gaps > 0 { 4 } else { 0 });
+        return Ok(if gaps.is_empty() { 0 } else { 4 });
     }
     println!("what happened since {} UTC", from.format("%Y-%m-%d %H:%M"));
     print!("{text}");
@@ -487,7 +512,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             })?,
         )?;
     }
-    Ok(if gaps > 0 { 4 } else { 0 })
+    Ok(if gaps.is_empty() { 0 } else { 4 })
 }
 
 /// The latest time any usage record of the family names, as RFC 3339.
