@@ -350,7 +350,15 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // syntax is git's to parse).
     let mut owners: Vec<String> = Vec::new();
     let mut unread_owners: Vec<String> = Vec::new();
-    let mut roots: Vec<PathBuf> = clones.iter().map(WorkClone::root).collect();
+    // Where each clone is asked about, found once.
+    let mut clones: Vec<(WorkClone, PathBuf)> = clones
+        .into_iter()
+        .map(|clone| {
+            let root = clone.root();
+            (clone, root)
+        })
+        .collect();
+    let mut roots: Vec<PathBuf> = clones.iter().map(|(_, root)| root.clone()).collect();
     for root in &roots {
         match origin_url(root).and_then(|url| url.map(|url| github_owner(&url)).transpose()) {
             Ok(Some(Some(owner))) if !owners.contains(&owner) => owners.push(owner),
@@ -362,11 +370,11 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         }
     }
     roots.sort();
-    clones.sort_by_key(WorkClone::root);
+    clones.sort_by(|a, b| a.1.cmp(&b.1));
     owners.sort();
     let repos: Vec<RepoState> = clones
         .iter()
-        .map(|clone| repo_state(&clone.name(), &clone.root()))
+        .map(|(clone, root)| repo_state(&clone.name(), root))
         .collect();
     // The team's open work: one question to GitHub for all owners, the one
     // network use of a collect (Yair, 2026-12-02: vessa shows what
@@ -898,15 +906,23 @@ impl WorkClone {
             .flatten()
     }
 
-    /// The worktree vessa asks about the clone in: its main worktree when
-    /// a session ran there, else the first worktree a session ran in. Only
-    /// a folder git named as a worktree: the folder a bare repository named
-    /// `.git` sits in is none.
+    /// The worktree vessa asks about the clone in: its main worktree
+    /// whenever it is a checkout, so the clone's proof does not depend on
+    /// where a session ran (receipts kept in a worktree are found from it);
+    /// else the first worktree a session ran in. The main worktree is the
+    /// folder that holds the `.git` that is the common folder, and a
+    /// checkout when git, asked there, names it its top level: the folder a
+    /// bare repository named `.git` sits in is none. One git call per
+    /// clone, made only when no session ran in the main worktree.
     fn root(&self) -> PathBuf {
-        self.holder()
-            .and_then(|main| self.worktrees.iter().find(|root| root.as_path() == main))
-            .unwrap_or(&self.worktrees[0])
-            .clone()
+        let main = self.holder().filter(|main| {
+            self.worktrees.iter().any(|root| root.as_path() == *main)
+                || matches!(
+                    git(main, &["rev-parse", "--path-format=absolute", "--show-toplevel"]),
+                    Ok(Some(top)) if Path::new(&top) == *main
+                )
+        });
+        main.map_or_else(|| self.worktrees[0].clone(), Path::to_path_buf)
     }
 
     /// The clone's name: the folder that holds its `.git` (the main

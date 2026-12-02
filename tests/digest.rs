@@ -1415,6 +1415,93 @@ fn a_tip_governed_by_sykli_rs_is_a_gap_not_no_contract() {
     assert!(repo["warning"].is_null(), "{repo}");
 }
 
+/// sykli is asked in the clone's main worktree whenever it is a checkout,
+/// even when the sessions ran only in a linked one: a receipt kept only in
+/// the main worktree's `.sykli/receipts` counts, so a clone's proof does
+/// not depend on where a session ran.
+#[cfg(unix)]
+#[test]
+fn sykli_is_asked_in_the_main_worktree_when_it_is_a_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let main = temp("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git_in(&main, &["init", "--quiet"]);
+    git_in(
+        &main,
+        &[
+            "-c",
+            "user.name=Demo",
+            "-c",
+            "user.email=demo@example.org",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "first",
+        ],
+    );
+    let linked = temp("linked");
+    git_in(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "w",
+            linked.to_str().unwrap(),
+        ],
+    );
+    session_in(&given, "linked-only", &linked);
+    // The receipt is kept only in the main worktree.
+    std::fs::create_dir_all(main.join(".sykli/receipts")).unwrap();
+    std::fs::write(main.join(".sykli/receipts/rcpt.json"), "{}").unwrap();
+    let bin = programs(None);
+    // This sykli passes the commit only where it finds a receipt.
+    std::fs::write(
+        bin.join("sykli-commit-answer"),
+        serde_json::json!({"schema": "sykli-commit-status.v1", "commit": BASE,
+            "verdict": "none", "conflict": null, "unreadable_runs": []})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        bin.join("sykli-commit-with-receipt"),
+        serde_json::json!({"schema": "sykli-commit-status.v1", "commit": BASE,
+            "verdict": "passed", "conflict": null, "unreadable_runs": []})
+        .to_string(),
+    )
+    .unwrap();
+    let script = std::fs::read_to_string(bin.join("sykli")).unwrap();
+    let by_receipt = script.replacen(
+        "if [ \"$2\" = --commit ]; then answer=\"$dir/sykli-commit-answer\"; fi\n",
+        "if [ \"$2\" = --commit ]; then answer=\"$dir/sykli-commit-answer\"; \
+         if [ -d \"$PWD/.sykli/receipts\" ]; then answer=\"$dir/sykli-commit-with-receipt\"; fi; fi\n",
+        1,
+    );
+    assert_ne!(script, by_receipt);
+    std::fs::write(bin.join("sykli"), by_receipt).unwrap();
+    std::fs::set_permissions(bin.join("sykli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
+            .unwrap();
+    assert_eq!(snapshot["repos"][0]["proof"], "proven", "{snapshot}");
+    for dir in [state, given, main, linked, bin] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// sykli failing, or answering what vessa cannot read, is a gap: said,
 /// exit 4, never a proof.
 #[cfg(unix)]
