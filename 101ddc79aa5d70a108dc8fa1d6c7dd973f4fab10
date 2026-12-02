@@ -1,0 +1,43 @@
+{
+  "schema": "sykli-review.v1",
+  "tree": "101ddc79aa5d70a108dc8fa1d6c7dd973f4fab10",
+  "head": "cc56e1e0c54c1c9eca8a08bd2d1800eddd8e7dab",
+  "base": "cd6ffd311a759c2a3b0a3a2e5eb506988bb90c36",
+  "level": "blocking",
+  "findings": [
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:1033 The commit-status call lets Sykli choose the contract filename from the session’s checkout, so a branch that renamed `sykli.rs` to `sykli.json` can make Vessa report that the remote tip has no contract even when it has a valid one."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:988 A branch-status response with the right schema but a missing `base` field is accepted as an explicit unknown default branch, so malformed evidence can produce exit 0."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:770 A refresh that fails to start or exits without a snapshot can still return exit 0 in JSON and text mode when the stale snapshot has no recorded gaps."
+    },
+    {
+      "level": "blocking",
+      "text": "src/digest.rs:764 The unchanged `vessa-digest.v1` schema now emits `null` in `waiting`, which breaks consumers that deserialize the previously required integer."
+    },
+    {
+      "level": "look",
+      "text": "docs/reference.md:598 The exit-code description says any reason Sykli gives for being unable to judge a commit is outside the gap count, while the implementation exempts only a missing contract."
+    },
+    {
+      "level": "look",
+      "text": "README.md:159 Installing the hook does not guarantee a trailer on every commit because the hook can find no qualifying session or encounter an error."
+    }
+  ],
+  "reviewer": "codex",
+  "authors": [
+    "claude"
+  ],
+  "independent": "yes",
+  "at": 1796211887,
+  "overruled": null,
+  "prompt": "sykli-review-prompt.v2",
+  "addressed_reviewer": false,
+  "verdict_like_lines": 0
+}
