@@ -1012,9 +1012,33 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
             };
             state.reason = read["conflict"].as_str().map(str::to_owned);
         }
-        Err(why) => state.reason = Some(why),
+        // A commit that carries no contract is a fact about it; any other
+        // reason is sykli not reading what it needs: a gap.
+        Err(why) if no_contract(&why) => state.reason = Some(why),
+        Err(why) => {
+            return Err(format!(
+                "sykli cannot judge {}: {why}",
+                commit.chars().take(12).collect::<String>()
+            ))
+        }
     }
     Ok(())
+}
+
+/// Whether sykli's reason is that the commit carries no contract, as sykli
+/// words it: `commit <hex> has no <contract>`. vessa knows that one
+/// wording; another reason, or this one worded otherwise, is a gap.
+fn no_contract(why: &str) -> bool {
+    let Some((hex, contract)) = why
+        .strip_prefix("commit ")
+        .and_then(|rest| rest.split_once(" has no "))
+    else {
+        return false;
+    };
+    !hex.is_empty()
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+        && !contract.is_empty()
+        && !contract.contains(char::is_whitespace)
 }
 
 /// Ask this machine's sykli, in `root`, for one JSON document of `schema`.

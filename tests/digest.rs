@@ -1132,6 +1132,16 @@ fn sykli_failing_is_a_gap() {
             ("sykli-commit-answer-exit", "2"),
             ("sykli-commit-answer", ""),
         ][..],
+        // sykli's exit 2 for what it could not read, not for a commit with
+        // no contract: missing evidence, not a fact about the commit.
+        &[
+            (
+                "sykli-commit-answer-stderr",
+                "error: the run journal cannot be read: permission denied\n",
+            ),
+            ("sykli-commit-answer-exit", "2"),
+            ("sykli-commit-answer", ""),
+        ][..],
         // Another exit than sykli's own for a commit it cannot judge.
         &[
             ("sykli-commit-answer-stderr", "Segmentation fault\n"),

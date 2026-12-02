@@ -534,15 +534,17 @@ the proof of the commit it points to: `sykli status --json` names the
 branch and its commit, and `sykli status --commit <commit> --json` judges
 that commit (`proven`, `failed`, `none`, `pending` or `conflict`). It is
 not this clone's own branch of that name, which may be far behind. Nothing
-is fetched: a clone not fetched lately shows an older commit. Where sykli
-says why it cannot judge (a commit with no `sykli.json`, which it says
-with exit 2), the proof is `unknown` and sykli's reason is shown: `…
-unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
+is fetched: a clone not fetched lately shows an older commit. Where the
+commit carries no contract, which sykli says with exit 2 as `commit <hex>
+has no <contract>`, the proof is `unknown` and sykli's reason is shown:
+`… unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
 shows sykli's word for it; and where sykli names no default branch, the
 row says `default branch unknown` with sykli's warning. Those are facts,
-not gaps. sykli that cannot run, does not answer in time, fails
-otherwise, or answers what vessa cannot read is a gap: `not judged (why)`,
-counted in `not all read` and exit 4. With `--json`, each of `repos` has
+not gaps. Every other exit 2 (sykli could not read the repository, its
+receipts or its runs) is missing evidence, and so is sykli that cannot
+run, does not answer in time, fails otherwise, or answers what vessa
+cannot read: a gap, `not judged (why)` with sykli's words, counted in
+`not all read` and exit 4. With `--json`, each of `repos` has
 `name`, `root` (the worktree sykli was asked in), `remote`, `branch`,
 `commit`, `proof`, `reason` (sykli's), `ahead` and `behind` (this clone's
 own branch of that name against it, null when it has none) and `warning`
