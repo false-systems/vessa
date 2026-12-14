@@ -196,6 +196,30 @@ fn what_cannot_be_read_is_in_the_line_never_an_all_clear() {
 }
 
 #[test]
+fn a_transcript_last_written_before_the_day_is_not_read() {
+    let state = temp("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let given = temp("given");
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, 0, 10, 10);
+    // Unreadable, and last written three days ago: it holds no session that
+    // started today, so the line neither reads it nor counts it as a gap.
+    let old = given.join("old.jsonl");
+    std::fs::write(&old, "{broken\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400))
+        .unwrap();
+    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "1 session today · 10 in · 10 out");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+#[test]
 fn an_agents_shell_never_sees_the_persons_line() {
     let state = temp("state");
     std::fs::create_dir_all(&state).unwrap();

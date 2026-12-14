@@ -85,7 +85,8 @@ struct Line {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
-    /// Sources that could not be read, of every session, not only today's.
+    /// Sources that could not be listed, looked at or read, of all that may
+    /// hold a session of the day.
     warnings: usize,
     /// Sessions of the day read with limitations.
     limited: usize,
@@ -125,7 +126,18 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
         // An agent's shell gets no line, whatever it asks for.
         return Ok(0);
     }
-    let report = match crate::import::read(paths) {
+    let today = now().date_naive();
+    // Only what may hold a session of the day is read: a transcript last
+    // written before the day began holds no session started in it, as
+    // `messages --since` reasons. The rest is left unread, not a gap; what
+    // cannot be listed or looked at still is one.
+    let began = today
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a time")
+        .and_utc()
+        .fixed_offset();
+    let written = crate::import::written_since(paths, began);
+    let report = match crate::import::read(&written.paths) {
         Ok(report) => report,
         Err(error) => {
             eprintln!("vessa line: the sessions cannot be read: {error:#}");
@@ -133,8 +145,8 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
         }
     };
     let mut warnings = warnings.to_vec();
+    warnings.extend(written.warnings);
     warnings.extend(report.warnings);
-    let today = now().date_naive();
     let of_the_day: Vec<model::Session> = report
         .sessions
         .iter()

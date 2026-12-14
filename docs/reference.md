@@ -491,7 +491,12 @@ vessa owns: the sessions the agents left on this machine and the usage they
 recorded. It reads the same folders every command reads (`--input` names
 others), and of vessa's own state its cursor and the last snapshot `collect`
 wrote (for what waits), and nothing else: no git, no network, no other
-tool's state. It starts nothing.
+tool's state. It starts nothing. Of those folders it reads only the
+transcripts and opencode stores written to since the UTC day began, by their
+files' times, as `messages --since` places them: one last written before
+holds no session started today, so it is neither read nor a gap. What cannot
+be listed or looked at still is one. A terminal opens without waiting for
+every session the machine ever kept to be read.
 
 A line is for a person. It prints only when stdout is a terminal and no
 agent session's marker is in the environment (an agent's shell reads
