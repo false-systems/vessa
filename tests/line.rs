@@ -340,12 +340,19 @@ fn a_gap_is_said_once() {
     let (state, given) = (temp("state"), temp("given"));
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&given).unwrap();
-    transcript(&given, 0, 10, 10);
+    let file = transcript(&given, 0, 10, 10);
     // The session's subagent folder cannot be listed: one gap.
     let subagents = given.join("0-10").join("subagents");
     std::fs::create_dir_all(&subagents).unwrap();
     std::fs::set_permissions(&subagents, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    if std::fs::read_dir(&subagents).is_ok() {
+        // Root lists it anyway: nothing to say.
+        std::fs::set_permissions(&subagents, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+        std::fs::remove_dir_all(given).unwrap();
+        return;
+    }
+    let out = line_inputs(&state, &[&file]);
     std::fs::set_permissions(&subagents, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(out.status.success());
     assert_eq!(
@@ -354,6 +361,38 @@ fn a_gap_is_said_once() {
     );
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
+}
+
+#[test]
+fn records_naming_an_older_session_are_linked_as_before() {
+    let (state, given) = (temp("state"), temp("given"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    // A pi session of long ago, and a records file that links it.
+    let pi = given.join("pi.jsonl");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/examples/pi.jsonl"),
+        &pi,
+    )
+    .unwrap();
+    written_hours_ago(&pi, 72);
+    let receipt = Command::new(env!("CARGO_BIN_EXE_vessa"))
+        .args(["receipt", "--input"])
+        .arg(&pi)
+        .output()
+        .unwrap();
+    assert!(receipt.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    let records = given.with_extension("json");
+    let linked = serde_json::json!({"schema": "ohjaa-sessions.v1",
+        "sessions": [{"id": "oh-old", "agent": "pi", "usage": [receipt]}], "unreadable": []});
+    std::fs::write(&records, serde_json::to_vec(&linked).unwrap()).unwrap();
+    let out = line_inputs(&state, &[&given, &records]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "no agent sessions recorded today");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+    std::fs::remove_file(records).unwrap();
 }
 
 #[test]

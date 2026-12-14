@@ -297,15 +297,15 @@ pub(crate) fn magnitude(tokens: u64) -> String {
     }
 }
 
-/// A session's start, as a UTC day, when its transcript says one.
 /// The sessions started on `today` (UTC), with the warnings their reading
 /// gave. Only what was written since the day began is read
-/// ([`crate::import::read_for_day`]), unless how its sessions count is
-/// settled against older transcripts: a session of the day with usage dated
-/// before the day (a copy of older history, which counts with the session it
-/// came from), or one whose id an older transcript holds too (a session
-/// resumed into a new file, which counts on the day it started). Then every
-/// transcript is read, as every other reader reads them.
+/// ([`crate::import::read_for_day`]); every transcript is read, as every
+/// other reader reads them, when one of two signs says older transcripts
+/// decide how a session of the day counts: usage dated before the day (a
+/// copy of older history, which counts with the session it came from), or a
+/// session id an older transcript holds too (a session resumed into a new
+/// file, which counts on the day it started). A copy stamped with the day's
+/// own time shows neither sign, and counts as the day's.
 fn of_the_day(
     paths: &[PathBuf],
     today: chrono::NaiveDate,
@@ -337,12 +337,10 @@ fn of_the_day(
             .iter()
             .map(|s| (s.agent.as_str(), s.id.as_str()))
             .collect();
-        crate::import::headers(&day.older).map_or(true, |older| {
-            older
-                .sessions
-                .iter()
-                .any(|s| ours.contains(&(s.agent.as_str(), s.id.as_str())))
-        })
+        crate::import::headers_of(&day.older)
+            .sessions
+            .iter()
+            .any(|s| ours.contains(&(s.agent.as_str(), s.id.as_str())))
     };
     if copied || (!sessions.is_empty() && !day.older.is_empty() && resumed()) {
         let report = crate::import::read(paths)?;
@@ -351,6 +349,7 @@ fn of_the_day(
     Ok((sessions, day.report.warnings))
 }
 
+/// A session's start, as a UTC day, when its transcript says one.
 fn started(session: &model::Session) -> Option<chrono::NaiveDate> {
     chrono::DateTime::parse_from_rfc3339(session.started_at.as_deref()?)
         .ok()

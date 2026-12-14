@@ -27,19 +27,39 @@ pub struct Day {
 /// transcripts and opencode stores written to since `began` (a store by its
 /// own file or its `-wal` log, whichever is newer): one last written before
 /// holds no session started since. Every source is listed once, as every
-/// reader lists them; files of linked session records are always read, and
-/// a file that cannot be looked at is read, so its error is said as [`read`]
-/// says it. With nothing written since, nothing is read and nothing is said
-/// missing, unless there was nothing to list at all.
+/// reader lists them; a file that cannot be looked at is read, so its error
+/// is said as [`read`] says it. A file of linked session records names
+/// sessions of any day: with one listed, everything is read. With nothing
+/// written since, nothing is read and nothing is said missing, unless there
+/// was nothing to list at all.
 pub fn read_for_day(paths: &[PathBuf], began: chrono::DateTime<chrono::FixedOffset>) -> Day {
     let mut warnings = Vec::new();
     let (files, stores) = transcripts(paths, &mut warnings);
+    let read = |files: Vec<PathBuf>, stores: Vec<PathBuf>, warnings: Vec<String>, said: bool| {
+        let (mut report, wrappers) = sessions_of(files, stores, warnings, parse_file, true);
+        roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), true);
+        deduplicate(&mut report);
+        link(&mut report, wrappers);
+        if said {
+            say_when_none(&mut report);
+        }
+        report
+    };
+    if files
+        .iter()
+        .any(|file| file.extension().is_some_and(|s| s == "json"))
+    {
+        return Day {
+            report: read(files, stores, warnings, true),
+            older: Vec::new(),
+        };
+    }
     let began = std::time::SystemTime::from(began);
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let since = |at: Option<std::time::SystemTime>| at.is_none_or(|at| at >= began);
     let (mut day, mut older) = (Vec::new(), Vec::new());
     for file in files {
-        if file.extension().is_some_and(|s| s == "json") || since(modified(&file)) {
+        if since(modified(&file)) {
             day.push(file);
         } else {
             older.push(file);
@@ -61,14 +81,24 @@ pub fn read_for_day(paths: &[PathBuf], began: chrono::DateTime<chrono::FixedOffs
         }
     }
     let nothing_listed = day.is_empty() && day_stores.is_empty() && older.is_empty();
-    let (mut report, wrappers) = sessions_of(day, day_stores, warnings, parse_file, true);
-    roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), true);
-    deduplicate(&mut report);
-    link(&mut report, wrappers);
-    if nothing_listed {
-        say_when_none(&mut report);
+    Day {
+        report: read(day, day_stores, warnings, nothing_listed),
+        older,
     }
-    Day { report, older }
+}
+
+/// The sessions of exactly these transcripts and opencode stores, with their
+/// headers alone, as [`headers`] reads them; nothing is listed again, so a
+/// transcript's subagent folder does not come along.
+pub fn headers_of(sources: &[PathBuf]) -> Report {
+    let (stores, files): (Vec<PathBuf>, Vec<PathBuf>) = sources
+        .iter()
+        .cloned()
+        .partition(|path| crate::opencode::is_store(path));
+    let (mut report, wrappers) = sessions_of(files, stores, Vec::new(), header_file, false);
+    roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), false);
+    link(&mut report, wrappers);
+    report
 }
 
 /// The sessions under `paths` with their headers alone: what each transcript
