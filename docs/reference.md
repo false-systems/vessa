@@ -493,10 +493,17 @@ others), and of vessa's own state its cursor and the last snapshot `collect`
 wrote (for what waits), and nothing else: no git, no network, no other
 tool's state. It starts nothing. Of those folders it reads only the
 transcripts and opencode stores written to since the UTC day began, by their
-files' times, as `messages --since` places them: one last written before
-holds no session started today, so it is neither read nor a gap. What cannot
-be listed or looked at still is one. A terminal opens without waiting for
-every session the machine ever kept to be read.
+files' times (a store by its `-wal` log too), as `messages --since` places
+transcripts: one last written before holds no session started today, so it
+is neither read nor a gap. What cannot be listed or looked at still is one,
+and files of linked session records are always read. When how today's
+sessions count is settled by older transcripts, it reads them all, as every
+other command does: a session of the day with usage dated before the day (a
+copy of older history, which counts with the session it came from), or one
+whose id an older transcript holds too (a session resumed into a new file,
+which counts on the day it started); headers alone tell the second. A
+terminal opens without waiting for every session the machine ever kept to be
+read.
 
 A line is for a person. It prints only when stdout is a terminal and no
 agent session's marker is in the environment (an agent's shell reads

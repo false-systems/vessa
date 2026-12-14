@@ -219,6 +219,164 @@ fn a_transcript_last_written_before_the_day_is_not_read() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
+/// `vessa line --always` with these `--input`s, as a person's shell runs it.
+fn line_inputs(state: &std::path::Path, inputs: &[&std::path::Path]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vessa"));
+    command.args(["line", "--always"]);
+    for input in inputs {
+        command.arg("--input").arg(input);
+    }
+    command.env("XDG_STATE_HOME", state).env_remove("HOME");
+    for marker in MARKERS {
+        command.env_remove(marker);
+    }
+    command.output().unwrap()
+}
+
+/// A Claude transcript of session `id` in `dir/name`: a typed message, then a
+/// response per `(hours_ago, request, input, output)`.
+fn claude(
+    dir: &std::path::Path,
+    name: &str,
+    id: &str,
+    typed_hours_ago: i64,
+    responses: &[(i64, &str, u64, u64)],
+) -> PathBuf {
+    let at = |hours: i64| {
+        chrono::DateTime::from_timestamp(now().timestamp() - hours * 3_600, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let mut records = vec![serde_json::json!({
+        "type": "user", "uuid": format!("{id}-u"), "sessionId": id,
+        "cwd": "/demo", "timestamp": at(typed_hours_ago),
+        "message": {"role": "user", "content": "hi"}
+    })];
+    for (hours, request, input, output) in responses {
+        records.push(serde_json::json!({
+            "type": "assistant", "uuid": format!("{id}-{request}"), "requestId": request,
+            "sessionId": id, "timestamp": at(*hours),
+            "message": {
+                "id": format!("m-{request}"), "role": "assistant", "model": "demo-model",
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {"input_tokens": input, "output_tokens": output}
+            }
+        }));
+    }
+    let file = dir.join(name);
+    std::fs::write(
+        &file,
+        records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    file
+}
+
+/// Sets `file`'s last-written time `hours` ago.
+fn written_hours_ago(file: &std::path::Path, hours: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3_600))
+        .unwrap();
+}
+
+#[test]
+fn a_day_with_nothing_written_yet_says_so_without_a_gap() {
+    let (state, given) = (temp("state"), temp("given"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let old = transcript(&given, 48, 10, 10);
+    written_hours_ago(&old, 48);
+    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "no agent sessions recorded today");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+#[test]
+fn a_session_resumed_into_a_new_file_counts_on_the_day_it_started() {
+    let (state, given) = (temp("state"), temp("given"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    // Started yesterday; resumed today into a file of its own, under its id.
+    let first = claude(&given, "a.jsonl", "resumed", 30, &[(30, "r1", 7, 7)]);
+    written_hours_ago(&first, 30);
+    claude(&given, "b.jsonl", "resumed", 0, &[(0, "r2", 5, 5)]);
+    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "no agent sessions recorded today");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+#[test]
+fn a_session_of_the_day_holding_an_older_request_counts_it_with_its_session() {
+    let (state, given) = (temp("state"), temp("given"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let older = claude(&given, "a.jsonl", "older", 30, &[(30, "r-old", 100, 100)]);
+    written_hours_ago(&older, 30);
+    // Today's session holds a copy of the older request, as it was dated.
+    claude(
+        &given,
+        "b.jsonl",
+        "today",
+        0,
+        &[(30, "r-old", 100, 100), (0, "r-new", 7, 7)],
+    );
+    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "1 session today · 7 in · 7 out");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+#[test]
+fn a_gap_is_said_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let (state, given) = (temp("state"), temp("given"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, 0, 10, 10);
+    // The session's subagent folder cannot be listed: one gap.
+    let subagents = given.join("0-10").join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::set_permissions(&subagents, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    std::fs::set_permissions(&subagents, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        "1 session today · 10 in · 10 out; not all read: 1 source warning"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+#[test]
+fn a_records_file_given_is_still_read() {
+    let (state, given) = (temp("state"), temp("given"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, 0, 10, 10);
+    // Not a records file vessa knows, and last written long ago: still a gap.
+    let records = given.with_extension("json");
+    std::fs::write(&records, "{\"schema\":\"not-a-records-file\"}").unwrap();
+    written_hours_ago(&records, 72);
+    let out = line_inputs(&state, &[&given, &records]);
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        "1 session today · 10 in · 10 out; not all read: 1 source warning"
+    );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+    std::fs::remove_file(records).unwrap();
+}
+
 #[test]
 fn an_agents_shell_never_sees_the_persons_line() {
     let state = temp("state");
