@@ -85,7 +85,9 @@ struct Line {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
-    /// Sources that could not be read, of every session, not only today's.
+    /// The gaps the reading said: sources that could not be listed, looked
+    /// at or read, and what a reader could not settle, of all that may hold
+    /// a session of the day.
     warnings: usize,
     /// Sessions of the day read with limitations.
     limited: usize,
@@ -125,22 +127,16 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
         // An agent's shell gets no line, whatever it asks for.
         return Ok(0);
     }
-    let report = match crate::import::read(paths) {
-        Ok(report) => report,
+    let today = now().date_naive();
+    let (of_the_day, read) = match of_the_day(paths, today) {
+        Ok(found) => found,
         Err(error) => {
             eprintln!("vessa line: the sessions cannot be read: {error:#}");
             return Ok(0);
         }
     };
     let mut warnings = warnings.to_vec();
-    warnings.extend(report.warnings);
-    let today = now().date_naive();
-    let of_the_day: Vec<model::Session> = report
-        .sessions
-        .iter()
-        .filter(|session| started(session).is_some_and(|day| day == today))
-        .cloned()
-        .collect();
+    warnings.extend(read);
     let (sessions, subagents) = model::count(&of_the_day);
     // Tokens are a sum of what was recorded, by `model::add`'s rule: an
     // entry that lacks a category makes that category unknown, never a
@@ -299,6 +295,58 @@ pub(crate) fn magnitude(tokens: u64) -> String {
     } else {
         format!("{}{suffix}", divided.round() as u64)
     }
+}
+
+/// The sessions started on `today` (UTC), with the warnings their reading
+/// gave. Only what was written since the day began is read
+/// ([`crate::import::read_for_day`]); every transcript is read, as every
+/// other reader reads them, when one of two signs says older transcripts
+/// decide how a session of the day counts: usage dated before the day (a
+/// copy of older history, which counts with the session it came from), or a
+/// session id an older transcript holds too (a session resumed into a new
+/// file, which counts on the day it started). A copy stamped with the day's
+/// own time shows neither sign, and counts as the day's.
+fn of_the_day(
+    paths: &[PathBuf],
+    today: chrono::NaiveDate,
+) -> Result<(Vec<model::Session>, Vec<String>)> {
+    let began = today
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a time")
+        .and_utc()
+        .fixed_offset();
+    let pick = |sessions: &[model::Session]| -> Vec<model::Session> {
+        sessions
+            .iter()
+            .filter(|session| started(session).is_some_and(|day| day == today))
+            .cloned()
+            .collect()
+    };
+    let day = crate::import::read_for_day(paths, began);
+    let sessions = pick(&day.report.sessions);
+    let copied = sessions.iter().flat_map(|s| &s.usage).any(|usage| {
+        usage
+            .at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at < began)
+    });
+    // Headers alone tell an older transcript's sessions, at little cost.
+    let resumed = || {
+        let ours: std::collections::HashSet<(&str, &str)> = sessions
+            .iter()
+            .map(|s| (s.agent.as_str(), s.id.as_str()))
+            .collect();
+        crate::import::headers_of(&day.older)
+            .sessions
+            .iter()
+            .any(|s| ours.contains(&(s.agent.as_str(), s.id.as_str())))
+    };
+    if copied || (!sessions.is_empty() && !day.older.is_empty() && resumed()) {
+        let report = crate::import::read(paths)?;
+        return Ok((pick(&report.sessions), report.warnings));
+    }
+    Ok((sessions, day.report.warnings))
 }
 
 /// A session's start, as a UTC day, when its transcript says one.
