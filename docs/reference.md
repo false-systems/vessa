@@ -1190,7 +1190,7 @@ machine name.
 
 ```sh
 vessa share --dry-run   # what would be shared, and nothing else
-vessa share --dry-run --json   # the record always, an empty `sessions` meaning nothing unshared
+vessa share --dry-run --json   # the record always, an empty `sessions` meaning no new or changed sessions
 vessa share             # share your sessions in this repository, and push
 vessa team              # each person's sessions, with a team total
 vessa team --by branch  # the same sessions, by branch
