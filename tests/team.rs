@@ -304,6 +304,26 @@ fn share_selects_the_sessions_recorded_inside_this_clone_and_its_worktrees() {
 }
 
 #[test]
+fn a_dry_run_with_json_emits_the_record_even_when_nothing_is_new() {
+    let world = World::new("dry-run-json");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.sessions("sessions", &[("s.jsonl", claude("s", &alice, None, 1))]);
+    // Share once, so nothing is new afterward.
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // A dry run with --json still emits a record: an empty `sessions` is
+    // "nothing unshared", never an empty stdout.
+    let out = world.share(&alice, &folder, &["--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v = record(&out);
+    assert_eq!(
+        ids(&v),
+        BTreeSet::new(),
+        "nothing is new, so the record holds no sessions"
+    );
+}
+
+#[test]
 fn the_record_holds_no_words_paths_or_machine_name() {
     let world = World::new("privacy");
     let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");

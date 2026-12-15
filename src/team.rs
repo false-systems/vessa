@@ -236,7 +236,12 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
         && parents.len() < 2
         && last_warnings.unwrap_or(0) == source_warnings;
     if asked.dry_run {
-        if nothing {
+        // With --json, stdout holds a record — an empty `sessions` is
+        // "nothing unshared" — and only that, so a reader can always parse it.
+        if asked.json {
+            std::io::stdout().lock().write_all(&bytes)?;
+            eprintln!("vessa: dry run: nothing was written or pushed");
+        } else if nothing {
             eprintln!("vessa: dry run: nothing new to share");
         } else {
             std::io::stdout().lock().write_all(&bytes)?;
