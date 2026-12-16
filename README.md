@@ -2,8 +2,8 @@
 
 # vessa
 
-vessa is a local command-line tool that reads the session files coding
-agents leave on disk and reports the token usage they recorded.
+**vessa is a local command-line tool that reads the session files coding
+agents leave on disk and reports the token usage they recorded.**
 
 It is for someone who works with coding agents such as Claude Code, Codex, pi
 or opencode and wants to know what a session, a week or a model used. You
