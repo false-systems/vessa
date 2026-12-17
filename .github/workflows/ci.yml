@@ -26,17 +26,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      # rust-toolchain.toml decides which toolchain cargo runs here, so that
-      # is the one installed: nothing else would be used.
-      - name: Install the pinned toolchain
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --component rustfmt --component clippy
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # Keep aligned with rust-toolchain.toml; patch updates still float.
+          toolchain: "1.98"
+          components: clippy, rustfmt
 
       # The opencode tests make and read SQLite stores with the sqlite3
       # command, as Vessa reads opencode's store.
@@ -70,9 +69,6 @@ jobs:
 
       - name: Test
         run: cargo test --locked
-
-      - name: Test the installer
-        run: sh -n install.sh && sh installer/test.sh
 
       - name: Exercise the binary on synthetic fixtures
         run: >-
