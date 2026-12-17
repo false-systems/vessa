@@ -13,7 +13,7 @@ esac
 case "$(uname -s)" in
   Linux) platform=linux ;;
   Darwin) platform=macos ;;
-  MINGW*|MSYS*|CYGWIN*) platform=windows ;;
+  MINGW*|MSYS*|CYGWIN*) echo "no Windows release is built; under WSL install the Linux one" >&2; exit 2 ;;
   *) echo "unsupported platform: $(uname -s)" >&2; exit 2 ;;
 esac
 case "$(uname -m)" in
@@ -21,20 +21,10 @@ case "$(uname -m)" in
   aarch64|arm64) arch=aarch64 ;;
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 2 ;;
 esac
-if [ "$platform" = windows ] && [ "$arch" = aarch64 ]; then
-  echo "no Windows ARM release is built; install the x86_64 zip (it runs under emulation) or use cargo install" >&2
-  exit 2
-fi
 
 repository=${VESSA_REPOSITORY:-false-systems/vessa}
 install_dir=${VESSA_INSTALL_DIR:-"$HOME/.local/bin"}
-binary=vessa
-extension=tar.gz
-if [ "$platform" = windows ]; then
-  binary=vessa.exe
-  extension=zip
-fi
-archive="vessa-$tag-$platform-$arch.$extension"
+archive="vessa-$tag-$platform-$arch.tar.gz"
 url="https://github.com/$repository/releases/download/$tag"
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT HUP INT TERM
@@ -49,13 +39,8 @@ curl -fsSLo "$temporary/SHA256SUMS" "$url/SHA256SUMS"
   else
     sha256sum -c "$archive.sha256"
   fi
-  if [ "$platform" = windows ]; then
-    # Git for Windows' sh has no unzip; Windows itself has one.
-    powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(cygpath -w "$temporary/$archive")' -DestinationPath '$(cygpath -w "$temporary")'"
-  else
-    tar -xzf "$archive"
-  fi
+  tar -xzf "$archive"
 )
 install -d "$install_dir"
-install -m 0755 "$temporary/$binary" "$install_dir/$binary"
-echo "installed vessa $tag to $install_dir/$binary"
+install -m 0755 "$temporary/vessa" "$install_dir/vessa"
+echo "installed vessa $tag to $install_dir/vessa"

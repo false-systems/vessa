@@ -55,8 +55,8 @@ the result is partial, names each limitation and exits with code 4.
 
 vessa runs on macOS and Linux; CI tests it on Linux. Windows is not
 supported: its tests have failed since 2026-11-12 and CI no longer runs
-them, and nobody has run the Windows binary the release ships. Under WSL
-it runs as the Linux program.
+them, and no Windows binary is built or released. Under WSL it runs as
+the Linux program.
 
 Today vessa builds from source with Rust. The toolchain version is pinned in
 `rust-toolchain.toml` (1.98), and `rustup` installs it on the first build.
