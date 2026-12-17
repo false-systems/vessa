@@ -12,19 +12,16 @@ permissions:
 
 jobs:
   # Before any hosted minute is spent: the tag names the crate's version.
-  # It runs on a hosted runner, like every job here.
+  # It runs on the organisation's own runner.
   guard:
     name: Guard
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # rust-toolchain.toml decides which toolchain cargo runs here, so that
-      # is the one installed: nothing else would be used.
-      - name: Install the pinned toolchain
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --component rustfmt --component clippy
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep aligned with rust-toolchain.toml.
+          toolchain: "1.98"
       - name: Verify release tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -34,7 +31,7 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME does not match crate version $version" >&2; exit 1; }
 
   # One archive per platform, on GitHub's hosted runners: the binary, the
-  # licence and the README. Linux binaries are static (musl).
+  # licence and the README. Linux binaries are static (musl); Windows is a zip.
   build:
     needs: guard
     runs-on: ${{ matrix.runner }}
@@ -62,20 +59,25 @@ jobs:
             platform: macos
             arch: aarch64
             file_match: arm64
+          # Windows on ARM hosted runners are public-repository only; x86_64
+          # covers Windows until that changes.
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows
+            arch: x86_64
+            file_match: PE32+
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@v7
       - if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential file musl-tools
-      # rust-toolchain.toml decides which toolchain cargo runs here, so the
-      # target is added to that one: the binary is built with what CI tests.
-      - name: Install the pinned toolchain and the target
-        run: |
-          set -euo pipefail
-          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --target ${{ matrix.target }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep aligned with rust-toolchain.toml.
+          toolchain: "1.98"
+          targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Verify and package
         run: |
@@ -86,22 +88,33 @@ jobs:
           name="vessa-${ref}-${{ matrix.platform }}-${{ matrix.arch }}"
           mkdir package
           cp LICENSE README.md package/
-          binary="target/${{ matrix.target }}/release/vessa"
-          info=$(file "$binary")
-          echo "$info"
-          grep -q "${{ matrix.file_match }}" <<<"$info"
-          if [ "${{ matrix.platform }}" = linux ]; then
-            # x86_64 musl builds are static-pie; file(1) words that apart.
-            grep -q -E "statically linked|static-pie linked" <<<"$info"
+          if [ "${{ matrix.platform }}" = windows ]; then
+            binary="target/${{ matrix.target }}/release/vessa.exe"
+            "$binary" --help >/dev/null
+            # Git for Windows' file(1) reads PE headers; the archive is a zip
+            # holding vessa.exe at its root, like the tarballs hold vessa.
+            file "$binary" | grep -q "${{ matrix.file_match }}"
+            cp "$binary" package/
+            (cd package && 7z a -tzip "$GITHUB_WORKSPACE/$name.zip" vessa.exe LICENSE README.md >/dev/null)
+          else
+            binary="target/${{ matrix.target }}/release/vessa"
+            info=$(file "$binary")
+            echo "$info"
+            grep -q "${{ matrix.file_match }}" <<<"$info"
+            if [ "${{ matrix.platform }}" = linux ]; then
+              # x86_64 musl builds are static-pie; file(1) words that apart.
+              grep -q -E "statically linked|static-pie linked" <<<"$info"
+            fi
+            "$binary" --help >/dev/null
+            cp "$binary" package/
+            tar -czf "$name.tar.gz" -C package vessa LICENSE README.md
           fi
-          "$binary" --help >/dev/null
-          cp "$binary" package/
-          tar -czf "$name.tar.gz" -C package vessa LICENSE README.md
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - uses: actions/upload-artifact@v7
         with:
           name: vessa-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             vessa-*.tar.gz
+            vessa-*.zip
           if-no-files-found: error
 
   release:
@@ -110,15 +123,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@v8
         with:
           pattern: vessa-*
           merge-multiple: true
-      - run: sha256sum vessa-*.tar.gz > SHA256SUMS
+      - run: sha256sum vessa-*.tar.gz vessa-*.zip > SHA256SUMS
       - uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228
         if: startsWith(github.ref, 'refs/tags/')
         with:
           generate_release_notes: true
           files: |
             vessa-*.tar.gz
+            vessa-*.zip
             SHA256SUMS
