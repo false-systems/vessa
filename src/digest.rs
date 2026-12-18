@@ -1763,8 +1763,26 @@ fn read(dir: &Path) -> Option<Collected> {
     (collected.schema == COLLECTED_SCHEMA).then_some(collected)
 }
 
+/// `path` holds `bytes` in place of what it held, or, should anything fail,
+/// still what it held: written beside it, then renamed over it. A reader — a
+/// digest reading while a collect writes — never sees a partial file, which
+/// would read as an empty snapshot and report the digest as having collected
+/// nothing.
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes).with_context(|| format!("{} cannot be written", path.display()))
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(format!(".tmp-{}", std::process::id()));
+    let beside = PathBuf::from(beside);
+    let written = (|| -> std::io::Result<()> {
+        std::fs::write(&beside, bytes)?;
+        if let Ok(old) = std::fs::metadata(path) {
+            std::fs::set_permissions(&beside, old.permissions())?;
+        }
+        std::fs::rename(&beside, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written.with_context(|| format!("{} cannot be written", path.display()))
 }
 
 fn cursor(dir: &Path) -> Option<Cursor> {
