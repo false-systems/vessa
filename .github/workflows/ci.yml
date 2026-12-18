@@ -30,10 +30,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # false-protocol is a private repository, so cargo's fetch of it must
-      # authenticate and anonymous git-over-HTTPS cannot. Present the job's
-      # read-only token for the org's URLs; the rewrite is scoped to this
-      # organisation so nothing else changes.
+      # false-protocol is fetched over git; authenticating the fetch avoids
+      # GitHub's anonymous git-over-HTTPS rate limit. The rewrite is scoped
+      # to this organisation so nothing else changes.
       - name: Authenticate git dependency fetches
         env:
           GITHUB_TOKEN: ${{ github.token }}
