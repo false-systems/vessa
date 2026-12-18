@@ -30,6 +30,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # false-protocol is a private repository, so cargo's fetch of it must
+      # authenticate and anonymous git-over-HTTPS cannot. Present the job's
+      # read-only token for the org's URLs; the rewrite is scoped to this
+      # organisation so nothing else changes.
+      - name: Authenticate git dependency fetches
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/false-systems/".insteadOf "https://github.com/false-systems/"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
