@@ -416,17 +416,25 @@ fn a_commit_points_to_each_session_of_this_clone_active_since_its_parent() {
 fn a_traced_commit_emits_a_session_traced_occurrence() {
     let world = World::new("occurrence");
     let widget = world.clone("widget");
-    let folder = world.sessions(
-        "sessions",
-        &[(
-            "in-repo.jsonl",
-            claude("in-repo", &widget, &[("10:05:00", "Run the checks.")]),
-        )],
+    // A commit carrying an Agent-Session trailer, then the post-commit hook:
+    // the occurrence is keyed by the commit's own id, and its causation is
+    // left incomplete (a Git SHA is not a causing occurrence).
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Fix the widget.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
     );
-    let (message, out) = world.prepare(&widget, &folder, "Fix the widget.\n", &["message"]);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(message.contains("Agent-Session:"), "{message}");
     let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let path = widget
         .join(".git/false/occurrences")
         .join(format!("claude-in-repo-{head}.json"));
@@ -438,13 +446,87 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
     assert_eq!(occurrence["source"], "vessa");
     assert_eq!(occurrence["type"], "session.traced");
     assert_eq!(occurrence["schema_id"], "sdlc.session.traced");
-    assert_eq!(occurrence["causation_id"], head);
+    assert!(occurrence["causation_id"].is_null(), "{occurrence}");
     assert_eq!(
         occurrence["correlation_keys"],
         serde_json::json!(["in-repo"])
     );
     assert_eq!(occurrence["data"]["agent"], "claude");
     assert_eq!(occurrence["data"]["session"], "in-repo");
+    assert_eq!(occurrence["data"]["commit"], head);
+}
+
+#[test]
+fn prepare_commit_msg_emits_nothing_so_a_rejected_commit_leaves_no_trace() {
+    let world = World::new("prepare-no-emit");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "in-repo.jsonl",
+            claude("in-repo", &widget, &[("10:05:00", "Run the checks.")]),
+        )],
+    );
+    let (message, out) = world.prepare(&widget, &folder, "Fix the widget.\n", &["message"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(message.contains("Agent-Session:"), "{message}");
+    // The occurrence is emitted by post-commit once the commit exists; a
+    // prepare — which a rejecting commit-msg hook still runs — writes nothing.
+    let occurrences = widget.join(".git/false/occurrences");
+    assert!(
+        !occurrences.exists(),
+        "{occurrences:?} should not exist before the commit"
+    );
+}
+
+#[test]
+fn two_sibling_commits_of_one_session_get_distinct_events() {
+    let world = World::new("siblings");
+    let widget = world.clone("widget");
+    let parent = world.git(&widget, &["rev-parse", "HEAD"]);
+    // Two sibling commits: each made from the same parent, one after a reset,
+    // both carrying the same session. Their events must not collide.
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "First.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let first = world.git(&widget, &["rev-parse", "HEAD"]);
+    world.vessa(&widget, &["hook", "post-commit"]);
+    let first_event = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{first}.json"));
+    assert!(first_event.exists(), "{first_event:?}");
+
+    world.git(&widget, &["reset", "-q", "--hard", &parent]);
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Second.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let second = world.git(&widget, &["rev-parse", "HEAD"]);
+    world.vessa(&widget, &["hook", "post-commit"]);
+    let second_event = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{second}.json"));
+    assert!(second_event.exists(), "{second_event:?}");
+    assert_ne!(first, second);
 }
 
 #[test]
@@ -908,16 +990,25 @@ fn the_installed_hook_points_each_commit_and_a_replay_keeps_its_own() {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     ));
     let hook = common.join("hooks/prepare-commit-msg");
+    let post = common.join("hooks/post-commit");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("installed: {}\n", hook.display())
+        format!(
+            "installed: {}\ninstalled: {}\n",
+            hook.display(),
+            post.display()
+        )
     );
     // Every worktree of the clone has it.
     let out = world.vessa(&side, &["hook", "install"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("unchanged: {}\n", hook.display())
+        format!(
+            "unchanged: {}\nunchanged: {}\n",
+            hook.display(),
+            post.display()
+        )
     );
     let bin = Path::new(env!("CARGO_BIN_EXE_vessa")).parent().unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());

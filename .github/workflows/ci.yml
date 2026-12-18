@@ -30,15 +30,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # false-protocol is fetched over git; authenticating the fetch avoids
-      # GitHub's anonymous git-over-HTTPS rate limit. The rewrite is scoped
-      # to this organisation so nothing else changes.
-      - name: Authenticate git dependency fetches
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/false-systems/".insteadOf "https://github.com/false-systems/"
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

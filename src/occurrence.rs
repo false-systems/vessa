@@ -14,22 +14,19 @@
 use false_protocol::occurrence::{Chain, Occurrence, Outcome, Severity};
 use false_protocol::semantic::{Product, Relation};
 
-/// Build the `session.traced` occurrence for one pointer the hook adds.
+/// Build the `session.traced` occurrence for one commit traced to a session.
 ///
-/// The parent commit is the causation (the trace's commit does not exist yet
-/// while the hook runs); the session id is the correlation key; the id is the
-/// agent, session and parent together, so two commits tracing one session do
-/// not collide.
+/// `commit` is the commit's own id; the session id is the correlation key.
+/// The causation is left incomplete: the trace's cause is the check that
+/// proved the work, named when that occurrence exists, never a bare Git SHA
+/// (§6).
 pub(crate) fn session_traced(
     agent: &str,
     session: &str,
-    head: Option<&str>,
+    commit: &str,
 ) -> Result<Occurrence, String> {
-    let id = match head {
-        Some(head) => format!("{agent}-{session}-{head}"),
-        None => format!("{agent}-{session}"),
-    };
-    let mut builder = Occurrence::new(product().as_str(), "session.traced")
+    let id = format!("{agent}-{session}-{commit}");
+    Occurrence::new(product().as_str(), "session.traced")
         .with_id(&id)
         .with_timestamp(false_protocol::occurrence::timestamp_now())
         .with_schema("sdlc.session.traced", "1")
@@ -39,12 +36,10 @@ pub(crate) fn session_traced(
         .with_data(serde_json::json!({
             "agent": agent,
             "session": session,
-            "commit": head,
-        }));
-    if let Some(head) = head {
-        builder = builder.with_causation(head);
-    }
-    builder.build().map_err(|error| error.to_string())
+            "commit": commit,
+        }))
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 /// vessa's own name in the protocol. It names itself; the protocol owns the
@@ -84,21 +79,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_its_agent_session_and_parent() {
-        let occurrence = session_traced("claude", "sess-1", Some("deadbeef")).unwrap();
+    fn names_its_agent_session_and_commit() {
+        let occurrence = session_traced("claude", "sess-1", "deadbeef").unwrap();
         assert_eq!(occurrence.source, "vessa");
         assert_eq!(occurrence.occurrence_type.as_str(), "session.traced");
         assert_eq!(occurrence.id, "claude-sess-1-deadbeef");
-        assert_eq!(occurrence.causation_id.as_deref(), Some("deadbeef"));
+        assert_eq!(occurrence.causation_id, None);
         assert_eq!(occurrence.correlation_keys, vec!["sess-1"]);
         assert_eq!(occurrence.schema_id, "sdlc.session.traced");
-    }
-
-    #[test]
-    fn without_a_parent_it_has_no_causation() {
-        let occurrence = session_traced("claude", "sess-1", None).unwrap();
-        assert_eq!(occurrence.id, "claude-sess-1");
-        assert_eq!(occurrence.causation_id, None);
     }
 
     /// One occurrence of the chain the spec names end-to-end: a work item, a
