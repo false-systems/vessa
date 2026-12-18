@@ -169,9 +169,9 @@ pub fn prepare_commit_msg(file: &Path, source: Option<&str>, paths: Vec<PathBuf>
     // commit, and a failed write only says so.
     for (agent, id) in &found.sessions {
         let occurrence = crate::occurrence::session_traced(agent, id, found.head.as_deref());
-        if let Err(error) = occurrence
-            .and_then(|occurrence| false_protocol::occurrence::save(&found.occurrences, &occurrence))
-        {
+        if let Err(error) = occurrence.and_then(|occurrence| {
+            false_protocol::occurrence::save(&found.occurrences, &occurrence)
+        }) {
             eprintln!(
                 "vessa: occurrence write failed: {}",
                 shown(&format!("{error:#}"))
