@@ -165,6 +165,19 @@ pub fn prepare_commit_msg(file: &Path, source: Option<&str>, paths: Vec<PathBuf>
             shown(&file.display().to_string())
         ),
     }
+    // Emit one occurrence per pointer added. Best-effort: it never stops a
+    // commit, and a failed write only says so.
+    for (agent, id) in &found.sessions {
+        let occurrence = crate::occurrence::session_traced(agent, id, found.head.as_deref());
+        if let Err(error) = occurrence
+            .and_then(|occurrence| crate::occurrence::write(&found.occurrences, &occurrence))
+        {
+            eprintln!(
+                "vessa: occurrence write failed: {}",
+                shown(&format!("{error:#}"))
+            );
+        }
+    }
     0
 }
 
@@ -212,6 +225,12 @@ struct Found {
     /// How many trailers it gains.
     added: usize,
     notes: Vec<String>,
+    /// The agent and session id of each pointer added, for the occurrence.
+    sessions: Vec<(String, String)>,
+    /// The commit's parent: the occurrence's causation when known.
+    head: Option<String>,
+    /// Where the occurrences go, under the git dir.
+    occurrences: std::path::PathBuf,
 }
 
 /// `message` with an `Agent-Session` trailer for each of `values` it does
@@ -295,7 +314,11 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     let mut lines = said.lines();
     let git_dir = PathBuf::from(lines.next().context("not inside a git repository")?);
     let head = lines.next().filter(|_| out.status.success());
-    let mut found = Found::default();
+    let mut found = Found {
+        head: head.map(str::to_owned),
+        occurrences: git_dir.join("vessa/occurrences"),
+        ..Default::default()
+    };
     // `git commit -m ""`, or an empty file to -F: git aborts a commit whose
     // message holds no words, and a pointer would keep it from doing so.
     let words = message
@@ -501,6 +524,7 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
             many(messages, "message"),
             when(span)
         ));
+        found.sessions.push((agent.clone(), id.clone()));
         named.insert((agent, id));
     }
     if withheld > 0 {

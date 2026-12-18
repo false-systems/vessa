@@ -413,6 +413,41 @@ fn a_commit_points_to_each_session_of_this_clone_active_since_its_parent() {
 }
 
 #[test]
+fn a_traced_commit_emits_a_session_traced_occurrence() {
+    let world = World::new("occurrence");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "in-repo.jsonl",
+            claude("in-repo", &widget, &[("10:05:00", "Run the checks.")]),
+        )],
+    );
+    let (message, out) = world.prepare(&widget, &folder, "Fix the widget.\n", &["message"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(message.contains("Agent-Session:"), "{message}");
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let path = widget
+        .join(".git/vessa/occurrences")
+        .join(format!("claude-in-repo-{head}.json"));
+    let occurrence: Value = serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}")),
+    )
+    .unwrap();
+    assert_eq!(occurrence["id"], format!("claude-in-repo-{head}"));
+    assert_eq!(occurrence["source"], "vessa");
+    assert_eq!(occurrence["type"], "session.traced");
+    assert_eq!(occurrence["schema_id"], "sdlc.session.traced");
+    assert_eq!(occurrence["causation_id"], head);
+    assert_eq!(
+        occurrence["correlation_keys"],
+        serde_json::json!(["in-repo"])
+    );
+    assert_eq!(occurrence["data"]["agent"], "claude");
+    assert_eq!(occurrence["data"]["session"], "in-repo");
+}
+
+#[test]
 fn the_hook_never_stops_a_commit_and_says_why_it_added_nothing() {
     let world = World::new("errors");
     let widget = world.clone("widget");

@@ -5,6 +5,7 @@ mod imported;
 mod line;
 mod metrics;
 mod model;
+mod occurrence;
 mod opencode;
 mod render;
 mod scrub;
