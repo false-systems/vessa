@@ -428,7 +428,7 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
     assert!(message.contains("Agent-Session:"), "{message}");
     let head = world.git(&widget, &["rev-parse", "HEAD"]);
     let path = widget
-        .join(".git/vessa/occurrences")
+        .join(".git/false/occurrences")
         .join(format!("claude-in-repo-{head}.json"));
     let occurrence: Value = serde_json::from_slice(
         &std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}")),

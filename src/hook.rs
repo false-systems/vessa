@@ -170,7 +170,7 @@ pub fn prepare_commit_msg(file: &Path, source: Option<&str>, paths: Vec<PathBuf>
     for (agent, id) in &found.sessions {
         let occurrence = crate::occurrence::session_traced(agent, id, found.head.as_deref());
         if let Err(error) = occurrence
-            .and_then(|occurrence| crate::occurrence::write(&found.occurrences, &occurrence))
+            .and_then(|occurrence| false_protocol::occurrence::save(&found.occurrences, &occurrence))
         {
             eprintln!(
                 "vessa: occurrence write failed: {}",
@@ -316,7 +316,7 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     let head = lines.next().filter(|_| out.status.success());
     let mut found = Found {
         head: head.map(str::to_owned),
-        occurrences: git_dir.join("vessa/occurrences"),
+        occurrences: git_dir.join("false/occurrences"),
         ..Default::default()
     };
     // `git commit -m ""`, or an empty file to -F: git aborts a commit whose
