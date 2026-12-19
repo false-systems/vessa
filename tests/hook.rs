@@ -457,6 +457,46 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
 }
 
 #[test]
+fn post_commit_skips_invalid_pointers_but_keeps_valid_ones() {
+    let world = World::new("post-ids");
+    let widget = world.clone("widget");
+    world.git(&widget, &[
+        "commit", "-q", "--allow-empty", "-m", "A replay.", "-m",
+        "Agent-Session: .invalid one\nAgent-Session: claude .invalid\nAgent-Session: claude valid",
+    ]);
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0));
+    let dir = widget.join(".git/false/occurrences");
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    assert!(dir.join(format!("claude-valid-{head}.json")).is_file());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    assert!(stderr(&out).contains("invalid"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains(".invalid"));
+}
+
+#[cfg(unix)]
+#[test]
+fn post_commit_stops_waiting_for_a_stalled_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("post-timeout");
+    let widget = world.clone("widget");
+    let git = world.root.join("git");
+    std::fs::write(&git, "#!/bin/sh\nexec /bin/sleep 6\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("PATH", &world.root)
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(stderr(&out).contains("did not answer"), "{}", stderr(&out));
+    assert!(!widget.join(".git/false/occurrences").exists());
+}
+
+#[test]
 fn prepare_commit_msg_emits_nothing_so_a_rejected_commit_leaves_no_trace() {
     let world = World::new("prepare-no-emit");
     let widget = world.clone("widget");

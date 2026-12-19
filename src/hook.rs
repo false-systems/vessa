@@ -32,7 +32,7 @@ pub const KEY: &str = "Agent-Session";
 /// parent to start from: a day.
 const RECENT: i64 = 24 * 3600;
 
-/// How long the hook may read sessions before it gives up and adds nothing.
+/// How long each hook may wait for its reads before it gives up.
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// The line by which a later install recognises the hooks it wrote.
@@ -213,15 +213,39 @@ pub fn prepare_commit_msg(file: &Path, source: Option<&str>, paths: Vec<PathBuf>
 /// carries, keyed by the commit's own id. Best-effort: a failed read or write
 /// only says so, and the commit has already happened.
 pub fn post_commit() -> Result<i32> {
-    let head = team::run(&["rev-parse", "--verify", "HEAD"])?;
-    let head = head.trim().to_owned();
-    let git_dir = team::run(&["rev-parse", "--absolute-git-dir"])?;
-    let occurrences = PathBuf::from(git_dir.trim()).join("false/occurrences");
-    for value in trailers_of(&[&head])? {
-        let Some((agent, session)) = session_of(&value) else {
-            continue;
-        };
-        let occurrence = crate::occurrence::session_traced(&agent, &session, &head);
+    let deadline = Instant::now() + BUDGET;
+    let git = |args: &[&str]| -> Result<String> {
+        let mut command = std::process::Command::new("git");
+        command.args(args).env("LC_ALL", "C");
+        let left = deadline.saturating_duration_since(Instant::now());
+        let out = crate::digest::output_within(command, left).map_err(anyhow::Error::msg)?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args[0],
+                shown(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    // Read the ID and trailers from the same commit, in one Git invocation.
+    let format = format!("--format=%H%n%(trailers:key={KEY},valueonly,unfold)");
+    let message = git(&["show", "-s", &format, "HEAD", "--"])?;
+    let mut lines = message.lines();
+    let head = lines.next().context("git named no commit")?;
+    let mut sessions = lines.filter_map(session_of).peekable();
+    if sessions.peek().is_none() {
+        return Ok(0);
+    }
+    let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
+    let occurrences =
+        PathBuf::from(git_dir.trim_end_matches(['\n', '\r'])).join("false/occurrences");
+    for (agent, session) in sessions {
+        if Instant::now() >= deadline {
+            eprintln!("vessa: post-commit timed out; some occurrences were not written");
+            break;
+        }
+        let occurrence = crate::occurrence::session_traced(&agent, &session, head);
         if let Err(error) = occurrence
             .and_then(|occurrence| false_protocol::occurrence::save(&occurrences, &occurrence))
         {

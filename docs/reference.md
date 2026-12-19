@@ -1146,7 +1146,12 @@ says why in one line on stderr, and exits 0. It gives up after 3 seconds
 and says so. It writes the message beside the file git gave it, then
 renames it over that file, so a write that fails leaves the message as it
 was. The hook script ends in `|| true`, so a commit goes on even where
-`vessa` is not on `PATH`. It uses no network.
+`vessa` is not on `PATH`. Neither hook uses the network.
+
+The post-commit hook gives Git three seconds in total to read the commit
+and locate its git directory. It skips trailers whose agent or session ID
+is not safe to store and reports the omission without printing the ID.
+If time runs out it stops starting new writes; the commit is already made.
 
 How long it takes depends on how many session files were written since the
 parent. On one machine with about 1,100 transcripts, it took 0.1 seconds with 13

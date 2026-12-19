@@ -25,6 +25,20 @@ pub(crate) fn session_traced(
     session: &str,
     commit: &str,
 ) -> Result<Occurrence, String> {
+    // The store uses the occurrence id as a filename. Replayed trailers
+    // need the same privacy check as new pointers, for both fields.
+    for field in [agent, session] {
+        if field.is_empty()
+            || field.contains([':', '/', '\\'])
+            || field.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !crate::team::plain_id(field)
+        {
+            return Err("invalid agent or session id in Agent-Session trailer".into());
+        }
+    }
+    if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid commit id".into());
+    }
     let id = format!("{agent}-{session}-{commit}");
     Occurrence::new(product().as_str(), "session.traced")
         .with_id(&id)
@@ -92,6 +106,14 @@ pub(crate) fn stack(key: &str, trace_id: &str, occurrences: &[Occurrence]) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_requires_plain_agent_and_session_ids() {
+        for id in ["", "two words", "a/b", r"a\b", "a:b", ".hidden"] {
+            assert!(session_traced(id, "sess", "deadbeef").is_err(), "{id}");
+            assert!(session_traced("claude", id, "deadbeef").is_err(), "{id}");
+        }
+    }
 
     #[test]
     fn names_its_agent_session_and_commit() {
