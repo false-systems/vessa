@@ -31,19 +31,44 @@ fn value(output: Output) -> Value {
 }
 
 #[test]
-fn native_usage_is_not_double_counted() {
-    let v = value(cli(&["receipt", "--input", "examples/claude.jsonl"]));
-    // Real Claude transcripts never name a provider; the source does.
-    assert_eq!(v["entries"][0]["provider"], "anthropic");
-    assert_eq!(v["entries"][0]["input_tokens"], 1200);
-
-    let v = value(cli(&["receipt", "--input", "examples/codex.jsonl"]));
-    assert_eq!(v["entries"][0]["input_tokens"], 800);
-    assert_eq!(v["entries"][0]["cache_read_tokens"], 700);
-    assert_eq!(v["entries"][0]["output_tokens"], 200);
-
-    let v = value(cli(&["receipt", "--input", "examples/pi.jsonl"]));
-    assert_eq!(v["entries"][0]["input_tokens"], 220);
+fn sessions_export_activity_without_accounting_or_messages() {
+    for name in ["claude", "pi", "codex"] {
+        let v = value(cli(&[
+            "sessions",
+            "--input",
+            &format!("examples/{name}.jsonl"),
+            "--json",
+        ]));
+        assert_eq!(v["schema"], "vessa-sessions.v1");
+        assert!(!v["sessions"].as_array().unwrap().is_empty());
+        for key in [
+            "usage",
+            "entries",
+            "input_tokens",
+            "output_tokens",
+            "messages",
+            "work",
+        ] {
+            assert!(v["sessions"][0].get(key).is_none(), "{key}");
+        }
+    }
+}
+#[test]
+fn unknown_pi_versions_are_partial() {
+    for version in [serde_json::json!(4), Value::Null] {
+        let path = temp("pi-version.jsonl");
+        let mut header = serde_json::json!({"type":"session","id":"p","cwd":"/demo"});
+        if !version.is_null() {
+            header["version"] = version;
+        }
+        std::fs::write(&path, header.to_string()).unwrap();
+        let out = cli(&["sessions", "--input", path.to_str().unwrap(), "--json"]);
+        assert_eq!(out.status.code(), Some(4));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report["sessions"][0]["limitations"]
+            .to_string()
+            .contains("unsupported pi session version"));
+    }
 }
 
 #[test]
@@ -53,11 +78,10 @@ fn invalid_utf8_records_preserve_valid_transcript_evidence() {
     bytes.extend_from_slice(include_bytes!("../examples/pi.jsonl"));
     bytes.extend_from_slice(b"\n{\"broken\":\"\xff\"}\n");
     std::fs::write(&path, bytes).unwrap();
-    let output = cli(&["usage", "--input", path.to_str().unwrap(), "--json"]);
+    let output = cli(&["sessions", "--input", path.to_str().unwrap(), "--json"]);
     assert_eq!(output.status.code(), Some(4));
     let v: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(v["sessions"][0]["usage"].as_array().unwrap().len(), 2);
     assert_eq!(v["sessions"][0]["limitations"].as_array().unwrap().len(), 2);
     let headers = value(cli(&[
         "sessions",
@@ -90,338 +114,14 @@ fn malformed_data_is_partial_not_empty_success() {
         format!("{}\n{{broken\n", include_str!("../examples/pi.jsonl")),
     )
     .unwrap();
-    let output = cli(&["usage", "--input", path.to_str().unwrap(), "--json"]);
+    let output = cli(&["sessions", "--input", path.to_str().unwrap(), "--json"]);
     assert_eq!(output.status.code(), Some(4));
     let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["sessions"][0]["usage"].as_array().unwrap().len(), 2);
     assert!(v["sessions"][0]["limitations"][0]
         .as_str()
         .unwrap()
         .contains("malformed"));
     std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn html_is_private_escaped_and_evidence_links_resolve() {
-    let path = temp("report.html");
-    let input = temp("escaped.jsonl");
-    std::fs::write(
-        &input,
-        include_str!("../examples/claude.jsonl")
-            .replace("demo-model", "<script>untrusted</script>"),
-    )
-    .unwrap();
-    let args = [
-        "report",
-        "--input",
-        input.to_str().unwrap(),
-        "--input",
-        "examples/codex.jsonl",
-        "--output",
-        path.to_str().unwrap(),
-    ];
-    let output = cli(&args);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let html = std::fs::read_to_string(&path).unwrap();
-    assert!(!html.contains("<script>"));
-    assert!(html.contains("&lt;script&gt;"));
-    assert!(!html.contains("I already told you"));
-    assert!(!html.contains("pattern candidates"));
-    for part in html.split("href=\"#").skip(1) {
-        let target = part.split('"').next().unwrap();
-        assert!(
-            html.contains(&format!("id=\"{target}\"")),
-            "broken link: {target}"
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-    assert!(!cli(&args).status.success());
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_file(input).unwrap();
-}
-
-#[test]
-fn report_explains_usage_and_command_evidence() {
-    let path = temp("usage.html");
-    let output = cli(&[
-        "report",
-        "--input",
-        "examples/codex.jsonl",
-        "--input",
-        "examples/pi.jsonl",
-        "--output",
-        path.to_str().unwrap(),
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let html = std::fs::read_to_string(&path).unwrap();
-
-    assert!(html.contains("<strong>4</strong> usage records"));
-    assert!(html.contains("Command 1 ·"));
-    assert!(html.contains("Uncached input</th>"));
-    assert!(html.contains("Cached input read</th>"));
-    assert!(html.contains("Savings are not measured here."));
-    assert!(html.contains("Do not trim safety instructions or skip checks to save tokens."));
-    assert!(!html.contains("Please run the existing local checks"));
-    // Vessa describes itself, naming no other tool, in what it renders. The
-    // file of linked session records it reads is named by its schema alone.
-    let help = [
-        &["--help"][..],
-        &["report", "--help"],
-        &["receipt", "--help"],
-    ]
-    .iter()
-    .map(|args| String::from_utf8(cli(args).stdout).unwrap())
-    .collect::<String>();
-    // Given such a file, with a linked, an unmatched and an unreadable
-    // session, the report and what is said on stderr still name no tool.
-    let receipt = value(cli(&["receipt", "--input", "examples/pi.jsonl"]));
-    let export = temp("linked-records.json");
-    let wrappers = serde_json::json!({"schema":"ohjaa-sessions.v1","sessions":[{"id":"oh-fixture","agent":"pi","usage":[receipt]},{"id":"oh-unmatched","agent":"pi","usage":[]}],"unreadable":["oh-gone"]});
-    std::fs::write(&export, serde_json::to_vec(&wrappers).unwrap()).unwrap();
-    let linked = temp("linked.html");
-    let out = cli(&[
-        "report",
-        "--input",
-        "examples/pi.jsonl",
-        "--input",
-        export.to_str().unwrap(),
-        "--output",
-        linked.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(4));
-    let linked_html = std::fs::read_to_string(&linked).unwrap();
-    assert!(
-        linked_html.contains("linked session record oh-unmatched names no session that was read")
-    );
-    assert!(linked_html.contains("the linked records file says it could not read session"));
-    assert!(linked_html.contains("Explicitly linked session records"));
-    let said = String::from_utf8(out.stderr).unwrap();
-    let messages = cli(&["messages", "--input", export.to_str().unwrap()]);
-    let said_messages = String::from_utf8(messages.stderr).unwrap();
-    assert!(said_messages.contains("a file of linked session records holds no messages"));
-    for (what, text) in [
-        ("report", &html),
-        ("help", &help),
-        ("linked report", &linked_html),
-        ("stderr", &said),
-        ("messages stderr", &said_messages),
-    ] {
-        let text = text.to_lowercase().replace("ohjaa-sessions.v1", "");
-        for name in ["ohjaa", "toimija", "sykli", "wrapper"] {
-            assert!(!text.contains(name), "{what} names {name}: {text}");
-        }
-    }
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_file(linked).unwrap();
-    std::fs::remove_file(export).unwrap();
-}
-
-#[test]
-fn usage_export_has_no_conversation_payload() {
-    let v = value(cli(&[
-        "usage",
-        "--input",
-        "examples/claude.jsonl",
-        "--json",
-    ]));
-    assert_eq!(v["schema"], "vessa-usage.v2");
-    assert_eq!(v["sessions"][0]["totals"][0]["input_tokens"], 1200);
-
-    assert!(v["sessions"][0].get("messages").is_none());
-    assert!(!v.to_string().contains("I already told you"));
-    assert!(!cli(&["patterns"]).status.success());
-}
-
-#[test]
-fn forked_pi_history_is_not_new_usage() {
-    let path = temp("fork.jsonl");
-    let original = include_str!("../examples/pi.jsonl");
-    let fork = original.replacen(
-        "\"id\":\"pi-demo\"",
-        "\"id\":\"pi-child\",\"parentSession\":\"pi-demo\"",
-        1,
-    );
-    std::fs::write(&path, fork).unwrap();
-    let output = cli(&[
-        "usage",
-        "--input",
-        "examples/pi.jsonl",
-        "--input",
-        path.to_str().unwrap(),
-        "--json",
-    ]);
-    assert_eq!(output.status.code(), Some(4));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        v["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["usage"].as_array().unwrap().len())
-            .sum::<usize>(),
-        2
-    );
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn missing_counts_stay_unknown() {
-    let path = temp("missing.jsonl");
-    std::fs::write(
-        &path,
-        include_str!("../examples/pi.jsonl").replace("\"cacheRead\":400,", ""),
-    )
-    .unwrap();
-    let v = value(cli(&["receipt", "--input", path.to_str().unwrap()]));
-    assert!(v["entries"][0]["cache_read_tokens"].is_null());
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn child_counters_exclude_inherited_context() {
-    let path = temp("child.jsonl");
-    let records = [
-        serde_json::json!({"type":"session_meta","payload":{"id":"child","timestamp":"2026-09-30T12:00:00Z","source":{"subagent":"review"},"model_provider":"openai"}}),
-        serde_json::json!({"type":"turn_context","payload":{"model":"test"}}),
-        serde_json::json!({"timestamp":"2026-09-30T12:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":100},"last_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":10}}}}),
-    ];
-    std::fs::write(
-        &path,
-        records
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
-    let v = value(cli(&["receipt", "--input", path.to_str().unwrap()]));
-    assert_eq!(v["entries"][0]["input_tokens"], 60);
-    assert_eq!(v["entries"][0]["output_tokens"], 10);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn unrelated_pi_sessions_can_reuse_short_message_ids() {
-    let path = temp("independent.jsonl");
-    std::fs::write(
-        &path,
-        include_str!("../examples/pi.jsonl").replacen("pi-demo", "pi-independent", 1),
-    )
-    .unwrap();
-    let v = value(cli(&[
-        "usage",
-        "--by-agent",
-        "--input",
-        "examples/pi.jsonl",
-        "--input",
-        path.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["pi"][0]["input_tokens"], 440);
-
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn ohjaa_links_require_explicit_identity_and_agent_totals_stay_deduplicated() {
-    let receipt = value(cli(&["receipt", "--input", "examples/pi.jsonl"]));
-    let path = temp("ohjaa.json");
-    let export = serde_json::json!({"schema":"ohjaa-sessions.v1","sessions":[{"id":"oh-fixture","agent":"pi","intent":"verify a parser","usage":[receipt]}],"unreadable":[]});
-    std::fs::write(&path, serde_json::to_vec(&export).unwrap()).unwrap();
-    let v = value(cli(&[
-        "sessions",
-        "--input",
-        "examples/pi.jsonl",
-        "--input",
-        path.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["sessions"][0]["ohjaa"][0]["id"], "oh-fixture");
-    let v = value(cli(&[
-        "usage",
-        "--by-agent",
-        "--input",
-        "examples/pi.jsonl",
-        "--input",
-        "examples/pi.jsonl",
-        "--json",
-    ]));
-    assert_eq!(v["pi"][0]["input_tokens"], 220);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn calendar_statistics_use_usage_time_utc_and_preserve_unknowns() {
-    let p = temp("calendar.jsonl");
-    let records = [
-        serde_json::json!({"type":"session","version":3,"id":"calendar"}),
-        serde_json::json!({"type":"message","id":"one","timestamp":"2026-01-01T00:30:00+02:00","message":{"role":"assistant","provider":"test","model":"model","usage":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"cost":{"total":1.25}}}}),
-        serde_json::json!({"type":"message","id":"two","timestamp":"2026-01-01T01:00:00Z","message":{"role":"assistant","provider":"test","model":"model","usage":{"input":20,"output":3,"cacheRead":0,"cacheWrite":0}}}),
-        serde_json::json!({"type":"message","id":"three","message":{"role":"assistant","provider":"test","model":"model","usage":{"input":30,"output":4,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.5}}}}),
-    ];
-    std::fs::write(
-        &p,
-        records
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
-    let v = value(cli(&[
-        "stats",
-        "--period",
-        "month",
-        "--input",
-        p.to_str().unwrap(),
-        "--input",
-        p.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["buckets"][0]["period"], "2025-12");
-
-    assert_eq!(v["buckets"][1]["period"], "2026-01");
-    assert_eq!(v["buckets"][1]["records"], 1);
-    assert_eq!(v["buckets"][0]["entries"][0]["input_tokens"], 10);
-    assert_eq!(v["buckets"][2]["entries"][0]["input_tokens"], 30);
-
-    assert_eq!(v["buckets"][2]["period"], "undated");
-    let v = value(cli(&[
-        "stats",
-        "--period",
-        "week",
-        "--input",
-        p.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["buckets"][0]["period"], "2026-W01");
-    assert_eq!(v["buckets"][0]["entries"][0]["input_tokens"], 30);
-    let v = value(cli(&[
-        "stats",
-        "--period",
-        "year",
-        "--input",
-        p.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["buckets"][0]["period"], "2025");
-    assert_eq!(v["buckets"][1]["period"], "2026");
-    std::fs::remove_file(p).unwrap();
 }
 
 #[test]
@@ -437,121 +137,10 @@ fn version_says_which_vessa_this_is() {
 }
 
 #[test]
-fn live_status_requires_identity_and_watch_is_bounded_when_requested() {
-    assert!(!cli(&["status"]).status.success());
-    let v = value(cli(&["status", "--input", "examples/pi.jsonl", "--json"]));
-    assert_eq!(v["session_id"], "pi-demo");
-
-    let out = cli(&[
-        "status",
-        "--input",
-        "examples/pi.jsonl",
-        "--watch",
-        "1",
-        "--samples",
-        "2",
-    ]);
-    assert!(out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout)
-            .matches("last recorded")
-            .count(),
-        2
-    );
-    assert!(
-        !cli(&["receipt", "--input", "examples/pi.jsonl", "--watch", "1"])
-            .status
-            .success()
-    );
-}
-
-#[test]
-fn native_claude_status_shows_tokens_and_sanitizes_terminal_text() {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vessa"))
-        .arg("claude-statusline")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let payload = serde_json::json!({"session_id":"demo","model":{"display_name":"Model\u{1b}[31m"},"cost":{"total_cost_usd":4.451911},"context_window":{"current_usage":{"input_tokens":120,"output_tokens":35,"cache_read_input_tokens":400,"cache_creation_input_tokens":null}},"rate_limits":{"five_hour":{"used_percentage":88}}});
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-
-    assert!(text
-        .contains("Last API call: input 120 · output 35 · cache read 400 · cache write unknown"));
-    assert!(!text.contains('\u{1b}'));
-    assert!(!text.contains("88") && !text.contains("limit"));
-}
-
-/// `vessa claude-statusline` given `input` on stdin.
-fn statusline(input: Vec<u8>) -> Output {
-    use std::io::Write;
-    use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vessa"))
-        .arg("claude-statusline")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    // It may stop reading early, as it does past 1 MiB.
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let out = child.wait_with_output().unwrap();
-    writer.join().unwrap();
-    out
-}
-
-#[test]
-fn claude_statusline_always_prints_and_says_unknown_for_what_it_cannot_read() {
-    let realistic = serde_json::json!({"hook_event_name":"Status","session_id":"0a1b2c3d-demo","transcript_path":"/demo/t.jsonl","cwd":"/demo/widget","model":{"id":"demo-model-id","display_name":"Demo"},"workspace":{"current_dir":"/demo/widget","project_dir":"/demo/widget"},"version":"2.0.0","output_style":{"name":"default"},"cost":{"total_cost_usd":0.01234,"total_duration_ms":45000,"total_api_duration_ms":2300,"total_lines_added":156,"total_lines_removed":23},"context_window":{"current_usage":{"input_tokens":8500,"output_tokens":1200,"cache_creation_input_tokens":5000,"cache_read_input_tokens":2000}}});
-    let out = statusline(realistic.to_string().into_bytes());
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "Demo · 0a1b2c3d-demo\nLast API call: input 8500 · output 1200 · cache read 2000 · cache write 5000\n");
-
-    // Each field it cannot read is unknown, and the others still show.
-    let broken = serde_json::json!({"session_id":"demo\u{7}\u{1b}]0;title","model":{"display_name":17,"id":"id\u{1b}[2J"},"cost":{"total_cost_usd":-1.5},"context_window":{"current_usage":{"input_tokens":"8500","output_tokens":-3,"cache_read_input_tokens":2.5,"cache_creation_input_tokens":40}}});
-    let out = statusline(broken.to_string().into_bytes());
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "id[2J · demo]0;title\nLast API call: input unknown · output unknown · cache read unknown · cache write 40\n");
-
-    for input in [
-        br#"{"cost":{"total_cost_usd":"4.45"}}"#.to_vec(),
-        br#"{"session_id":null,"model":null,"cost":7,"context_window":[]}"#.to_vec(),
-        b"[1, 2]".to_vec(),
-        b"null".to_vec(),
-        b"not json".to_vec(),
-        Vec::new(),
-        vec![0xff, 0xfe],
-        vec![b' '; 1_048_577],
-    ] {
-        let out = statusline(input.clone());
-        let label = String::from_utf8_lossy(&input[..input.len().min(40)]).into_owned();
-        assert_eq!(out.status.code(), Some(0), "{label}");
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), "unknown model · unknown session\nLast API call: input unknown · output unknown · cache read unknown · cache write unknown\n", "{label}");
-    }
-}
-
-#[test]
 fn text_for_a_terminal_carries_no_bidi_or_control_characters() {
     // Bidirectional controls reorder what a terminal shows (U+202E, U+2066
     // and their kin) without being control characters to `char`.
     let bidi = ['\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200F}'];
-    let input = serde_json::json!({"session_id":"demo\u{202E}di","model":{"display_name":"De\u{2066}mo\u{2069}\u{200F}"},"cost":{"total_cost_usd":0.5}});
-    let out = statusline(input.to_string().into_bytes());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.starts_with("Demo · demodi\n"), "{text:?}");
     // A message and the place it was said, in the plain form.
     let mut row = claude_user("b1", 0, "Fix the \u{202E}parser\u{202C} now.".into());
     row["cwd"] = "/demo/\u{2066}widget\u{1b}[2J".into();
@@ -574,12 +163,20 @@ fn text_for_a_terminal_carries_no_bidi_or_control_characters() {
             snapshot("demo\u{1b}[31m-b", 2),
         ],
     );
-    for command in ["sessions", "usage", "stats", "status"] {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map(|mut f| {
+            use std::io::Write;
+            writeln!(f, "\n{{").unwrap();
+        })
+        .unwrap();
+    for command in ["sessions"] {
         let out = cli(&[command, "--input", path.to_str().unwrap()]);
         assert_eq!(out.status.code(), Some(4), "{command}");
         let stdout = String::from_utf8(out.stdout).unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(stderr.contains("conflicting usage"), "{command}: {stderr}");
+        assert!(stderr.contains("malformed JSON"), "{stderr}");
         for c in bidi.iter().chain(&['\u{1b}']) {
             assert!(!stdout.contains(*c), "{command}: {c:?} in {stdout:?}");
             assert!(!stderr.contains(*c), "{command}: {c:?} in {stderr:?}");
@@ -598,12 +195,17 @@ fn native_directory_metadata_is_not_misread_as_an_export() {
     )
     .unwrap();
     std::fs::write(dir.join("session.meta.json"), "{\"agentType\":\"worker\"}").unwrap();
-    let v = value(cli(&["stats", "--input", dir.to_str().unwrap(), "--json"]));
+    let v = value(cli(&[
+        "sessions",
+        "--input",
+        dir.to_str().unwrap(),
+        "--json",
+    ]));
     assert!(v["warnings"].as_array().unwrap().is_empty());
 
     assert_eq!(
         cli(&[
-            "usage",
+            "sessions",
             "--input",
             dir.join("session.meta.json").to_str().unwrap()
         ])
@@ -613,163 +215,6 @@ fn native_directory_metadata_is_not_misread_as_an_export() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
-
-#[test]
-fn command_and_change_windows_preserve_totals_unknowns_and_privacy() {
-    let v = value(cli(&["status", "--input", "examples/work.jsonl", "--json"]));
-    assert_eq!(v["entries"][0]["input_tokens"], 700);
-    let insights = &v["insights"];
-    assert_eq!(insights["initial_request"][0]["input_tokens"], 200);
-    assert_eq!(insights["commands"].as_array().unwrap().len(), 2);
-    let first = &insights["commands"][0];
-    assert_eq!(first["entries"][0]["input_tokens"], 300);
-    assert_eq!(first["changes"][0]["entries"][0]["input_tokens"], 300);
-    assert_eq!(first["elapsed_seconds"], 20);
-    assert_eq!(first["failed_tools"], 1);
-
-    assert!(insights["unattributed"].as_array().unwrap().is_empty());
-    let export = value(cli(&["usage", "--input", "examples/work.jsonl", "--json"]));
-    assert!(!export.to_string().contains("PRIVATE"));
-    let html = temp("work.html");
-    assert!(cli(&[
-        "report",
-        "--input",
-        "examples/work.jsonl",
-        "--output",
-        html.to_str().unwrap()
-    ])
-    .status
-    .success());
-    let report = std::fs::read_to_string(&html).unwrap();
-    assert!(report.contains("Command 1") && report.contains("Change 1"));
-
-    assert!(!report.contains("PRIVATE"));
-    std::fs::remove_file(html).unwrap();
-}
-
-#[test]
-fn command_elapsed_time_is_said_in_plain_words() {
-    // The first command has usage; the later two have none, so no end.
-    let out = cli(&["status", "--input", "examples/claude.jsonl"]);
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        text.contains("Command 1 · line 1 · usage records=1 tools=0 recorded changes=0 · elapsed 60s (to its last usage record)\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "Command 2 · line 4 · usage records=0 tools=0 recorded changes=0 · elapsed unknown (no usage was recorded in it)\n"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("unknowns") && !text.contains("observed elapsed"));
-
-    // Each other reason the time is unknown is said, in the same words.
-    let usage = |uuid: &str, at: Option<&str>| {
-        let mut row = serde_json::json!({"type":"assistant","uuid":uuid,"requestId":format!("req_011C{uuid}"),"sessionId":"claude-elapsed","message":{"id":format!("msg_011C{uuid}"),"role":"assistant","model":"demo-model","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
-        if let Some(at) = at {
-            row["timestamp"] = at.into();
-        }
-        row
-    };
-    let command = |uuid: &str, at: Option<&str>| {
-        let mut row = serde_json::json!({"type":"user","uuid":uuid,"sessionId":"claude-elapsed","cwd":"/demo/widget","message":{"role":"user","content":"Go on."}});
-        if let Some(at) = at {
-            row["timestamp"] = at.into();
-        }
-        row
-    };
-    let path = transcript(
-        "elapsed-reasons.jsonl",
-        &[
-            command("c1", None),
-            usage("r1", Some("2026-09-30T09:01:00Z")),
-            command("c2", Some("2026-09-30T09:02:00Z")),
-            usage("r2", None),
-            command("c3", Some("2026-09-30T09:05:00Z")),
-            usage("r3", Some("2026-09-30T09:04:00Z")),
-        ],
-    );
-    let out = cli(&["status", "--input", path.to_str().unwrap()]);
-    let text = String::from_utf8(out.stdout).unwrap();
-    for (n, line, why) in [
-        (1, 1, "the command has no timestamp"),
-        (2, 3, "none of its usage records has a timestamp"),
-        (3, 5, "its last usage record is timestamped before it"),
-    ] {
-        let said = format!(
-            "Command {n} · line {line} · usage records=1 tools=0 recorded changes=0 · elapsed unknown ({why})\n"
-        );
-        assert!(text.contains(&said), "{said}{text}");
-    }
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn native_tool_results_are_not_user_commands_and_unknown_results_are_not_changes() {
-    let input = temp("claude-work.jsonl");
-    let mut rows: Vec<Value> = include_str!("../examples/claude.jsonl")
-        .lines()
-        .take(2)
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    rows[1]["message"]["content"] = serde_json::json!([
-        {"type":"tool_use","id":"edit1","name":"Edit"}
-    ]);
-    rows.push(serde_json::json!({"type":"user","sessionId":"claude-demo","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"edit1","content":"PRIVATE RESULT"}]}}));
-    // Repeated native result must not double-count a change.
-    rows.push(rows[2].clone());
-    std::fs::write(
-        &input,
-        rows.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
-    let v = value(cli(&[
-        "status",
-        "--input",
-        input.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["insights"]["commands"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        v["insights"]["commands"][0]["changes"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    std::fs::remove_file(input).unwrap();
-
-    let input = temp("codex-work.jsonl");
-    let original = include_str!("../examples/codex.jsonl");
-    let call = serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"edit1","name":"apply_patch","input":"PRIVATE PATCH"}});
-    for (output, expected) in [
-        (serde_json::json!({"metadata":{"exit_code":0}}), 1),
-        (serde_json::json!("unrecognized result"), 0),
-    ] {
-        let result = serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"edit1","output":output.to_string()}});
-        std::fs::write(&input, format!("{original}\n{call}\n{result}\n")).unwrap();
-        let v = value(cli(&[
-            "status",
-            "--input",
-            input.to_str().unwrap(),
-            "--json",
-        ]));
-        assert_eq!(
-            v["insights"]["commands"][0]["changes"]
-                .as_array()
-                .unwrap()
-                .len(),
-            expected
-        );
-        assert_eq!(v["entries"][0]["input_tokens"], 800);
-    }
-    std::fs::remove_file(input).unwrap();
-}
-
 fn write_lines(path: &PathBuf, rows: &[Value]) {
     std::fs::write(
         path,
@@ -779,258 +224,6 @@ fn write_lines(path: &PathBuf, rows: &[Value]) {
             .join("\n"),
     )
     .unwrap();
-}
-
-#[test]
-fn claude_subagent_snapshots_keep_the_final_output_count() {
-    // Claude Code writes one line per content block. In subagent transcripts
-    // the output count grows across the lines of one request (3, 3, 644).
-    let output = cli(&[
-        "usage",
-        "--input",
-        "examples/claude-subagent.jsonl",
-        "--json",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let session = &v["sessions"][0];
-    assert_eq!(session["id"], "claude-demo/subagent-demo");
-    assert_eq!(session["totals"][0]["output_tokens"], 644 + 731);
-    assert_eq!(session["totals"][0]["input_tokens"], 6);
-    assert_eq!(session["totals"][0]["cache_read_tokens"], 2500);
-    assert_eq!(session["totals"][0]["cache_write_tokens"], 80);
-    // One record per request, pointing at the line that carries its count.
-    let usage = session["usage"].as_array().unwrap();
-    assert_eq!(usage.len(), 2);
-    assert_eq!(usage[0]["line"], 4);
-    assert_eq!(usage[1]["line"], 7);
-    assert!(session["limitations"].as_array().unwrap().is_empty());
-
-    // A copy holding only an earlier, smaller snapshot is not a conflict.
-    let copy = temp("subagent-copy.jsonl");
-    std::fs::write(
-        &copy,
-        include_str!("../examples/claude-subagent.jsonl")
-            .lines()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
-    let v = value(cli(&[
-        "usage",
-        "--input",
-        "examples/claude-subagent.jsonl",
-        "--input",
-        copy.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["sessions"][0]["totals"][0]["output_tokens"], 1375);
-    std::fs::remove_file(copy).unwrap();
-}
-
-#[test]
-fn disagreeing_claude_snapshots_are_flagged_not_merged() {
-    // Same request, but the inputs differ: that is a true conflict, not growth.
-    let path = temp("conflict.jsonl");
-    let mut rows: Vec<Value> = include_str!("../examples/claude-subagent.jsonl")
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    rows[3]["message"]["usage"]["cache_read_input_tokens"] = 901.into();
-    write_lines(&path, &rows);
-    let output = cli(&["usage", "--input", path.to_str().unwrap(), "--json"]);
-    assert_eq!(output.status.code(), Some(4));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let session = &v["sessions"][0];
-    assert!(session["limitations"][0]
-        .as_str()
-        .unwrap()
-        .contains("conflicting usage req_011CdemoSub1"));
-    // The first record is retained; the conflicting one is not summed.
-    assert_eq!(session["totals"][0]["output_tokens"], 3 + 731);
-    assert_eq!(session["totals"][0]["cache_read_tokens"], 2500);
-
-    // A shrinking count is not growth either when the inputs also change.
-    rows[3]["message"]["usage"]["cache_read_input_tokens"] = 900.into();
-    rows[2]["message"]["usage"]["input_tokens"] = 5.into();
-    write_lines(&path, &rows);
-    assert_eq!(
-        cli(&["usage", "--input", path.to_str().unwrap()])
-            .status
-            .code(),
-        Some(4)
-    );
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn claude_synthetic_records_are_counted_as_no_usage_not_conflicts() {
-    // Claude Code writes its own `<synthetic>` assistant message, with zero
-    // usage, for an API error or a refusal. One may carry the request id of
-    // the real request it replaces; another has an id of its own.
-    let mut rows: Vec<Value> = include_str!("../examples/claude.jsonl")
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    let synthetic = |uuid: &str, request: Option<&str>, message: &str| {
-        let mut row = serde_json::json!({"type":"assistant","uuid":uuid,"sessionId":"claude-demo","timestamp":"2026-09-30T09:01:30Z","isApiErrorMessage":true,"message":{"id":message,"role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"Synthetic API error."}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
-        if let Some(request) = request {
-            row["requestId"] = request.into();
-        }
-        row
-    };
-    rows.insert(
-        3,
-        synthetic(
-            "s1",
-            Some("req_011CdemoRequest1"),
-            "00000000-0000-4000-8000-000000000001",
-        ),
-    );
-    rows.push(synthetic(
-        "s2",
-        None,
-        "00000000-0000-4000-8000-000000000002",
-    ));
-    let path = temp("synthetic.jsonl");
-    write_lines(&path, &rows);
-    // A copy of the session elsewhere holds the same records: counted once.
-    let copy = temp("synthetic-copy.jsonl");
-    write_lines(&copy, &rows);
-    for inputs in [vec![&path], vec![&path, &copy]] {
-        let mut args = vec!["usage", "--json"];
-        for input in &inputs {
-            args.extend(["--input", input.to_str().unwrap()]);
-        }
-        let output = cli(&args);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(0), "{stderr}");
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let session = &v["sessions"][0];
-        assert!(session["limitations"].as_array().unwrap().is_empty());
-        // Known, and no usage: not a record, not a model, not a usage gap.
-        assert_eq!(session["synthetic_records"], 2);
-        assert_eq!(session["usage"].as_array().unwrap().len(), 1);
-        assert_eq!(session["totals"].as_array().unwrap().len(), 1);
-        assert_eq!(session["totals"][0]["model"], "demo-model");
-        assert_eq!(session["totals"][0]["input_tokens"], 1200);
-    }
-    let text = cli(&["sessions", "--input", path.to_str().unwrap()]);
-    assert!(String::from_utf8_lossy(&text.stdout)
-        .contains(" · 1 usage records · 2 synthetic records (no usage) · "));
-    // A session without them says nothing of them in its text line, and 0.
-    let v = value(cli(&[
-        "usage",
-        "--input",
-        "examples/claude.jsonl",
-        "--json",
-    ]));
-    assert_eq!(v["sessions"][0]["synthetic_records"], 0);
-
-    // A session whose only answer was synthetic recorded no usage, and says
-    // so: it is not unknown, as one with no records at all is.
-    let only = temp("synthetic-only.jsonl");
-    write_lines(
-        &only,
-        &[
-            rows[0].clone(),
-            synthetic("s3", None, "00000000-0000-4000-8000-000000000003"),
-        ],
-    );
-    let output = cli(&["usage", "--input", only.to_str().unwrap(), "--json"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["sessions"][0]["synthetic_records"], 1);
-    assert!(v["sessions"][0]["usage"].as_array().unwrap().is_empty());
-    assert!(v["sessions"][0]["limitations"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    write_lines(&only, &rows[..1]);
-    assert_eq!(
-        cli(&["usage", "--input", only.to_str().unwrap()])
-            .status
-            .code(),
-        Some(4)
-    );
-    std::fs::remove_file(only).unwrap();
-
-    // One that reports usage is no known non-usage record: it is read as
-    // usage, and here conflicts with the request it shares an id with.
-    rows[3]["message"]["usage"]["output_tokens"] = 5.into();
-    write_lines(&path, &rows);
-    let output = cli(&["usage", "--input", path.to_str().unwrap(), "--json"]);
-    assert_eq!(output.status.code(), Some(4));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["sessions"][0]["synthetic_records"], 1);
-    assert!(v["sessions"][0]["limitations"][0]
-        .as_str()
-        .unwrap()
-        .contains("model demo-model then <synthetic>"));
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_file(copy).unwrap();
-}
-
-#[test]
-fn codex_provider_is_inferred() {
-    // Without model_provider, a Codex transcript is still OpenAI's.
-    let path = temp("codex-no-provider.jsonl");
-    std::fs::write(
-        &path,
-        include_str!("../examples/codex.jsonl").replace(",\"model_provider\":\"openai\"", ""),
-    )
-    .unwrap();
-    let v = value(cli(&["receipt", "--input", path.to_str().unwrap()]));
-    assert_eq!(v["entries"][0]["provider"], "openai");
-
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn full_runs_are_partial_only_for_real_gaps() {
-    // Every realistic fixture together, as a full run reads them: complete.
-    let output = cli(&["usage", "--input", "examples", "--json"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(v["warnings"].as_array().unwrap().is_empty());
-    assert_eq!(v["sessions"].as_array().unwrap().len(), 5);
-    for session in v["sessions"].as_array().unwrap() {
-        assert!(session["limitations"].as_array().unwrap().is_empty());
-    }
-    assert!(stderr.is_empty(), "{stderr}");
-
-    // A real gap: Claude falls back to another model inside one request and
-    // repeats the earlier counts, so the fallback's usage is unknown.
-    let path = temp("fallback.jsonl");
-    let mut rows: Vec<Value> = include_str!("../examples/claude-subagent.jsonl")
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    rows[2]["message"]["model"] = "fallback-model".into();
-    write_lines(&path, &rows);
-    let output = cli(&["usage", "--input", path.to_str().unwrap()]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4));
-    // The limitation says what disagreed, and the run says why it is partial.
-    assert!(
-        stderr.contains("conflicting usage req_011CdemoSub1 (first seen in claude-demo/subagent-demo): model demo-model then fallback-model"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.trim_end().ends_with(
-            "vessa: partial usage evidence (exit 4): 1 session with limitations, 0 source warnings"
-        ),
-        "{stderr}"
-    );
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1052,7 +245,7 @@ fn an_agent_that_is_not_installed_is_no_gap() {
             .unwrap()
     };
     for args in [
-        &["usage", "--json"][..],
+        &["sessions", "--json"][..],
         &["sessions", "--headers", "--json"],
         &["messages", "--json"],
     ] {
@@ -1065,7 +258,7 @@ fn an_agent_that_is_not_installed_is_no_gap() {
     }
     // A path asked for by name that is not there is a gap.
     let missing = home.join(".pi/agent/sessions");
-    let out = run(&["usage", "--json", "--input", missing.to_str().unwrap()]);
+    let out = run(&["sessions", "--json", "--input", missing.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(4));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["warnings"][0]
@@ -1075,8 +268,7 @@ fn an_agent_that_is_not_installed_is_no_gap() {
     // So is an agent asked for by name that is not installed: what was asked
     // for cannot be read.
     for args in [
-        &["usage", "--json", "--agent", "codex"][..],
-        &["stats", "--json", "--agent", "codex"],
+        &["sessions", "--json", "--agent", "codex"][..],
         &["sessions", "--headers", "--json", "--agent", "codex"],
         &["messages", "--json", "--agent", "codex"],
     ] {
@@ -1090,121 +282,10 @@ fn an_agent_that_is_not_installed_is_no_gap() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["warnings"].as_array().unwrap().len(), 1, "{args:?}");
     }
-    let out = run(&["usage", "--json", "--agent", "claude"]);
+    let out = run(&["sessions", "--json", "--agent", "claude"]);
     assert_eq!(out.status.code(), Some(0));
     std::fs::remove_dir_all(home).unwrap();
 }
-
-#[test]
-fn codex_cache_writes_are_read_when_present() {
-    // Newer Codex counters also report cache writes. Vessa assumes that, like
-    // cached reads, they are part of the inclusive input count. Every real
-    // value seen so far is zero, so a non-zero one is reported as unconfirmed.
-    let path = temp("codex-cache-write.jsonl");
-    let total = |input: u64, cached: u64, written: u64, output: u64| serde_json::json!({"input_tokens":input,"cached_input_tokens":cached,"cache_write_input_tokens":written,"output_tokens":output,"reasoning_output_tokens":0,"total_tokens":input + output});
-    let rows = [
-        serde_json::json!({"type":"session_meta","payload":{"id":"codex-writes","cwd":"/demo/widget","model_provider":"openai","source":"cli"}}),
-        serde_json::json!({"type":"turn_context","payload":{"model":"demo-codex"}}),
-        serde_json::json!({"timestamp":"2026-09-30T10:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":total(1000, 400, 100, 100)}}}),
-        serde_json::json!({"timestamp":"2026-09-30T10:02:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":total(1500, 700, 150, 200)}}}),
-    ];
-    let unconfirmed = |path: &PathBuf| {
-        let output = cli(&["receipt", "--input", path.to_str().unwrap()]);
-        assert_eq!(output.status.code(), Some(4));
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            v["limitations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| l.as_str().unwrap().contains("cache_write_input_tokens")),
-            "{v}"
-        );
-        v
-    };
-    write_lines(&path, &rows);
-    let v = unconfirmed(&path);
-    assert_eq!(v["entries"][0]["input_tokens"], 1500 - 700 - 150);
-    assert_eq!(v["entries"][0]["cache_read_tokens"], 700);
-    assert_eq!(v["entries"][0]["cache_write_tokens"], 150);
-    assert_eq!(v["entries"][0]["output_tokens"], 200);
-
-    // A child session's first counter excludes inherited writes as well.
-    let mut child = rows.to_vec();
-    child[0]["payload"]["source"] = serde_json::json!({"subagent":"review"});
-    child[2]["payload"]["info"]["last_token_usage"] = total(100, 40, 10, 10);
-    child.truncate(3);
-    write_lines(&path, &child);
-    let v = unconfirmed(&path);
-    assert_eq!(v["entries"][0]["input_tokens"], 100 - 40 - 10);
-    assert_eq!(v["entries"][0]["cache_write_tokens"], 10);
-
-    // Zero writes, as every real counter reports so far, are complete.
-    let mut zero = rows.to_vec();
-    zero[2]["payload"]["info"]["total_token_usage"] = total(1000, 400, 0, 100);
-    zero[3]["payload"]["info"]["total_token_usage"] = total(1500, 700, 0, 200);
-    write_lines(&path, &zero);
-    let v = value(cli(&["receipt", "--input", path.to_str().unwrap()]));
-    assert_eq!(v["entries"][0]["input_tokens"], 800);
-    assert_eq!(v["entries"][0]["cache_write_tokens"], 0);
-
-    // Older Codex omits the field; OpenAI caching has no separate write.
-    let v = value(cli(&["receipt", "--input", "examples/codex.jsonl"]));
-    assert_eq!(v["entries"][0]["cache_write_tokens"], 0);
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn claude_provider_comes_from_response_ids_not_the_source() {
-    // Claude Code also runs on Bedrock, Vertex and Anthropic-compatible
-    // gateways with the same transcript shape. Only the ids tell them apart.
-    let path = temp("claude-provider.jsonl");
-    for (message_id, request_id, expected) in [
-        (
-            "msg_011CdemoMessage1",
-            Some("req_011CdemoRequest1"),
-            "anthropic",
-        ),
-        ("msg_011CdemoMessage1", None, "anthropic"),
-        ("msg_bdrk_01demoMessage1", None, "bedrock"),
-        ("msg_vrtx_01demoMessage1", None, "vertex"),
-        ("chatcmpl-demo1", None, "unknown"),
-        ("gen-demo1", Some("gateway-request-1"), "unknown"),
-    ] {
-        let mut row = serde_json::json!({"type":"assistant","uuid":"a1","sessionId":"claude-demo","timestamp":"2026-09-30T09:01:00Z","message":{"id":message_id,"role":"assistant","model":"demo-model","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":800,"cache_creation_input_tokens":100}}});
-        if let Some(request_id) = request_id {
-            row["requestId"] = request_id.into();
-        }
-        write_lines(&path, &[row]);
-        let output = cli(&["receipt", "--input", path.to_str().unwrap()]);
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(v["entries"][0]["provider"], expected, "{message_id}");
-    }
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn non_openai_codex_providers_keep_their_identity() {
-    // Codex can run against other providers; preserve the stated provider.
-    let path = temp("codex-ollama.jsonl");
-    std::fs::write(
-        &path,
-        include_str!("../examples/codex.jsonl").replace(
-            "\"model_provider\":\"openai\"",
-            "\"model_provider\":\"ollama\"",
-        ),
-    )
-    .unwrap();
-    let output = cli(&["usage", "--input", path.to_str().unwrap(), "--json"]);
-    assert_eq!(output.status.code(), Some(0));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let totals = &v["sessions"][0]["totals"][0];
-    assert_eq!(totals["provider"], "ollama");
-    assert_eq!(totals["model"], "demo-codex");
-
-    std::fs::remove_file(path).unwrap();
-}
-
 #[test]
 fn a_session_says_how_it_was_started_and_is_dated_past_untimed_header_records() {
     // Current Claude Code transcripts open with records that carry the
@@ -1291,159 +372,12 @@ fn claude_family(name: &str, with_subagent: bool) -> PathBuf {
 }
 
 #[test]
-fn a_claude_receipt_includes_the_sessions_subagents_and_says_so() {
-    // Main transcript: in 1200, out 300, cache read 800, cache write 100.
-    // Its subagent: in 6, out 1375, cache read 2500, cache write 80.
-    let dir = claude_family("family-receipt", true);
-    let main = dir.join("claude-demo.jsonl");
-    for args in [
-        // Looked up by the parent id, as consumers join on it.
-        vec!["--input", dir.to_str().unwrap(), "--session", "claude-demo"],
-        // The main transcript alone: its subagents live beside it.
-        vec!["--input", main.to_str().unwrap()],
-    ] {
-        let mut argv = vec!["receipt"];
-        argv.extend(&args);
-        let output = cli(&argv);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(v["session_id"], "claude-demo", "{args:?}");
-        let entries = v["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 1, "{args:?}");
-        assert_eq!(entries[0]["input_tokens"], 1200 + 6);
-        assert_eq!(entries[0]["output_tokens"], 300 + 1375);
-        assert_eq!(entries[0]["cache_read_tokens"], 800 + 2500);
-        assert_eq!(entries[0]["cache_write_tokens"], 100 + 80);
-
-        assert!(
-            v["limitations"].as_array().unwrap().iter().any(|l| {
-                let l = l.as_str().unwrap();
-                l.contains("1 Claude subagent") && l.contains("claude-demo/subagent-demo")
-            }),
-            "{args:?}: {v}"
-        );
-        // ohjaa refuses a receipt with a field it does not know.
-        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        assert_eq!(
-            keys,
-            [
-                "agent",
-                "complete",
-                "entries",
-                "limitations",
-                "observed_at_ms",
-                "schema",
-                "session_id",
-                "source"
-            ]
-        );
-    }
-    // A subagent can still be asked for on its own.
-    let v = value(cli(&[
-        "receipt",
-        "--input",
-        dir.to_str().unwrap(),
-        "--session",
-        "claude-demo/subagent-demo",
-    ]));
-    assert_eq!(v["session_id"], "claude-demo/subagent-demo");
-    assert_eq!(v["entries"][0]["output_tokens"], 1375);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn claude_status_totals_include_subagents_with_a_breakdown() {
-    let dir = claude_family("family-status", true);
-    let args = [
-        "status",
-        "--input",
-        dir.to_str().unwrap(),
-        "--session",
-        "claude-demo",
-    ];
-    let mut json_args = args.to_vec();
-    json_args.push("--json");
-    let v = value(cli(&json_args));
-    assert_eq!(v["session_id"], "claude-demo");
-    assert_eq!(v["entries"][0]["input_tokens"], 1206);
-    assert_eq!(v["entries"][0]["output_tokens"], 1675);
-    assert_eq!(v["main_entries"][0]["output_tokens"], 300);
-    // `entries` is the session with its subagents, and
-    // `main_entries` its own transcript: each count is theirs summed.
-    for key in [
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-    ] {
-        let sum = v["main_entries"][0][key].as_u64().unwrap()
-            + v["subagents"][0]["entries"][0][key].as_u64().unwrap();
-        assert_eq!(v["entries"][0][key], sum, "{key}");
-    }
-    // Without subagents, the two are one.
-    let alone = value(cli(&[
-        "status",
-        "--input",
-        "examples/claude.jsonl",
-        "--json",
-    ]));
-    assert_eq!(alone["entries"], alone["main_entries"]);
-    assert_eq!(alone["subagents"], serde_json::json!([]));
-    let subagents = v["subagents"].as_array().unwrap();
-    assert_eq!(subagents.len(), 1);
-    assert_eq!(subagents[0]["id"], "claude-demo/subagent-demo");
-    assert_eq!(subagents[0]["entries"][0]["output_tokens"], 1375);
-    assert_eq!(
-        subagents[0]["last_recorded_at"],
-        "2026-09-30T09:10:20+00:00"
-    );
-    // The last record of the session is the subagent's, after the main one's.
-    assert_eq!(v["last_recorded_at"], "2026-09-30T09:10:20+00:00");
-
-    let out = cli(&args);
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("totals include 1 subagent"), "{text}");
-    assert!(text.contains("in=1206 out=1675"), "{text}");
-    assert!(text.contains("main transcript"), "{text}");
-    assert!(
-        text.contains("subagent claude-demo/subagent-demo"),
-        "{text}"
-    );
-    assert!(text.contains("in=6 out=1375"), "{text}");
-
-    // A Claude session without subagents says how many it counted.
-    let out = cli(&["status", "--input", "examples/claude.jsonl"]);
-    assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("no subagent transcripts read"));
-    // A subagent asked for by its own id is shown alone, and says whose it is.
-    let out = cli(&[
-        "status",
-        "--input",
-        dir.to_str().unwrap(),
-        "--session",
-        "claude-demo/subagent-demo",
-    ]);
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("subagent of claude-demo"), "{text}");
-    assert!(text.contains("in=6 out=1375"), "{text}");
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn a_launched_subagent_whose_transcript_was_not_read_is_partial() {
     let dir = claude_family("family-missing", false);
-    let output = cli(&["receipt", "--input", dir.to_str().unwrap()]);
+    let output = cli(&["sessions", "--json", "--input", dir.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(4));
     let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["entries"][0]["output_tokens"], 300);
+    let v = &v["sessions"][0];
     assert!(
         v["limitations"].as_array().unwrap().iter().any(|l| {
             let l = l.as_str().unwrap();
@@ -1453,475 +387,66 @@ fn a_launched_subagent_whose_transcript_was_not_read_is_partial() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
-
 #[test]
-fn usage_export_links_subagents_to_their_session_additively() {
-    let dir = claude_family("family-usage", true);
-    let v = value(cli(&["usage", "--input", dir.to_str().unwrap(), "--json"]));
-    let sessions = v["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 2);
-    let main = sessions.iter().find(|s| s["id"] == "claude-demo").unwrap();
-    // `totals` is still this transcript's own records.
-    assert_eq!(main["totals"][0]["input_tokens"], 1200);
-    assert_eq!(
-        main["subagents"],
-        serde_json::json!(["claude-demo/subagent-demo"])
-    );
-    assert_eq!(main["totals_with_subagents"][0]["input_tokens"], 1206);
-    assert_eq!(main["totals_with_subagents"][0]["output_tokens"], 1675);
-    let sub = sessions
-        .iter()
-        .find(|s| s["id"] == "claude-demo/subagent-demo")
-        .unwrap();
-    assert_eq!(sub["parent"], "claude-demo");
-    assert_eq!(sub["subagents"], serde_json::json!([]));
-    assert_eq!(sub["totals_with_subagents"], sub["totals"]);
-    // Every session says it: a session without subagents has an empty list.
-    let v = value(cli(&["usage", "--input", "examples/pi.jsonl", "--json"]));
-    assert_eq!(v["sessions"][0]["subagents"], serde_json::json!([]));
-    assert_eq!(
-        v["sessions"][0]["totals_with_subagents"],
-        v["sessions"][0]["totals"]
-    );
-    std::fs::remove_dir_all(dir).unwrap();
+fn copied_launch_records_do_not_invent_a_missing_subagent() {
+    let dir = claude_family("copied-launch", true);
+    let original = std::fs::read_to_string(dir.join("claude-demo.jsonl")).unwrap();
+    let copy = dir.join("copy.jsonl");
+    let copied = original.replace("claude-demo", "copy");
+    std::fs::write(&copy, &copied).unwrap();
+    let read = || cli(&["sessions", "--json", "--input", dir.to_str().unwrap()]);
+    let sessions = value(read());
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 3);
+    // The same child name alone does not establish a copied launch.
+    std::fs::write(
+        &copy,
+        copied
+            .replace("\"u4\"", "\"different\"")
+            .replace("task1", "task2"),
+    )
+    .unwrap();
+    let out = read();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("copy/subagent-demo"));
 }
 
 #[test]
-fn a_report_counts_sessions_with_their_subagents_apart() {
-    let dir = claude_family("family-report", true);
-    let report = |inputs: &[&str]| {
-        let html = temp("count.html");
-        let mut args = vec!["report", "--output", html.to_str().unwrap()];
-        for input in inputs {
-            args.extend(["--input", input]);
+fn nested_codex_threads_are_selected_with_the_root_but_cannot_replace_it() {
+    let dir = temp("nested");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, parent) in [
+        ("root", None),
+        ("child", Some("root")),
+        ("nested", Some("child")),
+    ] {
+        let mut meta =
+            serde_json::json!({"id":id, "cwd":"/demo", "timestamp":"2026-09-30T09:00:00Z"});
+        if let Some(parent) = parent {
+            meta["parent_thread_id"] = parent.into();
+            meta["source"] = serde_json::json!({"subagent":{"other":"worker"}});
         }
-        let out = cli(&args);
-        assert!(out.status.success());
-        let page = std::fs::read_to_string(&html).unwrap();
-        std::fs::remove_file(html).unwrap();
-        (String::from_utf8(out.stdout).unwrap(), page)
-    };
-    // Two transcripts: one session and its subagent.
-    let (said, page) = report(&[dir.to_str().unwrap()]);
-    assert!(said.ends_with(" · 1 session · 1 subagent\n"), "{said}");
-    assert!(page.contains("<p>1 session · 1 subagent · 0 source warnings</p>"));
-    // A subagent read alone still counts its session, as stats count it.
-    let (said, page) = report(&["examples/claude-subagent.jsonl"]);
-    assert!(said.ends_with(" · 1 session · 1 subagent\n"), "{said}");
-    assert!(page.contains("<p>1 session · 1 subagent · 0 source warnings</p>"));
-    // Without subagents, sessions alone.
-    let (said, page) = report(&["examples/codex.jsonl", "examples/pi.jsonl"]);
-    assert!(said.ends_with(" · 2 sessions\n"), "{said}");
-    assert!(page.contains("<p>2 sessions · 0 source warnings</p>"));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn stats_count_top_level_sessions_and_subagents_separately() {
-    let dir = claude_family("family-stats", true);
-    for input in [dir.to_str().unwrap(), "examples"] {
-        let v = value(cli(&[
-            "stats", "--period", "month", "--agent", "claude", "--input", input, "--json",
-        ]));
-        let bucket = &v["buckets"][0];
-        assert_eq!(bucket["period"], "2026-09", "{input}");
-        assert_eq!(bucket["sessions"], 1, "{input}");
-        assert_eq!(bucket["subagents"], 1, "{input}");
-        // The subagent's usage is still counted in the period's totals.
-        assert_eq!(bucket["entries"][0]["output_tokens"], 1675, "{input}");
+        let record = serde_json::json!({"type":"session_meta","payload":meta});
+        std::fs::write(dir.join(format!("{id}.jsonl")), record.to_string()).unwrap();
     }
-    let out = cli(&[
-        "stats",
-        "--period",
-        "month",
-        "--input",
-        dir.to_str().unwrap(),
-    ]);
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("claude · 1 session · 1 subagent ·"), "{text}");
-    // A subagent read without its main transcript still counts one session.
-    let v = value(cli(&[
-        "stats",
-        "--input",
-        "examples/claude-subagent.jsonl",
-        "--json",
-    ]));
-    assert_eq!(v["buckets"][0]["sessions"], 1);
-    assert_eq!(v["buckets"][0]["subagents"], 1);
-    let v = value(cli(&["stats", "--input", "examples/pi.jsonl", "--json"]));
-    assert_eq!(v["buckets"][0]["subagents"], 0);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_session_whose_main_transcript_was_not_read_is_not_found() {
-    // Only the subagent's transcript was read: `--session` for its parent
-    // must not answer with the subagent as if it were the session.
-    let dir = claude_family("family-no-main", true);
-    std::fs::remove_file(dir.join("claude-demo.jsonl")).unwrap();
-    // Claude Code also writes `api-request` records into a subagent's
-    // transcript, which say nothing about being a sidechain.
-    let sub = dir.join("claude-demo/subagents/agent-subagent-demo.jsonl");
-    let mut rows = std::fs::read_to_string(&sub).unwrap();
-    rows.push_str(
-        r#"{"type":"api-request","sessionId":"claude-demo","timestamp":"2026-09-30T09:10:01Z"}"#,
-    );
-    rows.push('\n');
-    std::fs::write(&sub, rows).unwrap();
-    for command in ["receipt", "status"] {
-        let output = cli(&[
-            command,
+    let read = || {
+        cli(&[
+            "sessions",
             "--input",
             dir.to_str().unwrap(),
             "--session",
-            "claude-demo",
-        ]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
-        assert!(output.stdout.is_empty(), "{command}");
-        assert!(
-            stderr.contains("native session claude-demo not found")
-                && stderr.contains("main transcript was not read")
-                && stderr.contains("1 of its subagents"),
-            "{command}: {stderr}"
-        );
-    }
-    // The subagent is still there by its own id.
-    let v = value(cli(&[
-        "receipt",
-        "--input",
-        dir.to_str().unwrap(),
-        "--session",
-        "claude-demo/subagent-demo",
-    ]));
-    assert_eq!(v["session_id"], "claude-demo/subagent-demo");
-    std::fs::remove_dir_all(dir).unwrap();
-
-    // A main transcript holding a sidechain record is read as a subagent
-    // transcript; its session id alone still does not select it. Its own
-    // records say they are no sidechain, as Claude Code's main transcripts
-    // do; Claude Code's `api-request` records, in subagent transcripts too,
-    // say neither.
-    let path = temp("main-with-sidechain.jsonl");
-    std::fs::write(
-        &path,
-        format!(
-            "{}{}\n",
-            include_str!("../examples/claude.jsonl")
-                .replace(r#""sessionId":"#, r#""isSidechain":false,"sessionId":"#),
-            r#"{"type":"user","uuid":"x1","isSidechain":true,"agentId":"stray","sessionId":"claude-demo","timestamp":"2026-09-30T09:04:00Z","message":{"role":"user","content":"Look."}}"#
-        ),
-    )
-    .unwrap();
-    let output = cli(&[
-        "receipt",
-        "--input",
-        path.to_str().unwrap(),
-        "--session",
-        "claude-demo",
-    ]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    // It was read: the error says it was taken for a subagent, and why.
-    assert!(
-        !stderr.contains("main transcript was not read")
-            && stderr.contains("was read as its subagent claude-demo/stray")
-            && stderr.contains("sidechain"),
-        "{stderr}"
-    );
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn a_subagent_named_from_its_file_is_the_one_its_launch_names() {
-    // Without an agentId in its records, a subagent is named from its file,
-    // `agent-<id>.jsonl`: the same id the launch record gives.
-    let dir = claude_family("family-no-agent-id", true);
-    let path = dir.join("claude-demo/subagents/agent-subagent-demo.jsonl");
-    let rows: Vec<Value> = include_str!("../examples/claude-subagent.jsonl")
-        .lines()
-        .map(|s| {
-            let mut row: Value = serde_json::from_str(s).unwrap();
-            row.as_object_mut().unwrap().remove("agentId");
-            row
-        })
-        .collect();
-    write_lines(&path, &rows);
-    let output = cli(&["receipt", "--input", dir.to_str().unwrap()]);
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(0), "{v}");
-    assert_eq!(v["entries"][0]["output_tokens"], 300 + 1375);
-    assert!(v["limitations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l.as_str().unwrap().contains("claude-demo/subagent-demo")));
-    assert!(!v.to_string().contains("not read"), "{v}");
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_subagent_whose_requests_are_all_counted_with_its_session_is_not_unknown() {
-    // Every request in this subagent transcript is one its session already
-    // holds: its usage is counted once, with the session, not unknown.
-    let dir = claude_family("family-all-dedup", true);
-    let mut rows = vec![
-        serde_json::json!({"type":"user","uuid":"s1","isSidechain":true,"agentId":"subagent-demo","sessionId":"claude-demo","timestamp":"2026-09-30T09:00:30Z","message":{"role":"user","content":"Check."}}),
-    ];
-    for line in include_str!("../examples/claude.jsonl")
-        .lines()
-        .skip(1)
-        .take(2)
-    {
-        let mut row: Value = serde_json::from_str(line).unwrap();
-        row["isSidechain"] = true.into();
-        row["agentId"] = "subagent-demo".into();
-        rows.push(row);
-    }
-    write_lines(
-        &dir.join("claude-demo/subagents/agent-subagent-demo.jsonl"),
-        &rows,
-    );
-    let output = cli(&["receipt", "--input", dir.to_str().unwrap()]);
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(0), "{v}");
-    assert_eq!(v["entries"][0]["input_tokens"], 1200);
-    assert_eq!(v["entries"][0]["output_tokens"], 300);
-    assert!(!v.to_string().contains("unknown, not zero"), "{v}");
-    let out = cli(&["status", "--input", dir.to_str().unwrap()]);
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        text.contains("no requests of its own; 1 counted in another transcript"),
-        "{text}"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// A Codex thread's transcript: its `session_meta` with `meta` added, the
-/// model, and one cumulative token counter with its last request.
-fn codex_thread(dir: &std::path::Path, id: &str, meta: Value, total: [u64; 3], last: [u64; 3]) {
-    let mut payload = serde_json::json!({"id":id,"timestamp":"2026-09-30T10:00:00Z","cwd":"/demo/widget","originator":"codex-tui","model_provider":"openai","source":"cli"});
-    payload
-        .as_object_mut()
-        .unwrap()
-        .extend(meta.as_object().unwrap().clone());
-    let usage = |[input, cached, output]: [u64; 3]| serde_json::json!({"input_tokens":input,"cached_input_tokens":cached,"output_tokens":output});
-    write_lines(
-        &dir.join(format!("{id}.jsonl")),
-        &[
-            serde_json::json!({"timestamp":"2026-09-30T10:00:00Z","type":"session_meta","payload":payload}),
-            serde_json::json!({"type":"turn_context","payload":{"model":"demo-codex"}}),
-            serde_json::json!({"timestamp":"2026-09-30T10:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage(total),"last_token_usage":usage(last)}}}),
-        ],
-    );
-}
-
-#[test]
-fn codex_subagents_count_with_their_root_session() {
-    // A Codex session, a subagent it spawned, and a review thread that
-    // subagent spawned. Each child names its root session in `session_id`.
-    let dir = temp("codex-family");
-    std::fs::create_dir_all(&dir).unwrap();
-    codex_thread(
-        &dir,
-        "codex-root",
-        serde_json::json!({"session_id":"codex-root","thread_source":"user"}),
-        [1000, 400, 100],
-        [1000, 400, 100],
-    );
-    let child = |dir: &std::path::Path| {
-        codex_thread(
-            dir,
-            "codex-child",
-            serde_json::json!({"session_id":"codex-root","parent_thread_id":"codex-root","thread_source":"subagent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"codex-root","depth":1}}},"forked_from_id":"codex-root"}),
-            [5000, 1000, 300],
-            [200, 50, 20],
-        );
-        codex_thread(
-            dir,
-            "codex-review",
-            serde_json::json!({"session_id":"codex-root","parent_thread_id":"codex-child","thread_source":"guardian_review","source":{"subagent":{"other":"guardian"}}}),
-            [3000, 0, 100],
-            [100, 0, 10],
-        );
+            "root",
+            "--json",
+        ])
     };
-    child(&dir);
-    let input = dir.to_str().unwrap();
-
-    // Statistics count one session, with its two subagents apart.
-    let v = value(cli(&["stats", "--input", input, "--json"]));
-    assert_eq!(v["buckets"].as_array().unwrap().len(), 1);
-    assert_eq!(v["buckets"][0]["sessions"], 1);
-    assert_eq!(v["buckets"][0]["subagents"], 2);
-    assert_eq!(v["buckets"][0]["entries"][0]["output_tokens"], 130);
-    let text = String::from_utf8(cli(&["stats", "--input", input]).stdout).unwrap();
-    assert!(text.contains("codex · 1 session · 2 subagents ·"), "{text}");
-
-    // The export keeps each thread's own totals and their parents, and
-    // names the subagents with the session they count to.
-    let v = value(cli(&["usage", "--input", input, "--json"]));
-    let session = |id: &str| {
-        v["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == id)
-            .unwrap()
-            .clone()
-    };
-    let root = session("codex-root");
-    assert_eq!(
-        root["subagents"],
-        serde_json::json!(["codex-child", "codex-review"])
-    );
-    assert_eq!(root["totals"][0]["input_tokens"], 600);
-    let with = &root["totals_with_subagents"][0];
-    assert_eq!(
-        (
-            &with["input_tokens"],
-            &with["cache_read_tokens"],
-            &with["output_tokens"]
-        ),
-        (&850.into(), &450.into(), &130.into())
-    );
-    assert_eq!(session("codex-child")["parent"], "codex-root");
-    assert_eq!(session("codex-child")["totals"][0]["input_tokens"], 150);
-    assert_eq!(session("codex-child")["subagents"], serde_json::json!([]));
-    assert_eq!(
-        session("codex-review")["parent"],
-        "parent identity unavailable (subagent source)"
-    );
-
-    // A receipt and status for the session total it with its subagents.
-    let v = value(cli(&[
-        "receipt",
-        "--input",
-        input,
-        "--session",
-        "codex-root",
-    ]));
-    assert_eq!(v["session_id"], "codex-root");
-    assert_eq!(v["entries"][0]["output_tokens"], 130);
-    assert!(v["limitations"].as_array().unwrap().iter().any(|l| {
-        l.as_str()
-            .unwrap()
-            .contains("2 Codex subagents of this session")
-    }));
-    let text =
-        String::from_utf8(cli(&["status", "--input", input, "--session", "codex-root"]).stdout)
-            .unwrap();
-    assert!(text.contains("· totals include 2 subagents"), "{text}");
-    // A subagent asked for by its own id is shown alone, and says whose.
-    let out = cli(&["status", "--input", input, "--session", "codex-review"]);
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("· subagent of codex-root"), "{text}");
-    // Selecting the session selects its subagents, which messages count.
-    let (v, _) = messages(&["--input", input, "--session", "codex-root"]);
-    assert_eq!(v["coverage"]["subagent_transcripts"], 2);
-
-    // Its subagents alone are not the session, but still count one.
-    let alone = temp("codex-subagents-alone");
-    std::fs::create_dir_all(&alone).unwrap();
-    child(&alone);
-    let input = alone.to_str().unwrap();
-    let out = cli(&["receipt", "--input", input, "--session", "codex-root"]);
+    assert_eq!(value(read())["sessions"].as_array().unwrap().len(), 3);
+    std::fs::remove_file(dir.join("root.jsonl")).unwrap();
+    let out = read();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("only 2 of its subagents"));
-    let v = value(cli(&["stats", "--input", input, "--json"]));
-    assert_eq!(v["buckets"][0]["sessions"], 1);
-    assert_eq!(v["buckets"][0]["subagents"], 2);
-    std::fs::remove_dir_all(dir).unwrap();
-    std::fs::remove_dir_all(alone).unwrap();
-}
-
-#[test]
-fn an_older_codex_subagents_subagent_still_counts_to_the_root() {
-    // Older Codex writes no `session_id`: a thread names only the thread it
-    // came from. R spawned C, and C spawned the review G.
-    let dir = temp("codex-older-family");
-    std::fs::create_dir_all(&dir).unwrap();
-    codex_thread(&dir, "R", serde_json::json!({}), [100, 0, 10], [100, 0, 10]);
-    codex_thread(
-        &dir,
-        "C",
-        serde_json::json!({"parent_thread_id":"R","source":{"subagent":{"other":"worker"}}}),
-        [500, 0, 50],
-        [100, 0, 10],
-    );
-    codex_thread(
-        &dir,
-        "G",
-        serde_json::json!({"parent_thread_id":"C","source":{"subagent":{"other":"guardian"}}}),
-        [300, 0, 40],
-        [100, 0, 10],
-    );
-    let input = dir.to_str().unwrap();
-    let v = value(cli(&["stats", "--input", input, "--json"]));
-    assert_eq!(v["buckets"][0]["sessions"], 1);
-    assert_eq!(v["buckets"][0]["subagents"], 2);
-    let v = value(cli(&["receipt", "--input", input, "--session", "R"]));
-    assert_eq!(v["entries"][0]["output_tokens"], 30);
-    assert!(v["limitations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l.as_str().unwrap().contains(
-            "2 Codex subagents of this session, each read from its own transcript: C, G"
-        )));
-    let v = value(cli(&["usage", "--input", input, "--json"]));
-    let root = v["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "R")
-        .unwrap();
-    assert_eq!(root["subagents"], serde_json::json!(["C", "G"]));
-    // Selecting the root selects both, in headers too.
-    let v = value(cli(&[
-        "sessions",
-        "--headers",
-        "--json",
-        "--input",
-        input,
-        "--session",
-        "R",
-    ]));
-    assert_eq!(v["sessions"].as_array().unwrap().len(), 3);
-
-    // A lineage that loops names no root: each thread in it stands alone,
-    // and says so.
-    std::fs::remove_file(dir.join("R.jsonl")).unwrap();
-    codex_thread(
-        &dir,
-        "C",
-        serde_json::json!({"parent_thread_id":"G","source":{"subagent":{"other":"worker"}}}),
-        [500, 0, 50],
-        [100, 0, 10],
-    );
-    let output = cli(&["usage", "--input", input, "--json"]);
-    assert_eq!(output.status.code(), Some(4));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    for s in v["sessions"].as_array().unwrap() {
-        assert!(
-            s["limitations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| l.as_str().unwrap().contains("lineage loops")),
-            "{s}"
-        );
-    }
-    let v: Value =
-        serde_json::from_slice(&cli(&["stats", "--input", input, "--json"]).stdout).unwrap();
-    assert_eq!(v["buckets"][0]["sessions"], 2);
-    assert_eq!(v["buckets"][0]["subagents"], 0);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A session header's fields: `vessa-session-headers.v1` has these and no
-/// others, each as `vessa-usage.v2` has it.
+/// others, each as `vessa-sessions.v1` has it.
 const HEADER: [&str; 8] = [
     "agent",
     "id",
@@ -2089,7 +614,7 @@ fn session_headers_are_the_full_listings_headers() {
     let cases = header_cases();
     let dir = cases.to_str().unwrap();
     let main = cases.join("claude-demo.jsonl");
-    let receipt = value(cli(&["receipt", "--input", "examples/pi.jsonl"]));
+    let receipt = serde_json::json!({"agent":"pi","session_id":"pi-demo"});
     let export = temp("headers-ohjaa.json");
     let wrappers = serde_json::json!({"schema":"ohjaa-sessions.v1","sessions":[{"id":"oh-fixture","agent":"pi","usage":[receipt]},{"id":"oh-unmatched","agent":"pi","usage":[]}],"unreadable":["oh-gone"]});
     std::fs::write(&export, serde_json::to_vec(&wrappers).unwrap()).unwrap();
@@ -2314,369 +839,6 @@ fn session_headers_print_a_line_each_and_refuse_rates_wherever_given() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--rates"), "{args:?}: {stderr}");
     }
-}
-
-/// A Claude session with `n` subagents, each with requests of its own.
-fn claude_family_of(name: &str, n: usize) -> PathBuf {
-    let dir = temp(name);
-    std::fs::create_dir_all(dir.join("claude-demo/subagents")).unwrap();
-    let mut main = include_str!("../examples/claude.jsonl").to_owned();
-    for i in 1..=n {
-        let agent = format!("agent{i:02}");
-        main.push_str(&LAUNCH.replace("subagent-demo", &agent));
-        main.push('\n');
-        std::fs::write(
-            dir.join(format!("claude-demo/subagents/agent-{agent}.jsonl")),
-            include_str!("../examples/claude-subagent.jsonl")
-                .replace("subagent-demo", &agent)
-                .replace("CdemoSub", &format!("CdemoSub{i:02}x")),
-        )
-        .unwrap();
-    }
-    std::fs::write(dir.join("claude-demo.jsonl"), main).unwrap();
-    dir
-}
-
-#[test]
-fn a_receipt_names_ten_subagents_and_counts_the_rest() {
-    // A session with many subagents: the receipt says how many it includes
-    // and names the first ten, rather than a list of every id.
-    let dir = claude_family_of("family-many", 12);
-    let output = cli(&["receipt", "--input", dir.to_str().unwrap()]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["entries"][0]["output_tokens"], 300 + 12 * 1375);
-    let said: Vec<&str> = v["limitations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l.as_str().unwrap())
-        .filter(|l| l.contains("Claude subagents"))
-        .collect();
-    assert_eq!(said.len(), 1, "{v}");
-    let said = said[0];
-    assert!(
-        said.starts_with("Entries include 12 Claude subagents of this session"),
-        "{said}"
-    );
-    for i in 1..=10 {
-        assert!(said.contains(&format!("claude-demo/agent{i:02}")), "{said}");
-    }
-    for i in 11..=12 {
-        assert!(!said.contains(&format!("agent{i:02}")), "{said}");
-    }
-    assert!(said.contains("the first 10 in id order"), "{said}");
-    assert!(said.contains("2 more are not named here"), "{said}");
-    assert!(
-        said.contains("vessa status --session claude-demo"),
-        "{said}"
-    );
-    assert!(said.len() < 1_000, "{} characters", said.len());
-    // Ten or fewer are each named, as before.
-    std::fs::remove_dir_all(dir).unwrap();
-    let dir = claude_family_of("family-ten", 10);
-    let v = value(cli(&["receipt", "--input", dir.to_str().unwrap()]));
-    let all = v["limitations"].to_string();
-    assert!(all.contains("Entries include 10 Claude subagents"), "{all}");
-    assert!(
-        all.contains("claude-demo/agent10") && !all.contains("more are not named"),
-        "{all}"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_launch_copied_from_another_session_is_not_a_missing_subagent() {
-    // A transcript can carry another session's history, launch records too,
-    // under its own session id. The subagent such a record names ran in the
-    // session whose transcripts hold it and the same launch record: it is not
-    // missing in the copy, and the history both hold is that session's,
-    // whichever of the two ids sorts first.
-    for (old_id, new_id) in [
-        ("claude-a-old", "claude-b-new"),
-        ("claude-z-old", "claude-b-new"),
-    ] {
-        let dir = temp(&format!("copied-launch-{old_id}"));
-        std::fs::create_dir_all(dir.join(format!("{old_id}/subagents"))).unwrap();
-        let old = include_str!("../examples/claude.jsonl").replace("claude-demo", old_id);
-        let launch = LAUNCH.replace("claude-demo", old_id);
-        std::fs::write(
-            dir.join(format!("{old_id}.jsonl")),
-            format!("{old}{launch}\n"),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join(format!("{old_id}/subagents/agent-subagent-demo.jsonl")),
-            include_str!("../examples/claude-subagent.jsonl").replace("claude-demo", old_id),
-        )
-        .unwrap();
-        let own = r#"{"type":"assistant","uuid":"n1","requestId":"req_011CnewRequest","sessionId":"NEW","timestamp":"2026-09-30T10:00:00Z","message":{"id":"msg_011CnewMessage","role":"assistant","model":"demo-model","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
-        let new = dir.join(format!("{new_id}.jsonl"));
-        std::fs::write(
-            &new,
-            format!("{old}{launch}\n{own}\n")
-                .replace(old_id, new_id)
-                .replace("NEW", new_id),
-        )
-        .unwrap();
-        let output = cli(&["usage", "--input", dir.to_str().unwrap(), "--json"]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(0), "{old_id}: {stderr}");
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let session = |id: &str| {
-            v["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["id"] == id)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(
-            session(new_id)["limitations"],
-            serde_json::json!([]),
-            "{old_id}"
-        );
-        assert_eq!(
-            session(new_id)["subagents"],
-            serde_json::json!([]),
-            "{old_id}"
-        );
-        assert_eq!(
-            session(old_id)["subagents"],
-            serde_json::json!([format!("{old_id}/subagent-demo")])
-        );
-        // Each receipt: the copy its own request, the original all of its own.
-        for (id, output_tokens) in [(new_id, 20), (old_id, 300 + 1375)] {
-            let output = cli(&["receipt", "--input", dir.to_str().unwrap(), "--session", id]);
-            assert_eq!(output.status.code(), Some(0), "{old_id}: {id}");
-            let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(
-                v["entries"][0]["output_tokens"], output_tokens,
-                "{old_id}: {id}"
-            );
-        }
-        // Read alone, the copy cannot show where its subagent ran: partial.
-        let output = cli(&["receipt", "--input", new.to_str().unwrap()]);
-        assert_eq!(output.status.code(), Some(4));
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            v["limitations"]
-                .to_string()
-                .contains(&format!("subagent {new_id}/subagent-demo was launched")),
-            "{v}"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[test]
-fn a_launch_proves_a_copy_only_by_the_same_record() {
-    // P launches subagent-demo, and its transcript was not read. Another
-    // session's subagent of the same id is not P's, unless that session
-    // holds the very launch record P holds.
-    let missing = "subagent claude-p/subagent-demo was launched, but its transcript was not read";
-    let q_main = || {
-        include_str!("../examples/claude.jsonl")
-            .replace("claude-demo", "claude-q")
-            .replace("CdemoRequest1", "CqRequest1")
-            .replace("CdemoMessage1", "CqMessage1")
-    };
-    for (case, q) in [
-        // Q launched its own subagent of that id: another launch record.
-        (
-            "own launch",
-            Some(format!(
-                "{}{}\n",
-                q_main(),
-                LAUNCH
-                    .replace("claude-demo", "claude-q")
-                    .replace("\"u4\"", "\"q4\"")
-                    .replace("task1", "taskq")
-            )),
-        ),
-        // Q's transcript says nothing of launching it.
-        ("no launch", Some(q_main())),
-        // Q's own transcript was not read at all.
-        ("not read", None),
-    ] {
-        let dir = temp("launch-collision");
-        std::fs::create_dir_all(dir.join("claude-q/subagents")).unwrap();
-        std::fs::write(
-            dir.join("claude-p.jsonl"),
-            format!("{}{LAUNCH}\n", include_str!("../examples/claude.jsonl"))
-                .replace("claude-demo", "claude-p"),
-        )
-        .unwrap();
-        if let Some(q) = q {
-            std::fs::write(dir.join("claude-q.jsonl"), q).unwrap();
-        }
-        std::fs::write(
-            dir.join("claude-q/subagents/agent-subagent-demo.jsonl"),
-            include_str!("../examples/claude-subagent.jsonl").replace("claude-demo", "claude-q"),
-        )
-        .unwrap();
-        let output = cli(&[
-            "receipt",
-            "--input",
-            dir.to_str().unwrap(),
-            "--session",
-            "claude-p",
-        ]);
-        assert_eq!(output.status.code(), Some(4), "{case}");
-        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            v["limitations"].to_string().contains(missing),
-            "{case}: {v}"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-    // Two sessions hold the same launch record, and the subagent's
-    // transcript was read under neither: which one ran it is unknown. Both
-    // stay partial, and each names the other.
-    let dir = temp("launch-twins");
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = format!("{}{LAUNCH}\n", include_str!("../examples/claude.jsonl"));
-    std::fs::write(
-        dir.join("claude-p.jsonl"),
-        p.replace("claude-demo", "claude-p"),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("claude-q.jsonl"),
-        p.replace("claude-demo", "claude-q"),
-    )
-    .unwrap();
-    let output = cli(&["usage", "--input", dir.to_str().unwrap(), "--json"]);
-    assert_eq!(output.status.code(), Some(4));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    for (id, other) in [("claude-p", "claude-q"), ("claude-q", "claude-p")] {
-        let said = v["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == id)
-            .unwrap()["limitations"]
-            .to_string();
-        assert!(
-            said.contains(&format!("subagent {id}/subagent-demo was launched"))
-                && said.contains(&format!("{other} holds the same launch record")),
-            "{id}: {said}"
-        );
-    }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_subagent_whose_requests_another_session_counted_is_not_silently_dropped() {
-    // Session Q holds request x; so does P1's subagent, and nothing else.
-    // Counted once, with Q, x is not in P1's total, and P1's receipt says so.
-    let dir = temp("counted-outside");
-    std::fs::create_dir_all(dir.join("claude-p1/subagents")).unwrap();
-    let request = |session: &str, sidechain: bool| {
-        let mut row = serde_json::json!({"type":"assistant","uuid":"x1","requestId":"req_011Cshared","sessionId":session,"cwd":"/demo/widget","timestamp":"2026-09-30T09:20:00Z","message":{"id":"msg_011Cshared","role":"assistant","model":"demo-model","content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":1,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
-        if sidechain {
-            row["isSidechain"] = true.into();
-            row["agentId"] = "sub-x".into();
-        }
-        row
-    };
-    write_lines(&dir.join("claude-q.jsonl"), &[request("claude-q", false)]);
-    std::fs::write(
-        dir.join("claude-p1.jsonl"),
-        format!(
-            "{}{}\n",
-            include_str!("../examples/claude.jsonl"),
-            LAUNCH.replace("subagent-demo", "sub-x")
-        )
-        .replace("claude-demo", "claude-p1"),
-    )
-    .unwrap();
-    write_lines(
-        &dir.join("claude-p1/subagents/agent-sub-x.jsonl"),
-        &[request("claude-p1", true)],
-    );
-    let output = cli(&[
-        "receipt",
-        "--input",
-        dir.to_str().unwrap(),
-        "--session",
-        "claude-p1",
-    ]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4), "{stderr}");
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["entries"][0]["output_tokens"], 300);
-    let all = v["limitations"].to_string();
-    assert!(
-        all.contains("subagent claude-p1/sub-x: No usage of its own: its 1 request was counted with another session (claude-q)"),
-        "{all}"
-    );
-    // With a request of its own besides, the one Q counted is still left
-    // out of P1's total, and still said.
-    let mut own = request("claude-p1", true);
-    own["requestId"] = "req_011Cown".into();
-    own["message"]["id"] = "msg_011Cown".into();
-    own["message"]["usage"]["output_tokens"] = 7.into();
-    write_lines(
-        &dir.join("claude-p1/subagents/agent-sub-x.jsonl"),
-        &[own, request("claude-p1", true)],
-    );
-    let output = cli(&[
-        "receipt",
-        "--input",
-        dir.to_str().unwrap(),
-        "--session",
-        "claude-p1",
-    ]);
-    assert_eq!(output.status.code(), Some(4));
-    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(v["entries"][0]["output_tokens"], 300 + 7);
-    let all = v["limitations"].to_string();
-    assert!(
-        all.contains("subagent claude-p1/sub-x: 1 of its 2 requests was counted with another session (claude-q), so this session's total leaves it out"),
-        "{all}"
-    );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_report_lists_each_session_with_its_subagents() {
-    let dir = claude_family("family-ranking", true);
-    let html = temp("ranking.html");
-    let out = cli(&[
-        "report",
-        "--input",
-        dir.to_str().unwrap(),
-        "--output",
-        html.to_str().unwrap(),
-    ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let page = std::fs::read_to_string(&html).unwrap();
-    let ranking = page
-        .split("<h3>Sessions and subagents</h3>")
-        .nth(1)
-        .unwrap()
-        .split("</table>")
-        .next()
-        .unwrap();
-    // One row: the session, its subagent's records included.
-    assert_eq!(
-        ranking.matches("<tr><th scope=\"row\">").count(),
-        1,
-        "{ranking}"
-    );
-    assert!(
-        ranking.contains("claude · claude-demo</a> · 1 subagent</th><td>3</td>"),
-        "{ranking}"
-    );
-    std::fs::remove_file(html).unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ---- messages ---------------------------------------------------------------
@@ -3371,7 +1533,7 @@ fn opencode_sessions_are_read_from_its_store() {
 
     // Each model response with tokens is one request; reasoning is output,
     // and an error that recorded no tokens is no request.
-    let usage = value(cli(&["usage", "--input", input, "--json"]));
+    let usage = value(cli(&["sessions", "--input", input, "--json"]));
     let sessions = usage["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 3);
     let main = sessions.iter().find(|s| s["id"] == "ses_main").unwrap();
@@ -3380,17 +1542,7 @@ fn opencode_sessions_are_read_from_its_store() {
     assert_eq!(main["parent"], Value::Null);
     assert_eq!(main["started_at"], "2026-09-30T09:00:00+00:00");
     assert_eq!(main["limitations"], serde_json::json!([]));
-    let requests = main["usage"].as_array().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["id"], "msg_3");
-    assert_eq!(requests[0]["source"], store);
-    assert_eq!(requests[0]["line"], 2);
-    assert_eq!(requests[0]["at"], "2026-09-30T09:00:03+00:00");
-    assert_eq!(
-        requests[0]["entry"],
-        serde_json::json!({"provider":"deepseek","model":"deepseek-v4-pro","input_tokens":100,"output_tokens":25,"cache_read_tokens":50,"cache_write_tokens":0})
-    );
-    assert_eq!(requests[1]["id"], "msg_7");
+    assert!(main.get("usage").is_none());
     let sub = sessions.iter().find(|s| s["id"] == "ses_sub").unwrap();
     assert_eq!(sub["parent"], "ses_main");
     let grandchild = sessions
@@ -3398,22 +1550,6 @@ fn opencode_sessions_are_read_from_its_store() {
         .find(|s| s["id"] == "ses_grandchild")
         .unwrap();
     assert_eq!(grandchild["parent"], "ses_sub");
-
-    // A subagent counts to the session at the top of its chain.
-    let status = value(cli(&[
-        "status",
-        "--input",
-        input,
-        "--session",
-        "ses_main",
-        "--json",
-    ]));
-    assert_eq!(
-        status["entries"],
-        serde_json::json!([{"provider":"deepseek","model":"deepseek-v4-pro","input_tokens":118,"output_tokens":32,"cache_read_tokens":53,"cache_write_tokens":0}])
-    );
-    assert_eq!(status["subagents"].as_array().unwrap().len(), 2);
-
     let headers = value(cli(&["sessions", "--headers", "--input", input, "--json"]));
     let header = headers["sessions"]
         .as_array()
@@ -3532,14 +1668,14 @@ fn opencode_lineage_loops_forks_and_responses_without_tokens() {
     // The store in a folder given with --input is read. A response that
     // recorded no tokens is a known record with no usage, not unknown usage.
     let v = value(cli(&[
-        "usage",
+        "sessions",
         "--input",
         folder,
         "--session",
         "ses_err",
         "--json",
     ]));
-    assert_eq!(v["sessions"][0]["synthetic_records"], 1);
+    assert!(v["sessions"][0].get("usage").is_none());
     assert_eq!(v["sessions"][0]["limitations"], json!([]));
 
     // A lineage that loops has no root. Headers carry no limitation.
@@ -3556,7 +1692,7 @@ fn opencode_lineage_loops_forks_and_responses_without_tokens() {
     assert_eq!(headers["sessions"].as_array().unwrap().len(), 6);
     // A fork's parent is the session it was forked from.
     assert_eq!(header("ses_fork")["parent"], "ses_origin");
-    let out = cli(&["usage", "--input", db, "--json"]);
+    let out = cli(&["sessions", "--input", db, "--json"]);
     assert_eq!(out.status.code(), Some(4));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     let session = |id: &str| {
@@ -3571,18 +1707,6 @@ fn opencode_lineage_loops_forks_and_responses_without_tokens() {
     assert!(session("ses_a")["limitations"]
         .to_string()
         .contains("opencode subagent lineage loops"));
-    // A fork's copy of a response is counted once, with its origin.
-    let ids = |id: &str| -> Vec<String> {
-        session(id)["usage"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|u| u["id"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    assert_eq!(ids("ses_origin"), ["o2"]);
-    assert_eq!(ids("ses_fork"), ["f4"]);
-
     // A fork's copies are its origin's messages, created before it.
     let (v, code) = messages(&["--input", db, "--session", "ses_fork"]);
     assert_eq!(code, Some(0), "{v}");
@@ -3660,7 +1784,7 @@ fn opencode_is_read_from_the_default_sources() {
         .contains("not a SQLite database"));
     // ...and no gap in what another agent is asked for.
     assert_eq!(run(&["messages", "--json", "--agent", "claude"]).1, Some(0));
-    assert_eq!(run(&["usage", "--json", "--agent", "claude"]).1, Some(0));
+    assert_eq!(run(&["sessions", "--json", "--agent", "claude"]).1, Some(0));
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -3690,7 +1814,7 @@ fn opencode_stores_vessa_cannot_read_are_said_to_be() {
         &[],
         &[],
     );
-    for command in ["usage", "messages", "sessions"] {
+    for command in ["messages", "sessions"] {
         assert!(said(command, &empty, None).contains("not a SQLite database"));
         assert!(said(command, &unrelated, None).contains("no session_v2 table"));
         assert!(said(command, &changed, None).contains("session_message has no data"));
@@ -3698,7 +1822,7 @@ fn opencode_stores_vessa_cannot_read_are_said_to_be() {
     // Without sqlite3 the store cannot be read at all.
     let db = dir.join("opencode.db");
     opencode_store(&db);
-    for command in ["usage", "messages"] {
+    for command in ["sessions", "messages"] {
         assert!(said(command, &db, Some("")).contains("sqlite3 not found on PATH"));
     }
     // Sessions only older opencode's table holds are in the store, unread.
@@ -3713,7 +1837,7 @@ fn opencode_stores_vessa_cannot_read_are_said_to_be() {
         &[("ses_new", None, "/demo", support::at(0))],
         &[],
     );
-    assert!(said("usage", &older, None).contains("1 session(s) in opencode's older layout"));
+    assert!(said("sessions", &older, None).contains("1 session(s) in opencode's older layout"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4538,90 +2662,54 @@ fn what_messages_says_of_its_sources_carries_no_secret() {
     );
 }
 
+#[test]
+fn leon_reports_json_usage_without_polluting_stdout() {
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_vessa"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["not-a-command", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["code"], 2);
+    assert_eq!(error["message"], "wrong usage");
+    assert!(error["cause"].as_str().unwrap().contains("not-a-command"));
+    assert_eq!(error.as_object().unwrap().len(), 3);
+    let help = run(&["--help"]);
+    assert!(String::from_utf8(help.stdout)
+        .unwrap()
+        .contains("Exit codes: 0 done; 1 failed; 2 wrong usage; 3 refused; 4 partial; 75 busy."));
+}
+
 const REDACTED_TOKEN: &str = "[redacted]";
 
 #[test]
-fn usage_commands_scrub_their_warnings_limitations_and_linked_records() {
+fn linked_records_never_export_their_contents() {
+    let path = temp("linked.json");
     let key = fake_github();
-    // A linked session record holds what a session was asked and what it
-    // handed over, in words; its file names an unreadable session.
-    let receipt = value(cli(&["receipt", "--input", "examples/pi.jsonl"]));
-    let export = temp("secret-export.json");
-    let wrappers = serde_json::json!({"schema":"ohjaa-sessions.v1","sessions":[{"id":"oh-fixture","agent":"pi","intent":"ship it","task":format!("Deploy with {key} tonight."),"usage":[receipt]}],"unreadable":[key]});
-    std::fs::write(&export, serde_json::to_vec(&wrappers).unwrap()).unwrap();
-    let html = temp("secret-report.html");
-    let out = cli(&[
-        "report",
-        "--input",
-        "examples/pi.jsonl",
-        "--input",
-        export.to_str().unwrap(),
-        "--output",
-        html.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(4));
-    let report = std::fs::read_to_string(&html).unwrap();
-    assert!(!report.contains(&key), "{report}");
-    assert!(
-        report.contains("Deploy with [redacted] tonight."),
-        "{report}"
-    );
-    assert!(report.contains("could not read session &quot;[redacted]&quot;"));
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(!stderr.contains(&key), "{stderr}");
-    assert!(
-        stderr.contains("vessa: 2 secret-looking tokens redacted (github 2)\n"),
-        "{stderr}"
-    );
-    assert!(stderr
-        .lines()
-        .last()
-        .unwrap()
-        .starts_with("vessa: partial usage evidence (exit 4)"));
+    let data = serde_json::json!({"schema":"ohjaa-sessions.v1","sessions":[{"id":"linked","intent":key,"usage":[{"agent":"pi","session_id":"pi-demo","entries":[{"input_tokens":88}]}]}],"unreadable":[key]});
+    std::fs::write(&path, data.to_string()).unwrap();
     let out = cli(&[
         "sessions",
+        "--json",
         "--input",
         "examples/pi.jsonl",
         "--input",
-        export.to_str().unwrap(),
-        "--json",
+        path.to_str().unwrap(),
     ]);
     assert_eq!(out.status.code(), Some(4));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
-        v["sessions"][0]["ohjaa"][0]["task"],
-        "Deploy with [redacted] tonight."
+        v["sessions"][0]["ohjaa"],
+        serde_json::json!([{"id":"linked"}])
     );
     assert!(!v.to_string().contains(&key));
-    assert!(!String::from_utf8(out.stderr).unwrap().contains(&key));
-    std::fs::remove_file(html).unwrap();
-    std::fs::remove_file(export).unwrap();
-
-    // The limitations every command prints, which can name models: two
-    // snapshots of one request that disagree.
-    let snapshot = |model: &str, input: u64| serde_json::json!({"type":"assistant","uuid":format!("s{input}"),"requestId":"req_011Csecret","sessionId":"claude-secret","cwd":"/demo/widget","timestamp":"2026-09-30T09:01:00Z","message":{"id":"msg_011Csecret","role":"assistant","model":model,"content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":input,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
-    let path = transcript(
-        "secret-limitation.jsonl",
-        &[snapshot("demo-a", 1), snapshot(&key, 2)],
-    );
-    let out = cli(&["sessions", "--input", path.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(4));
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("conflicting usage"), "{stderr}");
-    assert!(stderr.contains("model demo-a then [redacted]"), "{stderr}");
-    assert!(!stderr.contains(&key), "{stderr}");
-    let out = cli(&["sessions", "--input", path.to_str().unwrap(), "--json"]);
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let limitations = v["sessions"][0]["limitations"].to_string();
-    assert!(
-        limitations.contains("model demo-a then [redacted]"),
-        "{limitations}"
-    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&key));
     std::fs::remove_file(path).unwrap();
 }
-
-/// `row` stamped at second `n` of the session, so many rows can follow one
-/// another in time.
 fn at_second(mut row: Value, n: u32) -> Value {
     row["timestamp"] = format!(
         "2026-09-30T{:02}:{:02}:{:02}Z",
@@ -4719,59 +2807,9 @@ fn a_key_split_by_a_character_a_terminal_hides_is_not_printed_joined() {
 }
 
 #[test]
-fn model_names_are_printed_scrubbed() {
-    // A model name comes from the transcript, or from the agent's status:
-    // printed scrubbed, as everything Vessa reads is.
-    let key = fake_github();
-    let record = serde_json::json!({"type":"assistant","uuid":"m1","requestId":"req_011Cmodel","sessionId":"claude-model","cwd":"/demo/widget","timestamp":"2026-09-30T09:01:00Z","message":{"id":"msg_011Cmodel","role":"assistant","model":key,"content":[{"type":"text","text":"Done."}],"usage":{"input_tokens":5,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
-    let path = transcript("model-secret.jsonl", &[record]);
-    let input = path.to_str().unwrap();
-    for args in [
-        &["usage"][..],
-        &["usage", "--json"],
-        &["usage", "--by-agent"],
-        &["usage", "--by-agent", "--json"],
-        &["sessions", "--json"],
-        &["stats"],
-        &["stats", "--json"],
-        &["status"],
-        &["status", "--json"],
-        &["receipt"],
-    ] {
-        let out = cli(&[args, &["--input", input]].concat());
-        assert_ne!(out.status.code(), Some(1), "{args:?}");
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(!stdout.contains(&key), "{args:?}: {stdout}");
-        assert!(!stderr.contains(&key), "{args:?}: {stderr}");
-        assert!(stdout.contains("[redacted]"), "{args:?}: {stdout}");
-    }
-    let html = temp("model-secret.html");
-    let out = cli(&[
-        "report",
-        "--input",
-        input,
-        "--output",
-        html.to_str().unwrap(),
-    ]);
-    assert_ne!(out.status.code(), Some(1));
-    let report = std::fs::read_to_string(&html).unwrap();
-    assert!(!report.contains(&key));
-    assert!(report.contains("[redacted]"));
-    std::fs::remove_file(html).unwrap();
-    std::fs::remove_file(path).unwrap();
-    // The status line cuts the names it shows: scrubbed before the cut.
-    let status = serde_json::json!({"session_id":"demo","model":{"display_name":format!("Demo {key}")},"cost":{"total_cost_usd":0.5}});
-    let out = statusline(status.to_string().into_bytes());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(!text.contains(&key), "{text}");
-    assert!(text.contains("Demo [redacted]"), "{text}");
-}
-
-#[test]
 fn an_error_vessa_prints_carries_no_secret() {
     let key = fake_github();
-    for command in ["usage", "status", "messages"] {
+    for command in ["sessions", "messages"] {
         let out = cli(&[
             command,
             "--input",
@@ -4802,135 +2840,4 @@ fn an_error_vessa_prints_carries_no_secret() {
         stderr.contains(&format!("native session {key} not found")),
         "{stderr}"
     );
-}
-
-/// All structured token views must omit money, including linked records' entries.
-fn assert_token_only(value: &Value) {
-    match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                assert!(
-                    ![
-                        "estimated_usd_micros",
-                        "estimate_basis",
-                        "credits",
-                        "billed",
-                        "known_estimated_usd_micros",
-                        "priced_records",
-                        "unpriced_records",
-                        "waste_upper_bound_usd_micros",
-                        "cost"
-                    ]
-                    .contains(&key.as_str()),
-                    "unexpected spending field: {key}"
-                );
-                assert_token_only(value);
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                assert_token_only(value);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[test]
-fn spending_is_absent_from_every_usage_view_and_the_removed_flag_is_rejected() {
-    for command in ["usage", "sessions", "status", "stats", "receipt"] {
-        let v = value(cli(&[command, "--input", "examples/pi.jsonl", "--json"]));
-        assert_token_only(&v);
-        let out = cli(&[command, "--input", "examples/pi.jsonl"]);
-        assert!(out.status.success());
-        let text = String::from_utf8(out.stdout).unwrap();
-        for label in [
-            "estimated=",
-            "billed=",
-            "credits=",
-            "estimate subtotal",
-            "Estimated waste",
-            "$",
-        ] {
-            assert!(!text.contains(label), "{command}: {text}");
-        }
-        for args in [
-            vec![command, "--rates", "removed.json"],
-            vec!["--rates", "removed.json", command],
-        ] {
-            let out = cli(&args);
-            assert_eq!(out.status.code(), Some(2));
-            assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument '--rates'"));
-            assert!(out.stdout.is_empty());
-        }
-    }
-    let v = value(cli(&["stats", "--input", "examples/pi.jsonl", "--json"]));
-    assert_eq!(v["schema"], "vessa-statistics.v2");
-    assert_eq!(v["buckets"][0]["records"], 2);
-    assert_eq!(v["buckets"][0]["entries"][0]["input_tokens"], 220);
-    let out = cli(&["stats", "--input", "examples/pi.jsonl"]);
-    assert!(String::from_utf8(out.stdout)
-        .unwrap()
-        .contains("2026-09 pi · 1 session · 2 usage records\n"));
-    let out = cli(&["--help"]);
-    assert!(!String::from_utf8(out.stdout).unwrap().contains("--rates"));
-}
-
-#[test]
-fn cost_fields_are_ignored_without_losing_tokens_or_the_linked_record() {
-    let input = temp("ignored-cost.jsonl");
-    let rows = include_str!("../examples/pi.jsonl").replace("0.002", "-99999999999.0");
-    std::fs::write(&input, rows).unwrap();
-    let mut receipt = value(cli(&["receipt", "--input", input.to_str().unwrap()]));
-    assert_eq!(receipt["entries"][0]["input_tokens"], 220);
-    assert_token_only(&receipt);
-    receipt["entries"][0]["estimated_usd_micros"] = 999999.into();
-    receipt["entries"][0]["estimate_basis"] = "some pricing".into();
-    receipt["entries"][0]["billed"] = serde_json::json!({"micros":999,"unit":"USD"});
-    receipt["entries"][0]["credits"] = serde_json::json!({"micros":999,"unit":"credit"});
-    let export = temp("priced-records.json");
-    std::fs::write(&export, serde_json::json!({"schema":"ohjaa-sessions.v1","sessions":[{"id":"oh-priced","agent":"pi","usage":[receipt]}],"unreadable":[]}).to_string()).unwrap();
-    let v = value(cli(&[
-        "usage",
-        "--input",
-        input.to_str().unwrap(),
-        "--input",
-        export.to_str().unwrap(),
-        "--json",
-    ]));
-    assert_eq!(v["schema"], "vessa-usage.v2");
-    assert_eq!(v["sessions"][0]["ohjaa"][0]["id"], "oh-priced");
-    assert_eq!(
-        v["sessions"][0]["ohjaa"][0]["usage"][0]["entries"][0]["input_tokens"],
-        220
-    );
-    assert_token_only(&v);
-    let html = temp("token-only.html");
-    let out = cli(&[
-        "report",
-        "--input",
-        input.to_str().unwrap(),
-        "--input",
-        export.to_str().unwrap(),
-        "--output",
-        html.to_str().unwrap(),
-    ]);
-    assert!(out.status.success());
-    let page = std::fs::read_to_string(&html).unwrap();
-    for removed in [
-        "estimated_usd_micros",
-        "estimate_basis",
-        "billed",
-        "credits",
-        "some pricing",
-        "spending",
-        "Estimated waste",
-        "$",
-    ] {
-        assert!(!page.contains(removed), "report contains {removed}");
-    }
-    assert!(page.contains("in=220 out=110 cache-read=400 cache-write=0"));
-    for path in [input, export, html] {
-        std::fs::remove_file(path).unwrap();
-    }
 }

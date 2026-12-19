@@ -2,7 +2,7 @@
 //!
 //! The human view ohjaa once kept moved here (ohjaa's 0.9.0 cut removed it;
 //! its step 5 names vessa as the home), built only from what vessa owns:
-//! the sessions the agents left on disk and the usage they recorded. A line
+//! the sessions the agents left on disk. A line
 //! reads nothing else — no git, no network, no other tool's state — and it
 //! starts nothing.
 //!
@@ -14,7 +14,7 @@
 //!
 //! `--always` prints now, whatever the cursor and stdout say — still never
 //! under an agent marker — and counts as shown. `--json` prints the
-//! `vessa-line.v1` record and changes nothing: inspection moves no cursor.
+//! `vessa-line.v2` record and changes nothing: inspection moves no cursor.
 //!
 //! What was shown is kept: the cursor in `$XDG_STATE_HOME/vessa/line.json`
 //! (or `~/.local/state/vessa/line.json`), and one record per shown line in
@@ -82,9 +82,6 @@ struct Line {
     /// subagents with them.
     sessions: usize,
     subagents: usize,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
     /// The gaps the reading said: sources that could not be listed, looked
     /// at or read, and what a reader could not settle, of all that may hold
     /// a session of the day.
@@ -105,7 +102,7 @@ struct Cursor {
 }
 
 const CURSOR_SCHEMA: &str = "vessa-line-cursor.v1";
-const LINE_SCHEMA: &str = "vessa-line.v1";
+const LINE_SCHEMA: &str = "vessa-line.v2";
 /// How long a collect's word on what waits still rides the line.
 const WAITING_WITHIN: chrono::TimeDelta = chrono::TimeDelta::seconds(12 * 3_600);
 
@@ -138,42 +135,16 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
     let mut warnings = warnings.to_vec();
     warnings.extend(read);
     let (sessions, subagents) = model::count(&of_the_day);
-    // Tokens are a sum of what was recorded, by `model::add`'s rule: an
-    // entry that lacks a category makes that category unknown, never a
-    // complete-looking total. No entries at all is no usage recorded.
-    let (mut entries, mut input, mut output, mut cache_read) =
-        (0usize, Some(0u64), Some(0u64), Some(0u64));
-    for session in &of_the_day {
-        for usage in &session.usage {
-            entries += 1;
-            input = model::add(input, usage.entry.input_tokens)?;
-            output = model::add(output, usage.entry.output_tokens)?;
-            cache_read = model::add(cache_read, usage.entry.cache_read_tokens)?;
-        }
-    }
-    let unknown = |sum: Option<u64>| if entries == 0 { None } else { sum };
-    let (input, output, cache_read) = (unknown(input), unknown(output), unknown(cache_read));
     let limited = of_the_day
         .iter()
         .filter(|session| !session.limitations.is_empty())
         .count();
-    let text = text(
-        sessions,
-        subagents,
-        input,
-        output,
-        cache_read,
-        warnings.len(),
-        limited,
-    );
+    let text = text(sessions, subagents, warnings.len(), limited);
     let line = Line {
         schema: LINE_SCHEMA,
         day: today.to_string(),
         sessions,
         subagents,
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
         warnings: warnings.len(),
         limited,
         text: text.clone(),
@@ -227,15 +198,7 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
 }
 
 /// What the day's line says.
-fn text(
-    sessions: usize,
-    subagents: usize,
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-    warnings: usize,
-    limited: usize,
-) -> String {
+fn text(sessions: usize, subagents: usize, warnings: usize, limited: usize) -> String {
     let mut said = String::new();
     if sessions == 0 {
         said.push_str("no agent sessions recorded today");
@@ -250,16 +213,6 @@ fn text(
         };
         said.push_str(&counted);
         said.push_str(" today");
-        match (input, output) {
-            (Some(input), Some(output)) => {
-                said.push_str(&format!(" · {} in", magnitude(input)));
-                if let Some(cache_read) = cache_read.filter(|cache| *cache > 0) {
-                    said.push_str(&format!(" · {} cached", magnitude(cache_read)));
-                }
-                said.push_str(&format!(" · {} out", magnitude(output)));
-            }
-            _ => said.push_str(" · no usage recorded"),
-        }
     }
     if warnings > 0 || limited > 0 {
         said.push_str("; not all read: ");
@@ -278,34 +231,10 @@ fn text(
     said
 }
 
-/// A token count for a person: plain below a thousand, then `k` and `M`,
-/// one decimal while the count is small enough for it to say something
-/// (1.2k, 9.9k) and a whole number from there (302k, 12M).
-pub(crate) fn magnitude(tokens: u64) -> String {
-    let count = tokens as f64;
-    let (divided, suffix) = if count < 1_000.0 {
-        return tokens.to_string();
-    } else if count < 1_000_000.0 {
-        (count / 1_000.0, "k")
-    } else {
-        (count / 1_000_000.0, "M")
-    };
-    if divided < 10.0 {
-        format!("{divided:.1}{suffix}")
-    } else {
-        format!("{}{suffix}", divided.round() as u64)
-    }
-}
-
 /// The sessions started on `today` (UTC), with the warnings their reading
 /// gave. Only what was written since the day began is read
 /// ([`crate::import::read_for_day`]); every transcript is read, as every
-/// other reader reads them, when one of two signs says older transcripts
-/// decide how a session of the day counts: usage dated before the day (a
-/// copy of older history, which counts with the session it came from), or a
-/// session id an older transcript holds too (a session resumed into a new
-/// file, which counts on the day it started). A copy stamped with the day's
-/// own time shows neither sign, and counts as the day's.
+/// other reader reads them, when a session resumed from an older file.
 fn of_the_day(
     paths: &[PathBuf],
     today: chrono::NaiveDate,
@@ -324,13 +253,6 @@ fn of_the_day(
     };
     let day = crate::import::read_for_day(paths, began);
     let sessions = pick(&day.report.sessions);
-    let copied = sessions.iter().flat_map(|s| &s.usage).any(|usage| {
-        usage
-            .at
-            .as_deref()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .is_some_and(|at| at < began)
-    });
     // Headers alone tell an older transcript's sessions, at little cost.
     let resumed = || {
         let ours: std::collections::HashSet<(&str, &str)> = sessions
@@ -342,7 +264,7 @@ fn of_the_day(
             .iter()
             .any(|s| ours.contains(&(s.agent.as_str(), s.id.as_str())))
     };
-    if copied || (!sessions.is_empty() && !day.older.is_empty() && resumed()) {
+    if !sessions.is_empty() && !day.older.is_empty() && resumed() {
         let report = crate::import::read(paths)?;
         return Ok((pick(&report.sessions), report.warnings));
     }
@@ -447,21 +369,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn magnitudes_read_as_a_person_reads_them() {
-        assert_eq!(magnitude(0), "0");
-        assert_eq!(magnitude(999), "999");
-        assert_eq!(magnitude(1_200), "1.2k");
-        assert_eq!(magnitude(9_940), "9.9k");
-        assert_eq!(magnitude(302_000), "302k");
-        assert_eq!(magnitude(1_400_000), "1.4M");
-        assert_eq!(magnitude(12_300_000), "12M");
-    }
-
-    #[test]
     fn an_empty_day_says_so_and_gaps_are_never_an_all_clear() {
-        let said = text(0, 0, None, None, None, 0, 0);
+        let said = text(0, 0, 0, 0);
         assert_eq!(said, "no agent sessions recorded today");
-        let said = text(0, 0, None, None, None, 1, 0);
+        let said = text(0, 0, 1, 0);
         assert_eq!(
             said,
             "no agent sessions recorded today; not all read: 1 source warning"
@@ -469,19 +380,8 @@ mod tests {
     }
 
     #[test]
-    fn a_day_is_counted_with_its_usage_and_its_limits() {
-        let said = text(3, 2, Some(1_400_000), Some(302_000), Some(12_300_000), 0, 0);
-        assert_eq!(
-            said,
-            "3 sessions · 2 subagents today · 1.4M in · 12M cached · 302k out"
-        );
-        let said = text(1, 0, Some(1_200), Some(300), None, 2, 1);
-        assert_eq!(
-            said,
-            "1 session today · 1.2k in · 300 out; not all read: 2 source warnings, 1 session with limitations"
-        );
-        let said = text(1, 0, None, None, None, 0, 0);
-        assert_eq!(said, "1 session today · no usage recorded");
+    fn today_names_session_families() {
+        assert_eq!(text(3, 2, 0, 0), "3 sessions · 2 subagents today");
     }
 
     #[test]

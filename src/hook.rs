@@ -69,11 +69,9 @@ pub fn install() -> Result<i32> {
     };
     let folder = Path::new(common).join("hooks");
     if Path::new(active) != folder {
-        eprintln!(
-            "vessa hook install: refusing: core.hooksPath sends git to {active}, so hooks in {} would never run; unset it, or call `vessa hook prepare-commit-msg \"$@\"` and `vessa hook post-commit` from the corresponding hooks there",
-            folder.display()
-        );
-        return Ok(1);
+        crate::diagnostic(3, &crate::scrub::Redactions::default().text(&format!("vessa hook install: refusing: core.hooksPath sends git to {active}, so hooks in {} would never run; unset it, or call `vessa hook prepare-commit-msg \"$@\"` and `vessa hook post-commit` from the corresponding hooks there",
+            folder.display())), None);
+        return Ok(3);
     }
     let hooks = [
         (folder.join("prepare-commit-msg"), prepare_script()),
@@ -90,11 +88,15 @@ pub fn install() -> Result<i32> {
                 } else {
                     "exists, and vessa did not write it"
                 };
-                eprintln!(
-                    "vessa hook install: refusing: {} {why}; neither hook changed",
-                    path.display()
+                crate::diagnostic(
+                    3,
+                    &crate::scrub::Redactions::default().text(&format!(
+                        "vessa hook install: refusing: {} {why}; neither hook changed",
+                        path.display()
+                    )),
+                    None,
                 );
-                return Ok(1);
+                return Ok(3);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing.push((path, wanted));

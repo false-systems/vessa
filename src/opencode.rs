@@ -62,13 +62,6 @@ pub struct Facts {
     /// When its newest message was created, in milliseconds; none when it
     /// has none.
     pub last: Option<i64>,
-    /// Of a fork, the messages opencode copied into it from the session it
-    /// was forked from: by `seq`, the id of the message each copies.
-    /// opencode copies that session's messages up to the fork, each under a
-    /// new id but with its `seq`, creation time and data, so a message of
-    /// the fork whose origin holds one at its `seq` created at the same
-    /// time is a copy of that one.
-    pub copied: BTreeMap<usize, String>,
     /// Of a fork whose origin is not in the store: that origin.
     pub lost_origin: Option<String>,
 }
@@ -144,22 +137,6 @@ pub fn sessions(store: &Path) -> Result<(Vec<Stored>, Vec<String>)> {
     let fork = if forks { "fork_session_id" } else { "null" };
     // Each fork's copies: its messages its origin holds at the same `seq`,
     // created at the same time, with the id of the one each copies.
-    let mut copied: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
-    if forks {
-        for row in query(
-            store,
-            "select f.session_id as sid, f.seq as seq, o.id as origin from session_message f join session_v2 s on s.id = f.session_id join session_message o on o.session_id = s.fork_session_id and o.seq = f.seq and o.time_created = f.time_created where s.fork_session_id is not null",
-        )? {
-            let seq = row["seq"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .context("a message without a valid seq")?;
-            copied
-                .entry(text(&row, "sid")?)
-                .or_default()
-                .insert(seq, text(&row, "origin")?);
-        }
-    }
     let mut sessions = Vec::new();
     for row in query(
         store,
@@ -175,7 +152,6 @@ pub fn sessions(store: &Path) -> Result<(Vec<Stored>, Vec<String>)> {
         let parent = started_by.clone().or_else(|| row["fork"].as_str().map(str::to_owned));
         let facts = Facts {
             last: row["last"].as_i64(),
-            copied: copied.remove(&id).unwrap_or_default(),
             lost_origin: row["fork"]
                 .as_str()
                 .filter(|_| row["found"].as_i64() != Some(1))
@@ -195,10 +171,11 @@ pub fn sessions(store: &Path) -> Result<(Vec<Stored>, Vec<String>)> {
                     .map(|t| t.to_rfc3339()),
                 cwd: row["directory"].as_str().unwrap_or_default().to_owned(),
                 source: store.display().to_string(),
-                usage: Vec::new(),
+                // The latest message may be a prompt awaiting a reply. The
+                // response scan intentionally reads only structured tool calls.
+                last_at: row["last"].as_i64().and_then(chrono::DateTime::from_timestamp_millis),
                 limitations: Vec::new(),
                 ohjaa: Vec::new(),
-                work: Vec::new(),
                 entrypoint: None,
                 originator: None,
                 // opencode's store records no branch.
@@ -212,8 +189,6 @@ pub fn sessions(store: &Path) -> Result<(Vec<Stored>, Vec<String>)> {
                     .into_iter()
                     .collect(),
                 launched: Vec::new(),
-                counted_elsewhere: 0,
-                synthetic: Default::default(),
                 partly_sidechain: false,
             },
         });
@@ -253,11 +228,7 @@ pub fn records(store: &Path, session: &str) -> Result<Vec<(usize, Value)>> {
 /// Each session's records, by session id.
 pub type BySession = BTreeMap<String, Vec<(usize, Value)>>;
 
-/// Every session's model responses (`assistant` and `compaction` messages),
-/// by session, as [`records`] gives them but with only the `tokens` and
-/// `model` of their data, and the `paths` its tool parts name in their
-/// input (`state.input.path` or `filePath`): what usage and `share` read,
-/// in one query for the whole store. No other words of a message are read.
+/// Read timestamps and tool paths, not message text, for the whole store.
 /// Each part is read through the message's own data by its path
 /// (`fullkey`), never parsed on its own: a part that is a bare string is
 /// passed over, where parsing it would fail the whole query.
@@ -265,22 +236,17 @@ pub type BySession = BTreeMap<String, Vec<(usize, Value)>>;
 pub fn responses(store: &Path) -> Result<BySession> {
     let rows = query(
         store,
-        "select session_id, id, type, seq, time_created, json_valid(data) as valid, case when json_valid(data) then json_extract(data, '$.tokens') end as tokens, case when json_valid(data) then json_extract(data, '$.model') end as model, case when json_valid(data) and json_type(data, '$.content') = 'array' then (select json_group_array(p) from (select coalesce(json_extract(data, c.fullkey || '.state.input.path'), json_extract(data, c.fullkey || '.state.input.filePath')) as p from json_each(data, '$.content') as c where c.type = 'object' and json_extract(data, c.fullkey || '.type') = 'tool') where typeof(p) = 'text') end as paths from session_message where type in ('assistant', 'compaction') order by session_id, seq, id",
+        "select session_id, id, type, seq, time_created, json_valid(data) as valid, case when json_valid(data) and json_type(data, '$.content') = 'array' then (select json_group_array(p) from (select coalesce(json_extract(data, c.fullkey || '.state.input.path'), json_extract(data, c.fullkey || '.state.input.filePath')) as p from json_each(data, '$.content') as c where c.type = 'object' and json_extract(data, c.fullkey || '.type') = 'tool') where typeof(p) = 'text') end as paths from session_message where type in ('assistant', 'compaction') order by session_id, seq, id",
     )?;
     let mut by_session = BySession::new();
     for row in rows {
         let mut record = message(&row)?;
         if row["valid"].as_i64() == Some(1) {
-            let mut data = serde_json::Map::new();
-            for field in ["tokens", "model", "paths"] {
-                let value = match &row[field] {
-                    Value::String(json) => serde_json::from_str(json)
-                        .with_context(|| format!("{field} is not JSON"))?,
-                    other => other.clone(),
-                };
-                data.insert(field.into(), value);
-            }
-            record.1["data"] = Value::Object(data);
+            let paths = match &row["paths"] {
+                Value::String(json) => serde_json::from_str(json).context("paths is not JSON")?,
+                other => other.clone(),
+            };
+            record.1["data"] = serde_json::json!({ "paths": paths });
         } else {
             record.1["malformed"] = "its data is not JSON".into();
         }

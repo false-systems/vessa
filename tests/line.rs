@@ -96,7 +96,7 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
-fn a_day_is_said_with_its_sessions_and_usage_and_kept_in_the_log() {
+fn a_day_is_said_with_its_sessions_and_kept_in_the_log() {
     let state = temp("state");
     std::fs::create_dir_all(&state).unwrap();
     let given = temp("given");
@@ -107,23 +107,22 @@ fn a_day_is_said_with_its_sessions_and_usage_and_kept_in_the_log() {
     let out = line(&["line", "--json"], &state, given.to_str().unwrap());
     assert!(out.status.success());
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(record["schema"], "vessa-line.v1");
+    assert_eq!(record["schema"], "vessa-line.v2");
     assert_eq!(record["sessions"], 1);
     assert_eq!(record["subagents"], 0);
-    assert_eq!(record["input_tokens"], 1_400_000);
-    assert_eq!(record["output_tokens"], 302_000);
-    assert_eq!(record["text"], "1 session today · 1.4M in · 302k out");
+    assert!(!record.to_string().contains("_tokens"));
+    assert_eq!(record["text"], "1 session today");
     assert!(!state.join("vessa/line.json").exists());
 
     // --always says it to a person, and keeps the cursor and the log.
     let out = line(&["line", "--always"], &state, given.to_str().unwrap());
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "1 session today · 1.4M in · 302k out");
+    assert_eq!(stdout(&out), "1 session today");
     let cursor: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/line.json")).unwrap())
             .unwrap();
     assert_eq!(cursor["schema"], "vessa-line-cursor.v1");
-    assert_eq!(cursor["line"], "1 session today · 1.4M in · 302k out");
+    assert_eq!(cursor["line"], "1 session today");
     assert_eq!(cursor["day"], now().date_naive().to_string());
     let log = std::fs::read_to_string(state.join("vessa/line-log.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 1);
@@ -135,14 +134,14 @@ fn a_day_is_said_with_its_sessions_and_usage_and_kept_in_the_log() {
         serde_json::to_string_pretty(&serde_json::json!({
             "schema": "vessa-line-cursor.v1",
             "day": "2001-01-01",
-            "line": "1 session today · 1.4M in · 302k out",
+            "line": "1 session today",
             "shown_at": "2001-01-01T00:00:00+00:00"
         }))
         .unwrap(),
     )
     .unwrap();
     let out = line(&["line", "--always"], &state, given.to_str().unwrap());
-    assert_eq!(stdout(&out), "1 session today · 1.4M in · 302k out");
+    assert_eq!(stdout(&out), "1 session today");
     let log = std::fs::read_to_string(state.join("vessa/line-log.jsonl")).unwrap();
     assert_eq!(log.lines().count(), 2);
     std::fs::remove_dir_all(state).unwrap();
@@ -214,7 +213,7 @@ fn a_transcript_last_written_before_the_day_is_not_read() {
         .unwrap();
     let out = line(&["line", "--always"], &state, given.to_str().unwrap());
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "1 session today · 10 in · 10 out");
+    assert_eq!(stdout(&out), "1 session today");
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -329,7 +328,7 @@ fn a_session_of_the_day_holding_an_older_request_counts_it_with_its_session() {
     );
     let out = line(&["line", "--always"], &state, given.to_str().unwrap());
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "1 session today · 7 in · 7 out");
+    assert_eq!(stdout(&out), "1 session today");
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -357,7 +356,7 @@ fn a_gap_is_said_once() {
     assert!(out.status.success());
     assert_eq!(
         stdout(&out),
-        "1 session today · 10 in · 10 out; not all read: 1 source warning"
+        "1 session today; not all read: 1 source warning"
     );
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
@@ -376,13 +375,7 @@ fn records_naming_an_older_session_are_linked_as_before() {
     )
     .unwrap();
     written_hours_ago(&pi, 72);
-    let receipt = Command::new(env!("CARGO_BIN_EXE_vessa"))
-        .args(["receipt", "--input"])
-        .arg(&pi)
-        .output()
-        .unwrap();
-    assert!(receipt.status.success());
-    let receipt: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    let receipt = serde_json::json!({"agent":"pi","session_id":"pi-demo"});
     let records = given.with_extension("json");
     let linked = serde_json::json!({"schema": "ohjaa-sessions.v1",
         "sessions": [{"id": "oh-old", "agent": "pi", "usage": [receipt]}], "unreadable": []});
@@ -409,7 +402,7 @@ fn a_records_file_given_is_still_read() {
     assert!(out.status.success());
     assert_eq!(
         stdout(&out),
-        "1 session today · 10 in · 10 out; not all read: 1 source warning"
+        "1 session today; not all read: 1 source warning"
     );
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();

@@ -2,7 +2,7 @@
 
 Run `toimija enter` first in this repository.
 
-Rust only. Local usage accounting and reporting; no agent execution authority.
+Rust only. Local session traces and activity reporting; no agent execution authority.
 Preserve source references and unknown values. No spending features: do not import or calculate prices, currency estimates, credits or billing.
 Vessa is the one reader of agent conversations: `messages` lists what people
 typed, on demand, and keeps nothing. Everything Vessa prints of what was
@@ -20,11 +20,11 @@ never stops a commit: on any error it adds nothing, says so on stderr and
 exits 0. `messages --commit` lists the words, on this machine only.
 
 `share` never writes what anyone wrote, a path or the machine's name.
-It adds, under the repository's own `refs/vessa/usage/`,
+It adds, under the repository's own `refs/vessa/traces/`,
 the person's sessions of the repository that are new or changed: those
 recorded inside the clone's worktrees, or whose structured tool calls name
 a file in them (never free text; those paths stay on the machine), with
-their session ids, token counts, times, agent, provider, model and branch
+their session ids, times, agent, coverage and branch
 names, and the person's git name and email. A share never rewrites an earlier one; the ref's
 history is the record. `team` reads only what was shared, never anyone's
 session files.
@@ -43,7 +43,7 @@ GitHub not read is a gap, exit 4, never "none open". No database or
 daemon. That GitHub question (from `collect`, or a `digest` that
 collects) names those owners. `share` and `team` use the network only
 through git, only while they run, and only to push or fetch
-`refs/vessa/usage/*`. Every other command works offline. opencode's SQLite store is read with the `sqlite3` command,
+`refs/vessa/traces/*`. Every other command works offline. opencode's SQLite store is read with the `sqlite3` command,
 read-only; Vessa takes no SQLite dependency. Tests that make such a store
 need `sqlite3` on PATH, and CI installs it. Never commit real transcripts or reports; use synthetic fixtures.
 Validate with cargo fmt --check, cargo clippy --all-targets -- -D warnings,

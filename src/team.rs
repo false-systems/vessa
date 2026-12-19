@@ -1,20 +1,20 @@
-//! Team usage: what each person's agents used in one repository, shared
-//! through that repository's own git refs. Whoever can push to it is its
+//! Session traces shared via separate Git refs.
+//! Whoever can push to it is its
 //! team; there is no server.
 //!
-//! `share` adds a commit to `refs/vessa/usage/<key>` whose one file holds
+//! `share` adds a commit to `refs/vessa/traces/<key>` whose one file holds
 //! the person's session records that are new or changed since their latest
 //! record, and pushes that ref. Nothing written is ever rewritten: the
 //! ref's history is the record. `team` fetches every person's ref into
-//! `refs/vessa/remotes/<remote>/usage/` and reads each history, keeping the
+//! `refs/vessa/remotes/<remote>/traces/` and reads each history, keeping the
 //! latest record of each session. Pushing and fetching those refs is these
 //! two commands' only network use (`collect` asks GitHub, apart). A record holds
-//! counts, times, the names of agents, providers, models and branches,
+//! times, the names of agents and branches,
 //! native session ids and the person's git name and email: no words, no
 //! path, no machine name.
 
-use crate::model::{self, Entry};
-use crate::render::{for_terminal as clean, many, usage_line};
+use crate::model;
+use crate::render::{for_terminal as clean, many};
 use crate::scrub::Redactions;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,13 +24,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 /// The record's schema.
-const RECORD: &str = "vessa-team-usage.v1";
+const RECORD: &str = "vessa-team-trace.v1";
 /// The schema of `team --json`.
-const TEAM: &str = "vessa-team.v1";
+const TEAM: &str = "vessa-team.v2";
 /// The record's one file in each commit.
-const FILE: &str = "usage.json";
+const FILE: &str = "traces.json";
 /// Where each person's share is kept, by key.
-const SHARED: &str = "refs/vessa/usage/";
+const SHARED: &str = "refs/vessa/traces/";
 
 /// What every fetch is given, so it fetches the refspec it names and
 /// nothing else, whatever this clone's settings say: no tags, no
@@ -45,7 +45,7 @@ const ONLY_THE_REFSPEC: [&str; 4] = [
 /// Where `remote`'s shares are fetched to: apart from [`SHARED`], so a
 /// forced fetch never replaces this clone's own share.
 fn fetched(remote: &str) -> String {
-    format!("refs/vessa/remotes/{remote}/usage/")
+    format!("refs/vessa/remotes/{remote}/traces/")
 }
 
 /// One share: the one file of a commit on the person's ref.
@@ -54,8 +54,6 @@ struct Record {
     schema: String,
     person: Person,
     shared_at: String,
-    /// Each session's entries include its subagents'. Always true.
-    entries_include_subagents: bool,
     /// Warnings of this share alone: sources vessa could not read, sessions
     /// of this repository among them, maybe; and one more when sessions were
     /// left out for their id.
@@ -70,16 +68,15 @@ struct Person {
     email: String,
 }
 
-/// One session with its subagents, in numbers, as it stood when shared.
+/// One session with its subagents, as it stood when shared.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Shared {
     agent: String,
     id: String,
     started_at: Option<String>,
-    /// The time of its latest usage record, its subagents' included.
+    /// Latest observed activity, including subagents.
     ended_at: Option<String>,
     branch: Option<String>,
-    /// The subagents its entries include.
     subagents: Vec<Subagent>,
     /// How many repositories it touched, when more than one: it counts in
     /// full in each.
@@ -88,15 +85,13 @@ struct Shared {
     partial: bool,
     /// vessa's limitations of this session, by kind (see [`kind`]).
     limitations: BTreeMap<String, usize>,
-    entries: Vec<Entry>,
 }
 
-/// A subagent a session's entries include: its native id, and its own
-/// numbers, as `vessa status` shows them.
+/// A subagent link carries no transcript or model data.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Subagent {
     id: String,
-    entries: Vec<Entry>,
+    ended_at: Option<String>,
 }
 
 /// What `vessa share` was asked.
@@ -114,8 +109,6 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
     let mut here = Here::clone()?;
     let person = person()?;
     let key = key(&person.email)?;
-    // Every session is read, as `vessa usage` reads them, so each is counted
-    // as it counts it; those of this repository are then chosen.
     let mut report = crate::import::read(paths)?;
     report.warnings.extend(not_installed);
     let mut found = crate::scrub::report(&mut report);
@@ -193,7 +186,6 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
         schema: RECORD.into(),
         person,
         shared_at: show(chrono::DateTime::from_timestamp(i64::try_from(now)?, 0).context("clock")?),
-        entries_include_subagents: true,
         source_warnings,
         sessions: new,
     };
@@ -216,7 +208,7 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
         }
         if code == 4 {
             eprintln!(
-                "vessa: partial usage evidence (exit 4): {} with limitations, {source_warnings} source {}",
+                "vessa: partial trace evidence (exit 4): {} with limitations, {source_warnings} source {}",
                 many(partial.len(), "session"),
                 if source_warnings == 1 { "warning" } else { "warnings" },
             );
@@ -326,63 +318,27 @@ fn shared(family: &model::Family, repositories: usize, found: &mut Redactions) -
     for said in family.limitations() {
         *limitations.entry(kind(&said).to_owned()).or_insert(0) += 1;
     }
-    let entries = named_entries(family.totals()?, found)?;
     // Sessions come in id order, so a session's subagents do too.
     let subagents = family
         .subagents
         .iter()
-        .map(|s| {
-            Ok(Subagent {
-                id: s.id.clone(),
-                entries: named_entries(model::aggregate(s)?, found)?,
-            })
+        .map(|s| Subagent {
+            id: s.id.clone(),
+            ended_at: s.last_at.map(show),
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     Ok(Shared {
         agent: main.agent.clone(),
         // Checked by `share`: the id is written as it is.
         id: main.id.clone(),
         started_at: main.started_at.as_deref().and_then(time).map(show),
-        ended_at: family
-            .usage()
-            .filter_map(|u| u.at.as_deref().and_then(time))
-            .max()
-            .map(show),
+        ended_at: family.last_at().map(show),
         branch: main.branch.as_deref().map(|b| branch(b, found)),
         subagents,
         repositories_touched: (repositories > 1).then_some(repositories),
         partial: !limitations.is_empty(),
         limitations,
-        entries,
     })
-}
-
-/// `entries` with their names as the record keeps them; names withheld
-/// alike are one entry.
-fn named_entries(entries: Vec<Entry>, found: &mut Redactions) -> Result<Vec<Entry>> {
-    let mut by_name: BTreeMap<(String, String), Entry> = BTreeMap::new();
-    for e in entries {
-        let provider = name(&e.provider, found);
-        let model = model_name(&e.provider, &e.model, found);
-        match by_name.entry((provider.clone(), model.clone())) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(Entry {
-                    provider,
-                    model,
-                    ..e
-                });
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let total = slot.get_mut();
-                total.input_tokens = model::add(total.input_tokens, e.input_tokens)?;
-                total.output_tokens = model::add(total.output_tokens, e.output_tokens)?;
-                total.cache_read_tokens = model::add(total.cache_read_tokens, e.cache_read_tokens)?;
-                total.cache_write_tokens =
-                    model::add(total.cache_write_tokens, e.cache_write_tokens)?;
-            }
-        }
-    }
-    Ok(by_name.into_values().collect())
 }
 
 /// A branch name a transcript gives, as the record keeps it: as it is when
@@ -429,29 +385,13 @@ fn ref_name(name: &str) -> bool {
 
 /// A provider name a transcript gives, as the record keeps it: scrubbed of
 /// secrets, and `[path]` when it reads as one.
+#[cfg(test)]
 fn name(text: &str, found: &mut Redactions) -> String {
     let text = found.text(text);
     if path_like(&text) {
         "[path]".into()
     } else {
         text
-    }
-}
-
-/// A model name, as [`name`] keeps it, except the one shape with a
-/// separator that vessa itself writes: its provider, `/`, then the model,
-/// as in `anthropic/claude-…` under the provider `anthropic`.
-fn model_name(provider: &str, model: &str, found: &mut Redactions) -> String {
-    let model = found.text(model);
-    let composed = !path_like(provider)
-        && model
-            .strip_prefix(provider)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| !rest.is_empty() && !path_like(rest));
-    if composed || !path_like(&model) {
-        model
-    } else {
-        "[path]".into()
     }
 }
 
@@ -534,29 +474,19 @@ fn kind(said: &str) -> &'static str {
             };
         }
     }
-    const OPENINGS: [(&str, &str); 8] = [
-        ("conflicting usage ", "conflicting_usage"),
-        ("No usage records found", "no_usage_recorded"),
-        ("No usage of its own", "counted_with_another_session"),
+    const OPENINGS: [(&str, &str); 4] = [
         ("Codex subagent lineage loops", "lineage_loop"),
         ("opencode subagent lineage loops", "lineage_loop"),
         (
             "its transcript and another session's hold copies",
             "copied_launch_records",
         ),
-        ("cache_write_input_tokens is non-zero", "codex_cache_writes"),
         ("messages unreadable", "messages_unreadable"),
     ];
     for (opening, kind) in OPENINGS {
         if own.starts_with(opening) {
             return kind;
         }
-    }
-    // "N of its M requests were counted with another session (…)".
-    if own.starts_with(|c: char| c.is_ascii_digit())
-        && own.contains(" counted with another session (")
-    {
-        return "counted_with_another_session";
     }
     "other"
 }
@@ -1138,7 +1068,6 @@ fn push(remote: &str, mine: &str, tracked: &str, commit: &str) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum By {
     Agent,
-    Model,
     Week,
     Branch,
 }
@@ -1148,7 +1077,6 @@ impl By {
         match by {
             None => "person",
             Some(By::Agent) => "agent",
-            Some(By::Model) => "model",
             Some(By::Week) => "week",
             Some(By::Branch) => "branch",
         }
@@ -1157,7 +1085,6 @@ impl By {
     /// What a group stands for when its key is unknown.
     fn unknown(by: Option<By>) -> &'static str {
         match by {
-            Some(By::Model) => "(no usage recorded)",
             Some(By::Week) => "(undated)",
             Some(By::Branch) => "(no branch recorded)",
             _ => "(unknown)",
@@ -1198,7 +1125,7 @@ impl Shares {
 
 type SessionKey = (String, String, String);
 
-/// Sessions summed by agent, provider and model.
+/// Distinct session families, grouped without reading any conversation.
 #[derive(Default)]
 struct Group {
     key: Option<String>,
@@ -1207,11 +1134,10 @@ struct Group {
     partial: BTreeSet<SessionKey>,
     /// Sessions that touched several repositories.
     several: BTreeSet<SessionKey>,
-    lines: BTreeMap<(String, String, String), (Entry, BTreeSet<SessionKey>)>,
 }
 
 impl Group {
-    fn add(&mut self, who: &str, s: &Shared, entry: Option<&Entry>) -> Result<()> {
+    fn add(&mut self, who: &str, s: &Shared) {
         let id = (who.to_owned(), s.agent.clone(), s.id.clone());
         self.people.insert(who.to_owned());
         self.sessions.insert(id.clone());
@@ -1221,62 +1147,14 @@ impl Group {
         if s.repositories_touched.is_some() {
             self.several.insert(id.clone());
         }
-        let Some(e) = entry else {
-            return Ok(());
-        };
-        let (total, sessions) = self
-            .lines
-            .entry((s.agent.clone(), e.provider.clone(), e.model.clone()))
-            .or_insert_with(|| {
-                (
-                    Entry {
-                        provider: e.provider.clone(),
-                        model: e.model.clone(),
-                        input_tokens: Some(0),
-                        output_tokens: Some(0),
-                        cache_read_tokens: Some(0),
-                        cache_write_tokens: Some(0),
-                    },
-                    BTreeSet::new(),
-                )
-            });
-        total.input_tokens = model::add(total.input_tokens, e.input_tokens)?;
-        total.output_tokens = model::add(total.output_tokens, e.output_tokens)?;
-        total.cache_read_tokens = model::add(total.cache_read_tokens, e.cache_read_tokens)?;
-        total.cache_write_tokens = model::add(total.cache_write_tokens, e.cache_write_tokens)?;
-        sessions.insert(id);
-        Ok(())
     }
 
     fn json(&self) -> serde_json::Value {
-        let entries: Vec<serde_json::Value> = self
-            .lines
-            .iter()
-            .map(|((agent, _, _), (e, sessions))| {
-                serde_json::json!({
-                    "agent": agent, "provider": e.provider, "model": e.model,
-                    "input_tokens": e.input_tokens, "output_tokens": e.output_tokens,
-                    "cache_read_tokens": e.cache_read_tokens, "cache_write_tokens": e.cache_write_tokens,
-                    "sessions": sessions.len(),
-                })
-            })
-            .collect();
         serde_json::json!({
             "key": self.key, "people": self.people.len(), "sessions": self.sessions.len(),
             "partial_sessions": self.partial.len(),
-            "sessions_in_several_repositories": self.several.len(), "entries": entries,
+            "sessions_in_several_repositories": self.several.len(),
         })
-    }
-
-    fn print(&self) {
-        for ((agent, _, _), (entry, sessions)) in &self.lines {
-            println!(
-                "  {} {} · {}",
-                clean(agent),
-                usage_line(entry),
-                many(sessions.len(), "session")
-            );
-        }
     }
 }
 
@@ -1413,17 +1291,13 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
         let Some((person, shared_at, source_warnings)) = newest else {
             continue;
         };
-        // A subagent is counted with the session that names it: a record of
-        // it alone gives way, and is counted here. One shared after that
-        // session's record, with other numbers than that record holds for
-        // it, or partial, went on after: what it says is not counted, so the
-        // person is partial.
-        let mut named: BTreeMap<(String, String), (usize, Vec<Entry>)> = BTreeMap::new();
+        // A later subagent trace can make its parent snapshot incomplete.
+        let mut named = BTreeMap::new();
         for (at, s) in latest.values() {
             for sub in &s.subagents {
                 named.insert(
                     (s.agent.clone(), sub.id.clone()),
-                    (*at, sub.entries.clone()),
+                    (*at, sub.ended_at.clone()),
                 );
             }
         }
@@ -1431,7 +1305,7 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
             .iter()
             .filter(|(key, (at, s))| {
                 named.get(*key).is_some_and(|(session_at, held)| {
-                    at < session_at && (&s.entries != held || s.partial)
+                    at < session_at && (&s.ended_at != held || s.partial)
                 })
             })
             .count();
@@ -1479,31 +1353,21 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
             });
         }
         for s in &share.sessions {
-            let mut add = |key: Option<String>, entry: Option<&Entry>| -> Result<()> {
-                let at = *index.entry(key.clone()).or_insert_with(|| {
-                    groups.push(Group {
-                        key,
-                        ..Group::default()
-                    });
-                    groups.len() - 1
-                });
-                groups[at].add(&share.key, s, entry)
-            };
-            let key = |entry: Option<&Entry>| match by {
+            let key = match by {
                 None => Some(share.key.clone()),
                 Some(By::Agent) => Some(s.agent.clone()),
-                Some(By::Model) => entry.map(|e| format!("{}/{}", e.provider, e.model)),
                 Some(By::Week) => s.started_at.as_deref().and_then(week),
                 Some(By::Branch) => s.branch.clone(),
             };
-            if s.entries.is_empty() {
-                add(key(None), None)?;
-                total.add(&share.key, s, None)?;
-            }
-            for entry in &s.entries {
-                add(key(Some(entry)), Some(entry))?;
-                total.add(&share.key, s, Some(entry))?;
-            }
+            let at = *index.entry(key.clone()).or_insert_with(|| {
+                groups.push(Group {
+                    key,
+                    ..Group::default()
+                });
+                groups.len() - 1
+            });
+            groups[at].add(&share.key, s);
+            total.add(&share.key, s);
         }
     }
     if by.is_some() {
@@ -1547,7 +1411,7 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
     }
     if code == 4 {
         eprintln!(
-            "vessa: partial team usage (exit 4): {} partial, {}",
+            "vessa: partial team traces (exit 4): {} partial, {}",
             people(partial_people),
             many(warnings.len(), "warning"),
         );
@@ -1572,17 +1436,16 @@ fn print_team(
         "not fetched (--no-fetch)".into()
     };
     if shares.is_empty() {
-        println!("Nobody has shared usage for this repository yet ({source}). `vessa share` shares yours.");
+        println!("Nobody has shared traces for this repository yet ({source}). `vessa share` shares yours.");
         return;
     }
     println!(
-        "Team usage of this repository · {} shared · {source}",
+        "Team traces of this repository · {} shared · {source}",
         match shares.len() {
             1 => "1 person has".into(),
             n => format!("{n} people have"),
         }
     );
-    println!("Input excludes cached tokens. Unknown is not zero.");
     let about = |s: &Shares| {
         let mut said = format!(
             "{} <{}> · last shared {} · {}",
@@ -1637,10 +1500,9 @@ fn print_team(
         said
     };
     if by.is_none() {
-        for (share, group) in shares.iter().zip(groups) {
+        for share in shares {
             println!();
             println!("{}", about(share));
-            group.print();
         }
     } else {
         println!();
@@ -1659,7 +1521,6 @@ fn print_team(
                 said += &format!(" · {} partial", group.partial.len());
             }
             println!("{said}");
-            group.print();
         }
         println!();
         println!("Shared by");
@@ -1677,7 +1538,6 @@ fn print_team(
         said += &format!(" · {} partial", total.partial.len());
     }
     println!("{said}");
-    total.print();
     if !total.several.is_empty() {
         println!();
         println!(
@@ -1701,7 +1561,7 @@ fn print_team(
     }
     if !total.partial.is_empty() {
         println!();
-        println!("Partial sessions: their numbers are incomplete");
+        println!("Partial sessions: their traces are incomplete");
         for share in shares {
             for s in share.sessions.iter().filter(|s| s.partial) {
                 println!(
@@ -1726,27 +1586,12 @@ mod tests {
             ("line 2: malformed JSON: expected value at line 1 column 1", "malformed_record"),
             ("message 7: its data is not JSON", "malformed_record"),
             (
-                "line 3: subagent s1/ghost was launched, but its transcript was not read; its usage is unknown, not zero",
+                "line 3: subagent s1/ghost was launched, but its transcript was not read",
                 "subagent_not_read",
             ),
             (
-                "line 3: subagent s1/ghost was launched, but its transcript was not read; its usage is unknown, not zero; s2 holds the same launch record, and no transcript read shows which session ran it",
+                "line 3: subagent s1/ghost was launched, but its transcript was not read; s2 holds the same launch record, and no transcript read shows which session ran it",
                 "subagent_not_read",
-            ),
-            ("line 9: invalid nonnegative integer input_tokens", "unreadable_record"),
-            ("message 4: invalid nonnegative integer input", "unreadable_record"),
-            (
-                "conflicting usage req_1 (first seen in s0): model a then b; first record retained",
-                "conflicting_usage",
-            ),
-            ("No usage records found; consumption is unknown, not zero", "no_usage_recorded"),
-            (
-                "No usage of its own: its 2 requests were counted with another session (s9), so this session's total leaves them out",
-                "counted_with_another_session",
-            ),
-            (
-                "3 of its 5 requests were counted with another session (s9), so this session's total leaves them out",
-                "counted_with_another_session",
             ),
             (
                 "Codex subagent lineage loops (a -> b -> a); its root session is unknown, so it counts as a session of its own",
@@ -1761,15 +1606,10 @@ mod tests {
                 "copied_launch_records",
             ),
             (
-                "cache_write_input_tokens is non-zero: Vessa assumes cache writes are part of input_tokens, which no transcript has confirmed; uncached input may be undercounted",
-                "codex_cache_writes",
-            ),
-            (
-                "messages unreadable, so no usage read: sqlite3 failed on /Users/ada/opencode.db",
+                "messages unreadable: sqlite3 failed on /Users/ada/opencode.db",
                 "messages_unreadable",
             ),
             ("subagent s1/agent-a: line 4: malformed JSON: EOF", "malformed_record"),
-            ("subagent s1/agent-a: No usage records found; consumption is unknown, not zero", "no_usage_recorded"),
             ("something vessa will say one day", "other"),
         ];
         for (said, expected) in cases {
@@ -1814,19 +1654,6 @@ mod tests {
         assert_eq!(name("feat/team", &mut found), "[path]");
         let key = ["gh", "p_", "Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5"].concat();
         assert_eq!(name(&key, &mut found), "[redacted]");
-        // A model keeps a separator only in vessa's own shape: its provider,
-        // then the model.
-        let model = |provider: &str, model: &str| model_name(provider, model, &mut found.clone());
-        assert_eq!(
-            model("anthropic", "anthropic/claude-opus"),
-            "anthropic/claude-opus"
-        );
-        assert_eq!(model("openrouter", "anthropic/claude-opus"), "[path]");
-        assert_eq!(model("anthropic", "anthropic/models/x"), "[path]");
-        assert_eq!(model("anthropic", "anthropic/x.gguf"), "[path]");
-        assert_eq!(model("anthropic", "anthropic/"), "[path]");
-        assert_eq!(model("a/b", "a/b/c"), "[path]");
-        assert_eq!(model("anthropic", "models/private.gguf"), "[path]");
     }
 
     #[test]
@@ -1888,17 +1715,14 @@ mod tests {
             started_at: None,
             cwd: String::new(),
             source: String::new(),
-            usage: Vec::new(),
+            last_at: None,
             limitations: Vec::new(),
             ohjaa: Vec::new(),
-            work: Vec::new(),
             entrypoint: None,
             originator: None,
             branch: None,
             touched: Default::default(),
             launched: Vec::new(),
-            counted_elsewhere: 0,
-            synthetic: Default::default(),
             root: None,
             subagent: false,
             partly_sidechain: false,

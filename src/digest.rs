@@ -4,8 +4,8 @@
 //! The human view ohjaa once kept moved here with its 0.9.0 cut, as its
 //! step 5 names vessa the home. `collect` gathers what a digest wants into
 //! one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-//! (`vessa-collected.v2`), under `collect.lock`, one collect at a time: the
-//! sessions of the last seven days, each with its subagents, its usage and
+//! (`vessa-collected.v3`), under `collect.lock`, one collect at a time: the
+//! sessions of the last seven days, each with its subagents, its activity and
 //! the last time a record names, and the sources' warnings. Beyond the
 //! session folders every vessa command reads, it asks other programs for
 //! the work: one `git rev-parse --show-toplevel --git-common-dir` per
@@ -22,7 +22,7 @@
 //! time, who is live, and the gaps said as gaps. A snapshot older than five
 //! minutes is collected first: the digest starts a collect and waits for it
 //! at most ten seconds, then shows the snapshot it has while the collect
-//! goes on. `--json` prints `vessa-digest.v1` and changes nothing.
+//! goes on. `--json` prints `vessa-digest.v2` and changes nothing.
 //!
 //! The digest's cursor (`vessa/digest.json`, `vessa-digest-cursor.v1`)
 //! moves only when a person at a terminal reads a full digest: an agent's
@@ -43,7 +43,7 @@ use crate::model;
 /// v2 since the work became one row per clone judged at the remote's
 /// default branch, and what waits unknown when not counted: a v1 snapshot
 /// followed other rules, so it is not read as this one.
-const COLLECTED_SCHEMA: &str = "vessa-collected.v2";
+const COLLECTED_SCHEMA: &str = "vessa-collected.v3";
 const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
 /// A digest starts a collect past this age of the snapshot.
 const COLLECTS_AFTER_SECS: i64 = 5 * 60;
@@ -58,23 +58,15 @@ const LIVE_WITHIN: chrono::TimeDelta = chrono::TimeDelta::seconds(30 * 60);
 /// A first digest, with no cursor, shows this much.
 const FIRST_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(86_400);
 
-/// One session in the snapshot: a family, with its subagents counted and
-/// its usage summed (an entry lacking a category makes it unknown, never
-/// zero, as every total here).
+/// A session family, including the latest activity of any subagent.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub(crate) struct SnapSession {
     pub agent: String,
     pub id: String,
     pub started_at: Option<String>,
-    /// The latest time any usage record of the family names.
+    /// Latest observed activity, independent of model metadata.
     pub last_at: Option<String>,
     pub subagents: usize,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-    /// Absent in a snapshot from a vessa that did not keep it: unknown.
-    #[serde(default)]
-    pub cache_write_tokens: Option<u64>,
     pub cwd: String,
     pub limitations: usize,
 }
@@ -208,7 +200,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         Some(lock) => lock,
         // Held by another collect; `Lock::take` said so unless this one is
         // the background one, which says nothing.
-        None => return Ok(0),
+        None => return Ok(if background { 0 } else { 75 }),
     };
     let started = std::time::Instant::now();
     let report = match crate::import::read(paths) {
@@ -237,18 +229,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         }
     };
     for family in model::families(&report.sessions) {
-        let (mut input, mut output) = (Some(0u64), Some(0u64));
-        let (mut cache_read, mut cache_write) = (Some(0u64), Some(0u64));
-        let mut timed = 0usize;
-        for usage in family.usage() {
-            timed += 1;
-            input = model::add(input, usage.entry.input_tokens)?;
-            output = model::add(output, usage.entry.output_tokens)?;
-            cache_read = model::add(cache_read, usage.entry.cache_read_tokens)?;
-            cache_write = model::add(cache_write, usage.entry.cache_write_tokens)?;
-        }
-        let unknown = |sum: Option<u64>| if timed == 0 { None } else { sum };
-        let last_at = last_at(family.usage());
+        let last_at = family.last_at().map(|at| at.to_rfc3339());
         let placed = last_at
             .clone()
             .or_else(|| family.main.started_at.clone())
@@ -270,10 +251,6 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             started_at: family.main.started_at.clone(),
             last_at,
             subagents: family.subagents.len(),
-            input_tokens: unknown(input),
-            output_tokens: unknown(output),
-            cache_read_tokens: unknown(cache_read),
-            cache_write_tokens: unknown(cache_write),
             cwd: family.main.cwd.clone(),
             limitations: family.main.limitations.len().saturating_add(
                 family
@@ -604,7 +581,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "schema": "vessa-digest.v1",
+                    "schema": "vessa-digest.v2",
                     "collected": false,
                     "collect_pending": pending,
                     "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
@@ -659,58 +636,25 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| session.cwd.clone());
-        let tokens = tokens(&Tokens {
-            input: session.input_tokens,
-            cache_read: session.cache_read_tokens,
-            cache_write: session.cache_write_tokens,
-            output: session.output_tokens,
-        });
         let subagents = match session.subagents {
             0 => String::new(),
             n => format!("  ({})", crate::render::many(n, "subagent")),
         };
         text.push_str(&format!(
-            "  {when}  {}  {where_}  {tokens}{subagents}\n",
+            "  {when}  {}  {where_}{subagents}\n",
             session.agent
         ));
     }
-    let mut by_agent: Vec<(&str, usize, Tokens)> = Vec::new();
+    let mut by_agent = std::collections::BTreeMap::<&str, usize>::new();
     for session in &in_window {
-        let entry = by_agent
-            .iter_mut()
-            .find(|(agent, ..)| *agent == session.agent);
-        match entry {
-            Some((_, sessions, sum)) => {
-                *sessions += 1;
-                sum.input = model::add(sum.input, session.input_tokens)?;
-                sum.cache_read = model::add(sum.cache_read, session.cache_read_tokens)?;
-                sum.cache_write = model::add(sum.cache_write, session.cache_write_tokens)?;
-                sum.output = model::add(sum.output, session.output_tokens)?;
-            }
-            None => by_agent.push((
-                &session.agent,
-                1,
-                Tokens {
-                    input: session.input_tokens,
-                    cache_read: session.cache_read_tokens,
-                    cache_write: session.cache_write_tokens,
-                    output: session.output_tokens,
-                },
-            )),
-        }
+        *by_agent.entry(&session.agent).or_default() += 1;
     }
     if !by_agent.is_empty() {
-        let parts: Vec<String> = by_agent
+        let parts = by_agent
             .iter()
-            .map(|(agent, sessions, sum)| {
-                format!(
-                    "{agent}: {} · {}",
-                    crate::render::many(*sessions, "session"),
-                    tokens(sum)
-                )
-            })
-            .collect();
-        text.push_str(&format!("\nby agent: {}\n", parts.join("; ")));
+            .map(|(agent, n)| format!("{agent}: {}", crate::render::many(*n, "session")))
+            .collect::<Vec<_>>();
+        text.push_str(&format!("by agent: {}\n", parts.join(" · ")));
     }
     if !live.is_empty() {
         let agents: Vec<&str> = live.iter().map(|s| s.agent.as_str()).collect();
@@ -797,7 +741,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         ));
     }
     let record = serde_json::json!({
-        "schema": "vessa-digest.v1",
+        "schema": "vessa-digest.v2",
         "since": from.to_rfc3339(),
         "collected_at": collected.at,
         "snapshot_age_seconds": age,
@@ -807,16 +751,10 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             "agent": session.agent, "id": session.id,
             "started_at": session.started_at, "last_at": session.last_at,
             "subagents": session.subagents,
-            "input_tokens": session.input_tokens,
-            "output_tokens": session.output_tokens,
-            "cache_read_tokens": session.cache_read_tokens,
-            "cache_write_tokens": session.cache_write_tokens,
             "cwd": session.cwd, "limitations": session.limitations,
         })).collect::<Vec<_>>(),
-        "by_agent": by_agent.iter().map(|(agent, sessions, sum)| serde_json::json!({
+        "by_agent": by_agent.iter().map(|(agent, sessions)| serde_json::json!({
             "agent": agent, "sessions": sessions,
-            "input_tokens": sum.input, "output_tokens": sum.output,
-            "cache_read_tokens": sum.cache_read, "cache_write_tokens": sum.cache_write,
         })).collect::<Vec<_>>(),
         "live": live.iter().map(|session| session.agent.clone()).collect::<Vec<_>>(),
         "warnings": collected.warnings,
@@ -851,38 +789,6 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     Ok(if gaps.is_empty() { 0 } else { 4 })
 }
 
-/// A session's or an agent's token counts, as recorded: each category
-/// unknown (`None`) when any record lacks it, never zero.
-struct Tokens {
-    input: Option<u64>,
-    cache_read: Option<u64>,
-    cache_write: Option<u64>,
-    output: Option<u64>,
-}
-
-/// Every category, measured, in one order: uncached input, cache reads,
-/// cache writes, output. One unknown is said as unknown; all unknown is
-/// `usage unknown`.
-fn tokens(counts: &Tokens) -> String {
-    let categories = [
-        (counts.input, "in"),
-        (counts.cache_read, "cache read"),
-        (counts.cache_write, "cache write"),
-        (counts.output, "out"),
-    ];
-    if categories.iter().all(|(count, _)| count.is_none()) {
-        return "usage unknown".to_owned();
-    }
-    categories
-        .iter()
-        .map(|(count, what)| match count {
-            Some(count) => format!("{} {what}", crate::line::magnitude(*count)),
-            None => format!("unknown {what}"),
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 /// One clone of the work, as the digest says it: its name, then origin's
 /// default branch, its commit and that commit's proof with sykli's reason;
 /// or why sykli names no default branch; or why sykli could not be asked.
@@ -912,15 +818,6 @@ fn work_line(repo: &RepoState) -> String {
         line.push_str(&format!(" (sykli: {})", clean(why)));
     }
     line
-}
-
-/// The latest time any usage record of the family names, as RFC 3339.
-fn last_at<'a>(usage: impl Iterator<Item = &'a model::Usage>) -> Option<String> {
-    usage
-        .filter_map(|usage| usage.at.as_deref())
-        .filter_map(parse)
-        .max()
-        .map(|at| at.to_rfc3339())
 }
 
 /// A session's place in time: its last record, else its start.
@@ -1137,7 +1034,9 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
             }
             // Only the verdicts sykli documents; any other is unreadable.
             let verdict = match read["verdict"].as_str() {
-                Some(verdict @ ("passed" | "failed" | "none" | "pending" | "conflict")) => verdict,
+                Some(
+                    verdict @ ("passed" | "partial" | "failed" | "none" | "pending" | "conflict"),
+                ) => verdict,
                 Some(other) => {
                     return Err(format!("sykli's verdict {other:?} is not one vessa knows"))
                 }
@@ -1896,9 +1795,13 @@ impl Lock {
                     }
                 }
                 if !background {
-                    eprintln!(
-                        "vessa collect: a collect is running already; its snapshot is the next one ({})",
-                        path.display()
+                    crate::diagnostic(
+                        75,
+                        "vessa collect: a collect is running already",
+                        Some(&format!(
+                            "its snapshot is the next one ({})",
+                            path.display()
+                        )),
                     );
                 }
                 Ok(None)

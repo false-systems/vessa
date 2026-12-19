@@ -135,9 +135,17 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
             .unwrap();
-    assert_eq!(snapshot["schema"], "vessa-collected.v2");
+    assert_eq!(snapshot["schema"], "vessa-collected.v3");
     assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(snapshot["unplaced"], 0);
+    for session in snapshot["sessions"].as_array().unwrap() {
+        assert!(session["last_at"].is_string());
+        assert!(!session
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|key| key.contains("tokens")));
+    }
 
     // A first digest: the last day only, so the older session waits.
     let out = vessa(&["digest", "--no-collect"], &state, given.to_str().unwrap());
@@ -147,15 +155,9 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
         String::from_utf8_lossy(&out.stderr)
     );
     let said = stdout(&out);
-    assert!(
-        said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"),
-        "{said}"
-    );
+    assert!(said.contains("fresh"), "{said}");
     assert!(!said.contains("older"), "{said}");
-    assert!(
-        said.contains("by agent: claude: 1 session · 1.4M in · unknown cache read · unknown cache write · 302k out"),
-        "{said}"
-    );
+    assert!(said.contains("by agent: claude: 1 session"), "{said}");
     // A piped stdout is not a person at a terminal: no cursor moves.
     assert!(!state.join("vessa/digest.json").exists());
 
@@ -166,91 +168,30 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
         given.to_str().unwrap(),
     );
     let said = stdout(&out);
-    assert!(
-        said.contains("older  900 in · unknown cache read · unknown cache write · 100 out"),
-        "{said}"
-    );
+    assert!(said.contains("older"), "{said}");
     assert!(!state.join("vessa/digest.json").exists());
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
 
-/// Every token category a session recorded is shown, measured: cache
-/// reads and writes beside input and output. Before, a session that read
-/// hundreds of millions of tokens from cache showed only its uncached input
-/// and its output. A category no record holds is unknown, never zero.
 #[test]
-fn the_digest_shows_cache_reads_and_writes() {
-    let state = temp("state");
-    let given = temp("given");
+fn a_digest_uses_timestamps_even_without_measurement() {
+    let state = temp("clock");
+    let given = temp("no-counts");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&given).unwrap();
-    for (id, read, write) in [
-        ("one", 834_000_000u64, 1_000_000u64),
-        ("two", 800_000, 200_000),
-    ] {
-        transcript_usage(
-            &given,
-            id,
-            0,
-            serde_json::json!({
-                "input_tokens": 3_000, "output_tokens": 1_400_000,
-                "cache_read_input_tokens": read, "cache_creation_input_tokens": write
-            }),
-        );
-    }
+    transcript_usage(&given, "recent", 1, serde_json::Value::Null);
     let out = vessa(&["collect"], &state, given.to_str().unwrap());
-    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(out.status.success(), "{out:?}");
     let out = vessa(
-        &["digest", "--no-collect", "--since", "24h"],
+        &["digest", "--no-collect", "--json"],
         &state,
         given.to_str().unwrap(),
     );
-    let said = stdout(&out);
-    assert!(
-        said.contains("one  3.0k in · 834M cache read · 1.0M cache write · 1.4M out"),
-        "{said}"
-    );
-    assert!(
-        said.contains(
-            "by agent: claude: 2 sessions · 6.0k in · 835M cache read · 1.2M cache write · 2.8M out"
-        ),
-        "{said}"
-    );
-    let out = vessa(
-        &["digest", "--no-collect", "--since", "24h", "--json"],
-        &state,
-        given.to_str().unwrap(),
-    );
-    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(record["by_agent"][0]["cache_read_tokens"], 834_800_000);
-    assert_eq!(record["by_agent"][0]["cache_write_tokens"], 1_200_000);
-    let one = record["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|session| session["id"] == "one")
-        .unwrap();
-    assert_eq!(one["cache_read_tokens"], 834_000_000);
-    assert_eq!(one["cache_write_tokens"], 1_000_000);
-
-    // A session that recorded no cache counts: unknown, and so is the sum.
-    transcript(&given, "plain", 0, 10, 10);
-    vessa(&["collect"], &state, given.to_str().unwrap());
-    let out = vessa(
-        &["digest", "--no-collect", "--since", "24h"],
-        &state,
-        given.to_str().unwrap(),
-    );
-    let said = stdout(&out);
-    assert!(
-        said.contains("plain  10 in · unknown cache read · unknown cache write · 10 out"),
-        "{said}"
-    );
-    assert!(
-        said.contains("claude: 3 sessions · 6.0k in · unknown cache read · unknown cache write"),
-        "{said}"
-    );
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["by_agent"][0]["sessions"], 1);
+    assert!(!report.to_string().contains("_tokens"));
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -288,7 +229,7 @@ fn a_digest_reads_its_window_from_its_cursor() {
         String::from_utf8_lossy(&out.stderr)
     );
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(record["schema"], "vessa-digest.v1");
+    assert_eq!(record["schema"], "vessa-digest.v2");
     assert_eq!(record["sessions"].as_array().unwrap().len(), 2);
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
@@ -306,7 +247,7 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v2",
+            "schema": "vessa-collected.v3",
             "at": chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0)
                 .unwrap()
                 .to_rfc3339(),
@@ -324,10 +265,7 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
         String::from_utf8_lossy(&out.stderr)
     );
     let said = stdout(&out);
-    assert!(
-        said.contains("fresh  1.4M in · unknown cache read · unknown cache write · 302k out"),
-        "{said}"
-    );
+    assert!(said.contains("fresh"), "{said}");
     // The digest's collect refreshed the snapshot.
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
@@ -356,7 +294,7 @@ fn an_hour_old_snapshot(state: &std::path::Path) -> String {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v2", "at": an_hour_ago,
+            "schema": "vessa-collected.v3", "at": an_hour_ago,
             "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0,
             "now": {"owners": [], "pull_requests": [], "more": false,
                     "total": null, "warning": null}
@@ -587,7 +525,7 @@ fn one_collect_at_a_time_and_a_dead_lock_is_taken_over() {
     // A lock held now: said, and no snapshot is written over it.
     std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
     let out = vessa(&["collect"], &state, given.to_str().unwrap());
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(75));
     assert!(
         stdout(&out).is_empty()
             && String::from_utf8_lossy(&out.stderr).contains("a collect is running already"),
@@ -1369,6 +1307,20 @@ fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
     assert_eq!(repo["commit"], BASE, "{repo}");
     assert!(said.contains("  origin/trunk 973f6a7 failed\n"), "{said}");
     assert!(!said.contains("main"), "{said}");
+}
+
+#[cfg(unix)]
+#[test]
+fn selected_tasks_are_partial_not_proven() {
+    let commit = serde_json::json!({
+        "schema": "sykli-commit-status.v1", "commit": BASE,
+        "verdict": "partial", "conflict": null, "unreadable_runs": []
+    });
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit.to_string())]);
+    assert_eq!(repo["proof"], "partial", "{repo}");
+    assert!(said.contains("973f6a7 partial"), "{said}");
+    // The collection itself was complete. Only the gate was partial.
+    assert_eq!(code, Some(0), "{stderr}");
 }
 
 /// sykli saying why it cannot judge is a fact, shown with sykli's own

@@ -129,11 +129,11 @@ impl World {
         self.vessa(clone, &args)
     }
 
-    /// The person's ref in `dir`, the one under refs/vessa/usage/.
+    /// The person's ref in `dir`, the one under refs/vessa/traces/.
     fn usage_ref(&self, dir: &Path) -> String {
         let refs = self.git(
             dir,
-            &["for-each-ref", "--format=%(refname)", "refs/vessa/usage/"],
+            &["for-each-ref", "--format=%(refname)", "refs/vessa/traces/"],
         );
         let refs: Vec<&str> = refs.lines().collect();
         assert_eq!(refs.len(), 1, "{refs:?}");
@@ -141,7 +141,7 @@ impl World {
     }
 
     fn record_at(&self, dir: &Path, rev: &str) -> String {
-        self.git(dir, &["cat-file", "blob", &format!("{rev}:usage.json")])
+        self.git(dir, &["cat-file", "blob", &format!("{rev}:traces.json")])
     }
 }
 
@@ -517,7 +517,6 @@ fn the_record_holds_no_words_paths_or_machine_name() {
             "schema",
             "person",
             "shared_at",
-            "entries_include_subagents",
             "source_warnings",
             "sessions"
         ])
@@ -535,37 +534,20 @@ fn the_record_holds_no_words_paths_or_machine_name() {
             "subagents",
             "partial",
             "limitations",
-            "entries"
         ])
     );
-    assert_eq!(
-        keys(&s["entries"][0]),
-        set(&[
-            "provider",
-            "model",
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens"
-        ])
-    );
+    assert!(s["ended_at"].is_string());
     let allowed = set(&[
-        "vessa-team-usage.v1",
+        "vessa-team-trace.v1",
         "Ada Lovelace",
         "ada@example.org",
         "claude",
         id,
-        "anthropic",
-        "demo-model",
-        "anthropic/demo-opus",
-        // The local model's file, withheld.
         "[path]",
         // vessa's limitation, by kind.
         "subagent_not_read",
         "codex",
         "privacy-codex",
-        "openai",
-        "demo-codex",
         // A valid branch name is kept.
         "feat/privacy",
         "privacy-touched",
@@ -587,28 +569,7 @@ fn the_record_holds_no_words_paths_or_machine_name() {
             "unexpected string {string:?} in the record"
         );
     }
-    let entry = |model: &str| {
-        s["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["model"] == model)
-            .cloned()
-            .unwrap()
-    };
-    assert_eq!(entry("demo-model")["input_tokens"], 120);
-    assert_eq!(entry("anthropic/demo-opus")["input_tokens"], 8);
-    // The three local models, withheld alike, are one entry.
-    assert_eq!(entry("[path]")["input_tokens"], 7);
-    assert_eq!(
-        s["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["model"] == "[path]")
-            .count(),
-        1
-    );
+    assert!(!v.to_string().contains("_tokens"));
     assert_eq!(s["branch"], "feat/privacy");
     assert_eq!(session("privacy-codex")["branch"], "feat/privacy");
     assert_eq!(session("privacy-badbranch")["branch"], "[path]");
@@ -625,7 +586,7 @@ fn the_record_holds_no_words_paths_or_machine_name() {
     }
     assert_eq!(
         world.git(&alice, &["ls-tree", "--name-only", &reference]),
-        "usage.json"
+        "traces.json"
     );
 }
 
@@ -682,7 +643,7 @@ fn two_people_share_and_team_shows_both() {
     let out = world.vessa(&alice, &["team", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let v = record(&out);
-    assert_eq!(v["schema"], "vessa-team.v1");
+    assert_eq!(v["schema"], "vessa-team.v2");
     assert_eq!(v["fetched"], true);
     let people = v["people"].as_array().unwrap();
     assert_eq!(people.len(), 2);
@@ -692,24 +653,7 @@ fn two_people_share_and_team_shows_both() {
     assert_eq!(v["total"]["people"], 2);
     assert_eq!(v["total"]["sessions"], 4);
     assert_eq!(v["total"]["partial_sessions"], 0);
-    let line = |agent: &str| {
-        v["total"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["agent"] == agent)
-            .cloned()
-            .unwrap()
-    };
-    assert_eq!(line("claude")["input_tokens"], 600);
-    assert_eq!(line("claude")["sessions"], 3);
-    assert_eq!(line("claude")["cache_write_tokens"], Value::Null);
-    assert_eq!(
-        people[0]["sessions"][0]["entries"][0]["cache_write_tokens"],
-        10
-    );
-    assert_eq!(line("codex")["input_tokens"], 900);
-    assert_eq!(line("codex")["cache_write_tokens"], 0);
+    assert!(v["total"].get("entries").is_none());
 
     let plain = world.vessa(&alice, &["team"]);
     assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
@@ -739,7 +683,7 @@ fn two_people_share_and_team_shows_both() {
             (json!("side"), json!(1)),
         ]
     );
-    for by in ["agent", "model", "week"] {
+    for by in ["agent", "week"] {
         let out = world.vessa(&alice, &["team", "--by", by, "--no-fetch"]);
         assert_eq!(out.status.code(), Some(0), "--by {by}: {}", stderr(&out));
     }
@@ -1103,7 +1047,7 @@ fn a_session_is_found_by_the_files_it_touched_never_by_its_commands() {
     );
     // The store reads whole for every other command too.
     let store = folder.join("opencode.db");
-    let out = world.vessa(&alice, &["usage", "--input", text(&store)]);
+    let out = world.vessa(&alice, &["sessions", "--input", text(&store)]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
 
@@ -1173,7 +1117,7 @@ fn a_share_adds_only_what_changed_and_history_keeps_the_rest() {
     // The key is a short digest of the lower-cased email, which the ref
     // does not spell.
     let digest = world.git_in(&alice, &["hash-object", "--stdin"], "ada@example.org");
-    assert_eq!(reference, format!("refs/vessa/usage/{}", &digest[..16]));
+    assert_eq!(reference, format!("refs/vessa/traces/{}", &digest[..16]));
     let first = world.git(&alice, &["rev-parse", &reference]);
 
     // Nothing new: no commit, and it says so.
@@ -1185,6 +1129,15 @@ fn a_share_adds_only_what_changed_and_history_keeps_the_rest() {
     // One session changes and the other's transcript goes: the share
     // holds the changed one alone, on the one before.
     std::fs::write(folder.join("one.jsonl"), claude("one", &alice, None, 150)).unwrap();
+    // A changed count alone is not a trace change.
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert!(out.status.success());
+    assert_eq!(world.git(&alice, &["rev-parse", &reference]), first);
+    std::fs::write(
+        folder.join("one.jsonl"),
+        claude("one", &alice, None, 150).replace("09:05:00", "09:15:00"),
+    )
+    .unwrap();
     std::fs::remove_file(folder.join("two.jsonl")).unwrap();
     let out = world.share(&alice, &folder, &["--no-push"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -1209,7 +1162,7 @@ fn a_share_adds_only_what_changed_and_history_keeps_the_rest() {
         .iter()
         .find(|s| s["id"] == "one")
         .unwrap();
-    assert_eq!(one["entries"][0]["input_tokens"], 150);
+    assert!(one["ended_at"].as_str().unwrap().contains("09:15:00"));
     assert_eq!(ada["shares"], 2);
 }
 
@@ -1243,7 +1196,7 @@ fn a_subagent_shared_alone_gives_way_to_its_session_when_read() {
     assert_eq!(ids(&v), ["main-1"].map(String::from).into());
     let named = &v["sessions"][0]["subagents"];
     assert_eq!(named[0]["id"], "main-1/helper");
-    assert_eq!(named[0]["entries"][0]["input_tokens"], 70);
+    assert!(named[0]["ended_at"].is_string());
 
     // Reading, the subagent's own record gives way, and that is said.
     let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
@@ -1252,7 +1205,7 @@ fn a_subagent_shared_alone_gives_way_to_its_session_when_read() {
     let ada = &v["people"][0];
     assert_eq!(ids(ada), ["main-1"].map(String::from).into());
     assert_eq!(ada["subagents_counted_with_their_session"], 1);
-    assert_eq!(v["total"]["entries"][0]["input_tokens"], 170);
+    assert_eq!(v["total"]["sessions"], 1);
     let out = world.vessa(&alice, &["team", "--no-fetch"]);
     let plain = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -1497,6 +1450,14 @@ fn an_opencode_subagent_working_in_the_clone_brings_its_session() {
                 .to_string(),
             ),
             (
+                "msg_2",
+                "ses_child",
+                "user",
+                2,
+                support::at(80),
+                json!({"content":[]}).to_string(),
+            ),
+            (
                 "msg_1",
                 "ses_child",
                 "assistant",
@@ -1511,4 +1472,14 @@ fn an_opencode_subagent_working_in_the_clone_brings_its_session() {
     let out = world.share(&alice, &folder, &["--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(ids(&record(&out)), ["ses_parent".to_owned()].into());
+    let last = record(&out)["sessions"][0]["ended_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(&last)
+            .unwrap()
+            .timestamp_millis(),
+        support::at(80)
+    );
 }

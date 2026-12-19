@@ -1,16 +1,13 @@
 mod digest;
 mod hook;
 mod import;
-mod imported;
 mod line;
-mod metrics;
 mod model;
 mod occurrence;
 mod opencode;
 mod render;
 mod scrub;
 mod team;
-mod work;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -21,7 +18,8 @@ use std::path::PathBuf;
 #[command(
     name = "vessa",
     version,
-    about = "Local agent token usage and conversation evidence."
+    about = "Local session traces and team activity.",
+    after_help = "Exit codes: 0 done; 1 failed; 2 wrong usage; 3 refused; 4 partial; 75 busy."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,12 +36,6 @@ struct Cli {
     session: Option<String>,
     #[arg(long, global = true)]
     json: bool,
-    /// Refresh in the foreground; for status, usage or stats. Ctrl-C stops it.
-    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
-    watch: Option<u64>,
-    /// Stop after this many refreshes; requires --watch.
-    #[arg(long, global = true, requires = "watch", value_parser = clap::value_parser!(u64).range(1..))]
-    samples: Option<u64>,
 }
 
 #[derive(Subcommand, Clone)]
@@ -56,50 +48,8 @@ enum Cmd {
         #[arg(long)]
         headers: bool,
     },
-    /// Token categories by session/provider/model.
-    Usage {
-        /// Sum deduplicated usage across native sessions for each agent/model.
-        #[arg(long)]
-        by_agent: bool,
-    },
-    /// Write a standalone, private HTML report. Refuses to overwrite.
-    Report {
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Emit one session's usage as an agent-usage.v1 receipt.
-    Receipt,
-    /// Current recorded usage for exactly one explicitly selected session.
-    Status,
-    /// Calendar usage statistics, in UTC. Weeks use ISO week years.
-    Stats {
-        #[arg(long, value_enum, default_value = "month")]
-        period: metrics::Period,
-    },
-    /// Keep a usage receipt from elsewhere — an `agent-usage.v1` document
-    /// exactly as `vessa receipt` writes it — in vessa's own state, one per
-    /// session, so `vessa usage` and `vessa stats` count sessions that ran
-    /// on another machine. Strict: only that schema, no money fields.
-    /// Repeatable. Exit codes: 0 kept, 2 a file refused (the others are
-    /// still kept), 1 vessa's state cannot be written.
-    Import {
-        /// One receipt file.
-        #[arg(long = "file", required = true)]
-        file: Vec<PathBuf>,
-    },
-    /// Copy every kept imported receipt into a directory of your choosing,
-    /// with a manifest — the one part of vessa's state that cannot be re-read
-    /// from anywhere. Restore by importing the files again. Exit codes: 0
-    /// written, 1 the directory cannot be made or written.
-    Backup {
-        /// Where to write the backup.
-        #[arg(long = "to", required = true)]
-        to: PathBuf,
-    },
-    /// Render Claude Code's native status-line JSON from stdin.
-    ClaudeStatusline,
     /// What happened, for the person at a terminal's opening: the agent
-    /// sessions started today (UTC) and their usage, one line, from this
+    /// sessions started today (UTC), one line, from this
     /// machine's session folders. Prints only at a terminal that is not an
     /// agent's own shell, once a day or when it changes; gaps are said,
     /// never an all-clear. Reads no git and no network, starts nothing,
@@ -110,11 +60,12 @@ enum Cmd {
         always: bool,
     },
     /// Gather what `vessa digest` reads into one snapshot: the sessions of
-    /// the last seven days, with their subagents, usage and last record's
+    /// the last seven days, with their subagents and last record's
     /// time, and the sources' warnings; the work those sessions did, as
     /// other programs on this machine judge it; and the team's open pull
     /// requests, from one question to GitHub. One collect at a time. Exit
-    /// codes: 0 all read, 4 partial, 1 the snapshot could not be written.
+    /// codes: 0 all read, 4 partial, 75 another collect is running,
+    /// 1 the snapshot could not be written.
     ///
     /// The work: one `git rev-parse --show-toplevel --git-common-dir` per
     /// folder the sessions ran in (the worktrees of one clone are one
@@ -179,14 +130,13 @@ enum Cmd {
         #[command(subcommand)]
         hook: HookCmd,
     },
-    /// Share your usage in this repository with its team: the numbers of
-    /// your sessions recorded in this clone's worktrees, or that touched
-    /// files in them, new or changed since you last shared, added to
-    /// refs/vessa/usage/ and pushed. The record holds your git user.name and
+    /// Share session traces recorded in this clone or touching its files.
+    /// New or changed records are added to
+    /// refs/vessa/traces/ and pushed. The record holds your git user.name and
     /// user.email, and per session its agent, session id, times, branch,
-    /// subagent ids, provider and model names, token counts and limitation
+    /// subagent ids and limitation
     /// kinds; never what anyone wrote, a path or the machine's name. With
-    /// --json or --dry-run: the vessa-team-usage.v1 record.
+    /// --json or --dry-run: the vessa-team-trace.v1 record.
     Share {
         /// The remote to push to.
         #[arg(long, default_value = "origin")]
@@ -200,7 +150,7 @@ enum Cmd {
     },
     /// What the team shared in this repository: each person's sessions, the
     /// latest record of each from their shares' history, with a team total.
-    /// Reads only what was shared. With --json: vessa-team.v1.
+    /// Reads only what was shared. With --json: vessa-team.v2.
     Team {
         /// The remote to fetch shares from.
         #[arg(long, default_value = "origin")]
@@ -208,7 +158,7 @@ enum Cmd {
         /// Read only the shares this clone already has; do not fetch.
         #[arg(long)]
         no_fetch: bool,
-        /// Group by agent, model, week (ISO, of a session's start, in UTC)
+        /// Group by agent, week (ISO, of a session's start, in UTC)
         /// or branch, instead of by person.
         #[arg(long, value_enum)]
         by: Option<team::By>,
@@ -241,51 +191,6 @@ enum HookCmd {
 }
 
 fn run(cli: Cli) -> Result<i32> {
-    if let Some(seconds) = cli.watch {
-        ensure!(
-            matches!(
-                cli.command,
-                Cmd::Usage { .. } | Cmd::Status | Cmd::Stats { .. }
-            ),
-            "--watch supports status, usage or stats only"
-        );
-        let mut sample = 0u64;
-        loop {
-            let code = run_once(cli.clone())?;
-            sample += 1;
-            if cli.samples.is_some_and(|n| sample >= n) {
-                return Ok(code);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(seconds));
-        }
-    }
-    run_once(cli)
-}
-
-fn run_once(cli: Cli) -> Result<i32> {
-    if matches!(cli.command, Cmd::ClaudeStatusline) {
-        // A status line that fails goes blank: input that cannot be read is
-        // said on stderr, and every field shows as unknown.
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        let input = match std::io::stdin().take(1_048_577).read_to_end(&mut bytes) {
-            Err(error) => Err(format!("cannot read stdin: {error}")),
-            Ok(_) if bytes.len() > 1_048_576 => Err("exceeds 1 MiB".into()),
-            Ok(_) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
-        }
-        .unwrap_or_else(|error| {
-            eprintln!("vessa: status-line input unreadable ({error}); every field is unknown");
-            serde_json::Value::Null
-        });
-        println!("{}", metrics::claude_statusline(&input));
-        return Ok(0);
-    }
-    if let Cmd::Import { file } = &cli.command {
-        return imported::store(file);
-    }
-    if let Cmd::Backup { to } = &cli.command {
-        return imported::backup(to);
-    }
     if let Cmd::Line { always } = cli.command {
         // A line reads the agents' own folders unless told otherwise, and
         // never fails a terminal: its errors are said, and it exits 0.
@@ -368,12 +273,6 @@ fn run_once(cli: Cli) -> Result<i32> {
         );
         return team::team(remote, !no_fetch, *by, cli.json);
     }
-    if matches!(cli.command, Cmd::Status) {
-        ensure!(
-            !cli.input.is_empty() || cli.session.is_some(),
-            "status requires --input or --session; never guesses the latest session"
-        );
-    }
     let headers = matches!(cli.command, Cmd::Sessions { headers: true });
     let (paths, not_installed) = inputs(&cli)?;
     let mut report = if headers {
@@ -382,29 +281,6 @@ fn run_once(cli: Cli) -> Result<i32> {
         import::read(&paths)?
     };
     report.warnings.extend(not_installed);
-    // Receipts imported from elsewhere count with the native sessions, in
-    // the commands that count. A receipt whose session is also read from
-    // its transcript here is skipped, said, never counted twice.
-    if matches!(cli.command, Cmd::Usage { .. } | Cmd::Stats { .. }) {
-        let native: std::collections::BTreeSet<(&str, &str)> = report
-            .sessions
-            .iter()
-            .map(|session| (session.agent.as_str(), session.id.as_str()))
-            .collect();
-        let mut adding = Vec::new();
-        for session in imported::sessions() {
-            if native.contains(&(session.agent.as_str(), session.id.as_str())) {
-                eprintln!(
-                    "vessa: an imported receipt of {} session {} is not counted; its transcript is read here",
-                    crate::render::for_terminal(&session.agent),
-                    crate::render::for_terminal(&session.id)
-                );
-                continue;
-            }
-            adding.push(session);
-        }
-        report.sessions.extend(adding);
-    }
     if let Some(agent) = cli.agent {
         supported(&agent)?;
         report.sessions.retain(|s| s.agent == agent);
@@ -414,8 +290,8 @@ fn run_once(cli: Cli) -> Result<i32> {
         report
             .sessions
             .retain(|s| s.id == id || s.subagent_of() == Some(id.as_str()));
-        // Never answer for a session with its subagents alone: its own usage
-        // would be unknown, and a subagent is not the session.
+        // Never answer for a session with its subagents alone: a subagent
+        // is not the session.
         let subagents = report.sessions.iter().filter(|s| s.id != id).count();
         // A main transcript some of whose records say they are a sidechain
         // was read, but as one of its subagents.
@@ -443,264 +319,30 @@ fn run_once(cli: Cli) -> Result<i32> {
         .filter(|s| !s.limitations.is_empty())
         .count();
     let incomplete = source_warnings > 0 || limited > 0;
-    // Every command below prints the report's warnings and limitations, and
-    // the report and exports its linked session records: words from
-    // transcripts and those records, scrubbed of secrets as `messages`
-    // scrubs its own.
+    // Scrub imported fields before rendering them as text or JSON.
     let found = scrub::report(&mut report);
     // Imported names are untrusted terminal content, on stderr too.
     use render::for_terminal as clean;
     for warning in &report.warnings {
         eprintln!("vessa: {}", clean(warning));
     }
-    match cli.command {
-        Cmd::ClaudeStatusline
-        | Cmd::Messages { .. }
-        | Cmd::Hook { .. }
-        | Cmd::Import { .. }
-        | Cmd::Backup { .. }
-        | Cmd::Line { .. }
-        | Cmd::Collect { .. }
-        | Cmd::Digest { .. }
-        | Cmd::Share { .. }
-        | Cmd::Team { .. } => unreachable!(),
-        Cmd::Status => {
-            let families = model::families(&report.sessions);
-            ensure!(
-                families.len() == 1,
-                "status needs exactly one native session; select --session"
-            );
-            let family = &families[0];
-            let s = family.main;
-            let last_recorded = last_recorded_at(family.usage());
-            if cli.json {
-                let subagents = family
-                    .subagents
-                    .iter()
-                    .map(|sub| {
-                        Ok(serde_json::json!({"id":sub.id,"source":sub.source,"last_recorded_at":last_recorded_at(sub.usage.iter()),"entries":model::aggregate(sub)?}))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                json(
-                    &serde_json::json!({"schema":"vessa-status.v2", "agent":s.agent,"session_id":s.id,"last_recorded_at":last_recorded,"entries":family.totals()?,"main_entries":model::aggregate(s)?,"subagents":subagents,"insights":work::summarize(s)?,"limitations":family.limitations(),"warnings":report.warnings}),
-                )?;
-            } else {
-                let n = family.subagents.len();
-                // pi writes no subagents.
-                let scope = if s.agent == "pi" {
-                    String::new()
-                } else if let Some(parent) = s.subagent_of() {
-                    format!(" · subagent of {parent}")
-                } else {
-                    match n {
-                        0 => " · no subagent transcripts read".into(),
-                        1 => " · totals include 1 subagent".into(),
-                        n => format!(" · totals include {n} subagents"),
-                    }
-                };
-                println!(
-                    "{} {} · last recorded {}{}",
-                    clean(&s.agent),
-                    clean(&s.id),
-                    last_recorded.as_deref().unwrap_or("unknown"),
-                    clean(&scope),
-                );
-                let print = |indent: &str, entries: Vec<model::Entry>| {
-                    if entries.is_empty() {
-                        println!("{indent}usage unknown");
-                    }
-                    for e in entries {
-                        println!("{indent}{}", render::usage_line(&e));
-                    }
-                };
-                print("  ", family.totals()?);
-                if n > 0 {
-                    println!("  main transcript");
-                    print("    ", model::aggregate(s)?);
-                    for sub in &family.subagents {
-                        println!(
-                            "  subagent {} · last recorded {}",
-                            clean(&sub.id),
-                            last_recorded_at(sub.usage.iter())
-                                .as_deref()
-                                .unwrap_or("unknown")
-                        );
-                        if sub.usage.is_empty() && sub.counted_elsewhere > 0 {
-                            println!(
-                                "    no requests of its own; {} counted in another transcript",
-                                sub.counted_elsewhere
-                            );
-                        } else {
-                            print("    ", model::aggregate(sub)?);
-                        }
-                    }
-                    println!("Commands below are the main transcript's; subagent usage is in the totals above.");
-                }
-                println!("{}", work::text(&work::summarize(s)?));
-            }
-        }
-        Cmd::Stats { period } => {
-            let buckets = metrics::history(&report, period)?;
-            if cli.json {
-                json(
-                    &serde_json::json!({"schema":"vessa-statistics.v2","timezone":"UTC","buckets":buckets,"warnings":report.warnings,"limitations":report.sessions.iter().flat_map(|s| s.limitations.iter().map(move |l| format!("{}/{}: {l}",s.agent,s.id))).collect::<Vec<_>>() }),
-                )?;
-            } else {
-                println!("Calendar usage · UTC · selected local records");
-                for b in buckets {
-                    println!(
-                        "{} {} · {}{} · {} usage records",
-                        b.period,
-                        clean(&b.agent),
-                        render::many(b.sessions, "session"),
-                        if b.subagents > 0 {
-                            format!(" · {}", render::many(b.subagents, "subagent"))
-                        } else {
-                            String::new()
-                        },
-                        b.records,
-                    );
-                    for e in b.entries {
-                        println!("  {}", render::usage_line(&e));
-                    }
-                }
-            }
-        }
-        Cmd::Report { output } => {
-            let html = render::html(&report)?;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&output).with_context(|| {
-                format!(
-                    "cannot create {}; reports never overwrite existing files",
-                    output.display()
-                )
-            })?;
-            file.write_all(html.as_bytes())?;
+    if cli.json && !headers {
+        json(&report)?;
+    } else if cli.json {
+        json(&serde_json::json!({
+            "schema": report.schema,
+            "sessions": report.sessions.iter().map(model::Session::header).collect::<Vec<_>>(),
+            "warnings": report.warnings,
+        }))?;
+    } else {
+        for s in &report.sessions {
             println!(
-                "report: {} · {}",
-                output.display(),
-                model::counted(&report.sessions)
+                "{} {} · started {} · {}",
+                clean(&s.agent),
+                clean(&s.id),
+                clean(s.started_at.as_deref().unwrap_or("unknown")),
+                clean(&s.cwd)
             );
-        }
-        Cmd::Receipt => {
-            let families = model::families(&report.sessions);
-            ensure!(
-                families.len() == 1,
-                "receipt needs exactly one session; select with --session"
-            );
-            json(&model::receipt(&families[0])?)?;
-        }
-        Cmd::Usage { by_agent: true } => {
-            let mut groups = std::collections::BTreeMap::<&str, Vec<&model::Usage>>::new();
-            for session in &report.sessions {
-                groups
-                    .entry(&session.agent)
-                    .or_default()
-                    .extend(&session.usage);
-            }
-            let totals = groups
-                .into_iter()
-                .map(|(agent, usage)| Ok((agent, model::aggregate_usage(usage.into_iter())?)))
-                .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-            if cli.json {
-                json(&totals)?;
-            } else {
-                println!("Deduplicated agent totals");
-                for (agent, entries) in totals {
-                    println!("{}", clean(agent));
-                    if entries.is_empty() {
-                        println!("  usage unknown");
-                    }
-                    for entry in entries {
-                        println!("  {}", render::usage_line(&entry));
-                    }
-                }
-            }
-        }
-        Cmd::Sessions { headers: true } => {
-            if cli.json {
-                json(&serde_json::json!({
-                    "schema": report.schema,
-                    "sessions": report.sessions.iter().map(model::Session::header).collect::<Vec<_>>(),
-                    "warnings": report.warnings,
-                }))?;
-            } else {
-                for s in &report.sessions {
-                    println!(
-                        "{} {} · started {} · {}",
-                        clean(&s.agent),
-                        clean(&s.id),
-                        clean(s.started_at.as_deref().unwrap_or("unknown")),
-                        clean(&s.cwd)
-                    );
-                }
-            }
-        }
-        Cmd::Sessions { .. } | Cmd::Usage { .. } if cli.json => {
-            let mut export = serde_json::to_value(&report)?;
-            // `totals` stays each transcript's own; a session's subagents are
-            // named and summed with it in additive fields.
-            let families: std::collections::HashMap<_, _> = model::families(&report.sessions)
-                .into_iter()
-                .filter(|f| !f.subagents.is_empty())
-                .map(|f| ((f.main.agent.as_str(), f.main.id.as_str()), f))
-                .collect();
-            for (value, session) in export["sessions"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .zip(&report.sessions)
-            {
-                let totals = model::aggregate(session)?;
-                let family = families.get(&(session.agent.as_str(), session.id.as_str()));
-                let (subagents, with_subagents) = match family {
-                    Some(f) => (
-                        f.subagents.iter().map(|s| s.id.as_str()).collect(),
-                        f.totals()?,
-                    ),
-                    None => (Vec::new(), totals.clone()),
-                };
-                value["totals"] = serde_json::to_value(totals)?;
-                value["subagents"] = serde_json::to_value(subagents)?;
-                value["totals_with_subagents"] = serde_json::to_value(with_subagents)?;
-                value["synthetic_records"] = session.synthetic.len().into();
-                value["insights"] = serde_json::to_value(work::summarize(session)?)?;
-            }
-            json(&export)?;
-        }
-        Cmd::Sessions { .. } => {
-            for s in &report.sessions {
-                println!(
-                    "{} {} · {} usage records{} · {}",
-                    clean(&s.agent),
-                    clean(&s.id),
-                    s.usage.len(),
-                    match s.synthetic.len() {
-                        0 => String::new(),
-                        n => format!(" · {n} synthetic records (no usage)"),
-                    },
-                    clean(&s.cwd)
-                );
-            }
-        }
-        Cmd::Usage { .. } => {
-            println!("Input excludes cached tokens. Unknown is not zero.");
-            for s in &report.sessions {
-                println!("{} {}", clean(&s.agent), clean(&s.id));
-                let entries = model::aggregate(s)?;
-                if entries.is_empty() {
-                    println!("  usage unknown");
-                }
-                for e in entries {
-                    println!("  {}", render::usage_line(&e));
-                }
-            }
         }
     }
     for s in &report.sessions {
@@ -717,7 +359,7 @@ fn run_once(cli: Cli) -> Result<i32> {
         eprintln!("vessa: {said}");
     }
     if incomplete && headers {
-        // Headers read no usage, so they carry no limitations: only a
+        // Headers stop at the opening records: only a
         // transcript that could not be read leaves the list partial.
         eprintln!(
             "vessa: partial session list (exit 4): {source_warnings} source {}",
@@ -732,7 +374,7 @@ fn run_once(cli: Cli) -> Result<i32> {
     if incomplete {
         // Last, so a long list of limitations still ends with why exit is 4.
         eprintln!(
-            "vessa: partial usage evidence (exit 4): {limited} {} with limitations, {source_warnings} source {}",
+            "vessa: partial session evidence (exit 4): {limited} {} with limitations, {source_warnings} source {}",
             if limited == 1 { "session" } else { "sessions" },
             if source_warnings == 1 { "warning" } else { "warnings" },
         );
@@ -1190,24 +832,47 @@ fn scrubbed(listing: &mut import::Listing, found: Option<&mut scrub::Redactions>
     }
 }
 
-/// The time of the latest usage record, so an old transcript is not taken
-/// for a live balance.
-fn last_recorded_at<'a>(usage: impl Iterator<Item = &'a model::Usage>) -> Option<String> {
-    usage
-        .filter_map(|u| u.at.as_deref())
-        .filter_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .max()
-        .map(|t| t.to_rfc3339())
-}
-
 fn json(value: &impl serde::Serialize) -> Result<()> {
     serde_json::to_writer_pretty(std::io::stdout().lock(), value)?;
     println!();
     Ok(())
 }
 
+/// Keep diagnostics off stdout: it may already hold a receipt or a partial report.
+fn json_requested() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json")
+}
+
+fn diagnostic(code: i32, message: &str, cause: Option<&str>) {
+    if json_requested() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"code":code,"message":message,"cause":cause})
+        );
+    } else if let Some(why) = cause {
+        eprintln!("{message}: {why}");
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+fn usage(error: clap::Error) -> ! {
+    if error.use_stderr() && json_requested() {
+        diagnostic(
+            2,
+            "wrong usage",
+            Some(&scrub::Redactions::default().text(error.to_string().trim())),
+        );
+        std::process::exit(2);
+    }
+    error.exit()
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| usage(e));
     // An error can quote what was read, or typed: scrubbed of secrets as
     // the rest is, unless `messages --raw` asked for the words as written.
     let raw = matches!(cli.command, Cmd::Messages { raw: true, .. });
@@ -1220,7 +885,7 @@ fn main() {
             } else {
                 scrub::Redactions::default().text(&error)
             };
-            eprintln!("vessa: {}", render::for_terminal(&error));
+            diagnostic(1, "vessa", Some(&render::for_terminal(&error)));
             std::process::exit(1)
         }
     }
