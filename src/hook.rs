@@ -1,15 +1,18 @@
 //! Pointers from commits to the agent sessions that made them.
 //!
 //! `vessa hook install` writes a `prepare-commit-msg` hook that calls
-//! `vessa hook prepare-commit-msg`. That appends one `Agent-Session` trailer
+//! `vessa hook prepare-commit-msg`, and a `post-commit` hook that calls
+//! `vessa hook post-commit`. The first appends one `Agent-Session` trailer
 //! for each agent session of this clone (placed by the rule `share` uses)
 //! that was active after the commit's parent: the agent, the agent's own
 //! session id, how many messages people typed in it since, and when it was
 //! active. Only pointers go into a commit, never words, paths or names: the
 //! words stay on this machine, where `vessa messages --commit` lists them.
+//! The second emits one `session.traced` occurrence per trailer the commit
+//! carries, once the commit exists.
 //!
-//! The hook never stops or holds up a commit: on any error, or past
-//! [`BUDGET`], it adds nothing, says why in one line on stderr, and exits 0.
+//! The hooks never stop or hold up a commit: on any error, or past
+//! [`BUDGET`], they add nothing, say why in one line on stderr, and exit 0.
 
 use crate::import::{self, Span};
 use crate::model;
@@ -18,6 +21,7 @@ use crate::team::{self, Here};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, FixedOffset};
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,21 +32,28 @@ pub const KEY: &str = "Agent-Session";
 /// parent to start from: a day.
 const RECENT: i64 = 24 * 3600;
 
-/// How long the hook may read sessions before it gives up and adds nothing.
+/// How long each hook may wait for its reads before it gives up.
 const BUDGET: Duration = Duration::from_secs(3);
 
-/// The line by which a later install recognises the hook it wrote.
+/// The line by which a later install recognises the hooks it wrote.
 const MARKER: &str =
     "# Installed by `vessa hook install`: Agent-Session pointers; it never stops a commit.";
 
-/// The hook `install` writes: the work is vessa's; whatever happens, the
-/// commit goes on.
-fn script() -> String {
+/// The `prepare-commit-msg` hook `install` writes: the work is vessa's;
+/// whatever happens, the commit goes on.
+fn prepare_script() -> String {
     format!("#!/bin/sh\n{MARKER}\nvessa hook prepare-commit-msg \"$@\" || true\n")
 }
 
-/// `vessa hook install`: the hook in the clone's common git folder, so every
-/// worktree of the clone has it. Another hook already there is left alone.
+/// The `post-commit` hook `install` writes: emits the trace once the commit
+/// is made; whatever happens, the commit has already gone through.
+fn post_script() -> String {
+    format!("#!/bin/sh\n{MARKER}\nvessa hook post-commit || true\n")
+}
+
+/// `vessa hook install`: the two hooks in the clone's common git folder, so
+/// every worktree of the clone has them. Another hook already there is left
+/// alone.
 pub fn install() -> Result<i32> {
     let out = team::run(&[
         "rev-parse",
@@ -59,51 +70,76 @@ pub fn install() -> Result<i32> {
     let folder = Path::new(common).join("hooks");
     if Path::new(active) != folder {
         eprintln!(
-            "vessa hook install: refusing: core.hooksPath sends git to {active}, so a hook in {} would never run; unset it, or call `vessa hook prepare-commit-msg \"$@\"` from the prepare-commit-msg hook there",
+            "vessa hook install: refusing: core.hooksPath sends git to {active}, so hooks in {} would never run; unset it, or call `vessa hook prepare-commit-msg \"$@\"` and `vessa hook post-commit` from the corresponding hooks there",
             folder.display()
         );
         return Ok(1);
     }
-    let path = folder.join("prepare-commit-msg");
-    let wanted = script();
-    match std::fs::read(&path) {
-        Ok(existing) if existing == wanted.as_bytes() => {
-            println!("unchanged: {}", path.display());
-            return Ok(0);
+    let hooks = [
+        (folder.join("prepare-commit-msg"), prepare_script()),
+        (folder.join("post-commit"), post_script()),
+    ];
+    // Check both destinations before enabling either hook.
+    let mut missing = Vec::new();
+    for (path, wanted) in &hooks {
+        match std::fs::read(path) {
+            Ok(existing) if existing == wanted.as_bytes() => {}
+            Ok(existing) => {
+                let why = if String::from_utf8_lossy(&existing).contains(MARKER) {
+                    "is a vessa hook someone has edited"
+                } else {
+                    "exists, and vessa did not write it"
+                };
+                eprintln!(
+                    "vessa hook install: refusing: {} {why}; neither hook changed",
+                    path.display()
+                );
+                return Ok(1);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push((path, wanted));
+            }
+            Err(error) => bail!("cannot read {}: {error}", path.display()),
         }
-        Ok(existing) => {
-            let why = if String::from_utf8_lossy(&existing).contains(MARKER) {
-                "is a vessa hook someone has edited"
-            } else {
-                "exists, and vessa did not write it"
-            };
-            eprintln!(
-                "vessa hook install: refusing: {} {why}; vessa leaves it as it is. Call `vessa hook prepare-commit-msg \"$@\"` from it to add the pointers",
-                path.display()
-            );
-            return Ok(1);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => bail!("cannot read {}: {error}", path.display()),
     }
+
     std::fs::create_dir_all(&folder)
-        .and_then(|()| std::fs::write(&path, &wanted))
-        .and_then(|()| executable(&path))
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    println!("installed: {}", path.display());
+        .with_context(|| format!("cannot create {}", folder.display()))?;
+    let mut created = Vec::new();
+    for (path, script) in missing {
+        // A hook may have appeared since the check. Only undo our own creates,
+        // including a partial write or a failure to make the file executable.
+        let written = std::fs::File::create_new(path).and_then(|mut file| {
+            created.push(path);
+            file.write_all(script.as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            for new in created.iter().rev() {
+                if let Err(undo) = std::fs::remove_file(new) {
+                    eprintln!(
+                        "vessa hook install: cannot remove {}: {undo}",
+                        new.display()
+                    );
+                }
+            }
+            bail!("cannot write {}: {error}", path.display());
+        }
+    }
+    for (path, _) in &hooks {
+        let status = if created.contains(&path) {
+            "installed"
+        } else {
+            "unchanged"
+        };
+        println!("{status}: {}", path.display());
+    }
     Ok(0)
-}
-
-#[cfg(unix)]
-fn executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-}
-
-/// Git for Windows runs hooks through its own `sh`, executable bit or not.
-#[cfg(not(unix))]
-fn executable(_: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// `vessa hook prepare-commit-msg FILE [SOURCE [SHA]]`, as git calls it:
@@ -153,19 +189,85 @@ pub fn prepare_commit_msg(file: &Path, source: Option<&str>, paths: Vec<PathBuf>
     let Some(message) = found.message else {
         return 0;
     };
-    // Written here, by vessa alone: no command git is configured with runs.
-    match replace(file, &message) {
-        Ok(()) => eprintln!(
-            "vessa: this commit points to {} ({KEY} trailers, {} ms)",
-            many(found.added, "agent session"),
-            started.elapsed().as_millis()
-        ),
-        Err(error) => eprintln!(
+    // Written here, by vessa alone: no command git is configured with runs. A
+    // failed write adds no pointers and no trace — the occurrence is emitted
+    // by `post-commit`, once the commit exists, so a trace is never recorded
+    // for a commit that did not happen.
+    if let Err(error) = replace(file, &message) {
+        eprintln!(
             "vessa: no Agent-Session pointers added: cannot write {}: {error}",
             shown(&file.display().to_string())
-        ),
+        );
+        return 0;
     }
+    eprintln!(
+        "vessa: this commit points to {} ({KEY} trailers, {} ms)",
+        many(found.added, "agent session"),
+        started.elapsed().as_millis()
+    );
     0
+}
+
+/// `vessa hook post-commit`, as git calls it after the commit is made: emits
+/// one `session.traced` occurrence per `Agent-Session` trailer the new commit
+/// carries, keyed by the commit's own id. Best-effort: a failed read or write
+/// only says so, and the commit has already happened.
+pub fn post_commit() -> Result<i32> {
+    let deadline = Instant::now() + BUDGET;
+    let git = |args: &[&str]| -> Result<String> {
+        let mut command = std::process::Command::new("git");
+        command.args(args).env("LC_ALL", "C");
+        let left = deadline.saturating_duration_since(Instant::now());
+        let out = crate::digest::output_within(command, left).map_err(anyhow::Error::msg)?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args[0],
+                shown(String::from_utf8_lossy(&out.stderr).trim())
+            );
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    // Read the ID and trailers from the same commit, in one Git invocation.
+    // Keep the key so even a trailer with an empty value is visible.
+    let format = format!("--format=%H%n%(trailers:key={KEY},unfold,key_value_separator=%x3a)");
+    let message = git(&["show", "-s", &format, "HEAD", "--"])?;
+    let mut lines = message.lines();
+    let head = lines.next().context("git named no commit")?;
+    let mut sessions = lines
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let session = line
+                .split_once(':')
+                .and_then(|(_, value)| session_of(value));
+            if session.is_none() {
+                eprintln!("vessa: skipping malformed {KEY} trailer");
+            }
+            session
+        })
+        .peekable();
+    if sessions.peek().is_none() {
+        return Ok(0);
+    }
+    let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
+    let occurrences =
+        PathBuf::from(git_dir.trim_end_matches(['\n', '\r'])).join("false/occurrences");
+    for (agent, session) in sessions {
+        if Instant::now() >= deadline {
+            eprintln!("vessa: post-commit timed out; some occurrences were not written");
+            break;
+        }
+        let occurrence = crate::occurrence::session_traced(&agent, &session, head);
+        if let Err(error) = occurrence
+            .and_then(|occurrence| false_protocol::occurrence::save(&occurrences, &occurrence))
+        {
+            eprintln!(
+                "vessa: occurrence write failed: {}",
+                shown(&format!("{error:#}"))
+            );
+        }
+    }
+    Ok(0)
 }
 
 /// `file` holds `text` in place of what it held, or, should anything fail,

@@ -1551,8 +1551,8 @@ fn search(answer: &[u8]) -> Result<Search, String> {
 }
 
 /// Run `command` and take its output, stopping it when it has not ended
-/// within `waits`: a stalled program must not hold the collect lock.
-fn output_within(
+/// within `waits`: a stalled program must not hold the collect lock or a hook.
+pub(crate) fn output_within(
     mut command: std::process::Command,
     waits: Duration,
 ) -> Result<std::process::Output, String> {

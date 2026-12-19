@@ -132,15 +132,16 @@ vessa team    # each person's latest share, and the team total
 
 ## From a commit back to what was asked
 
-With its hook installed, a commit names the agent sessions of the clone
+With its hooks installed, a commit names the agent sessions of the clone
 that were active since its parent, when the hook finds any and the
 message is not one you write in the editor (a plain `git commit`, without
 `-m` or `-F`, gets none), in one
 `Agent-Session` trailer each: the
 agent, the session's id, how many messages people typed in it, and when.
 Only those pointers go out with the commit. What was typed stays on your
-machine, where `vessa messages --commit` lists it. The hook never stops a
-commit.
+machine, where `vessa messages --commit` lists it. After Git accepts the
+commit, Vessa records a local trace for each session in its trailers.
+Neither hook stops a commit.
 
 ```sh
 vessa hook install             # once per clone, for every worktree of it

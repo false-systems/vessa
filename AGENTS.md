@@ -29,7 +29,7 @@ names, and the person's git name and email. A share never rewrites an earlier on
 history is the record. `team` reads only what was shared, never anyone's
 session files.
 
-No build dependency on any other repository. At run time `collect` (and a
+No build dependency on any other repository, except `false-protocol` pinned to a tag (occurrences under Leon, 2026-12-18). At run time `collect` (and a
 `digest` that collects) asks other programs only as programs on PATH: `git
 rev-parse` per session folder and `sykli status` (`--json`, then
 `--commit` for the remote's default branch) per repository, and

@@ -413,6 +413,198 @@ fn a_commit_points_to_each_session_of_this_clone_active_since_its_parent() {
 }
 
 #[test]
+fn a_traced_commit_emits_a_session_traced_occurrence() {
+    let world = World::new("occurrence");
+    let widget = world.clone("widget");
+    // A commit carrying an Agent-Session trailer, then the post-commit hook:
+    // the occurrence is keyed by the commit's own id, and its causation is
+    // left incomplete (a Git SHA is not a causing occurrence).
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Fix the widget.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let path = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{head}.json"));
+    let occurrence: Value = serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}")),
+    )
+    .unwrap();
+    assert_eq!(occurrence["id"], format!("claude-in-repo-{head}"));
+    assert_eq!(occurrence["source"], "vessa");
+    assert_eq!(occurrence["type"], "session.traced");
+    assert_eq!(occurrence["schema_id"], "sdlc.session.traced");
+    assert!(occurrence["causation_id"].is_null(), "{occurrence}");
+    assert_eq!(
+        occurrence["correlation_keys"],
+        serde_json::json!(["in-repo"])
+    );
+    assert_eq!(occurrence["data"]["agent"], "claude");
+    assert_eq!(occurrence["data"]["session"], "in-repo");
+    assert_eq!(occurrence["data"]["commit"], head);
+}
+
+#[test]
+fn post_commit_reports_malformed_trailers_but_not_absent_ones() {
+    let world = World::new("post-missing");
+    let widget = world.clone("widget");
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        stderr(&out)
+    );
+    for trailer in ["Agent-Session: incomplete", "Agent-Session:"] {
+        world.git(
+            &widget,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "Replay.",
+                "-m",
+                trailer,
+            ],
+        );
+        let out = world.vessa(&widget, &["hook", "post-commit"]);
+        assert!(out.status.success());
+        assert!(
+            stderr(&out).contains("malformed Agent-Session"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("incomplete"));
+        assert!(!widget.join(".git/false/occurrences").exists());
+    }
+}
+
+#[test]
+fn post_commit_skips_invalid_pointers_but_keeps_valid_ones() {
+    let world = World::new("post-ids");
+    let widget = world.clone("widget");
+    world.git(&widget, &[
+        "commit", "-q", "--allow-empty", "-m", "A replay.", "-m",
+        "Agent-Session: .invalid one\nAgent-Session: claude .invalid\nAgent-Session: claude valid",
+    ]);
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0));
+    let dir = widget.join(".git/false/occurrences");
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    assert!(dir.join(format!("claude-valid-{head}.json")).is_file());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    assert!(stderr(&out).contains("invalid"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains(".invalid"));
+}
+
+#[cfg(unix)]
+#[test]
+fn post_commit_stops_waiting_for_a_stalled_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("post-timeout");
+    let widget = world.clone("widget");
+    let git = world.root.join("git");
+    std::fs::write(&git, "#!/bin/sh\nexec /bin/sleep 6\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("PATH", &world.root)
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(stderr(&out).contains("did not answer"), "{}", stderr(&out));
+    assert!(!widget.join(".git/false/occurrences").exists());
+}
+
+#[test]
+fn prepare_commit_msg_emits_nothing_so_a_rejected_commit_leaves_no_trace() {
+    let world = World::new("prepare-no-emit");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "in-repo.jsonl",
+            claude("in-repo", &widget, &[("10:05:00", "Run the checks.")]),
+        )],
+    );
+    let (message, out) = world.prepare(&widget, &folder, "Fix the widget.\n", &["message"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(message.contains("Agent-Session:"), "{message}");
+    // The occurrence is emitted by post-commit once the commit exists; a
+    // prepare — which a rejecting commit-msg hook still runs — writes nothing.
+    let occurrences = widget.join(".git/false/occurrences");
+    assert!(
+        !occurrences.exists(),
+        "{occurrences:?} should not exist before the commit"
+    );
+}
+
+#[test]
+fn two_sibling_commits_of_one_session_get_distinct_events() {
+    let world = World::new("siblings");
+    let widget = world.clone("widget");
+    let parent = world.git(&widget, &["rev-parse", "HEAD"]);
+    // Two sibling commits: each made from the same parent, one after a reset,
+    // both carrying the same session. Their events must not collide.
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "First.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let first = world.git(&widget, &["rev-parse", "HEAD"]);
+    world.vessa(&widget, &["hook", "post-commit"]);
+    let first_event = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{first}.json"));
+    assert!(first_event.exists(), "{first_event:?}");
+
+    world.git(&widget, &["reset", "-q", "--hard", &parent]);
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Second.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let second = world.git(&widget, &["rev-parse", "HEAD"]);
+    world.vessa(&widget, &["hook", "post-commit"]);
+    let second_event = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{second}.json"));
+    assert!(second_event.exists(), "{second_event:?}");
+    assert_ne!(first, second);
+}
+
+#[test]
 fn the_hook_never_stops_a_commit_and_says_why_it_added_nothing() {
     let world = World::new("errors");
     let widget = world.clone("widget");
@@ -873,16 +1065,25 @@ fn the_installed_hook_points_each_commit_and_a_replay_keeps_its_own() {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     ));
     let hook = common.join("hooks/prepare-commit-msg");
+    let post = common.join("hooks/post-commit");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("installed: {}\n", hook.display())
+        format!(
+            "installed: {}\ninstalled: {}\n",
+            hook.display(),
+            post.display()
+        )
     );
     // Every worktree of the clone has it.
     let out = world.vessa(&side, &["hook", "install"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("unchanged: {}\n", hook.display())
+        format!(
+            "unchanged: {}\nunchanged: {}\n",
+            hook.display(),
+            post.display()
+        )
     );
     let bin = Path::new(env!("CARGO_BIN_EXE_vessa")).parent().unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
@@ -965,28 +1166,60 @@ fn the_installed_hook_points_each_commit_and_a_replay_keeps_its_own() {
 }
 
 #[test]
-fn install_leaves_another_hook_alone_and_refuses_a_hooks_path() {
+fn install_refuses_either_conflict_without_adding_the_other_hook() {
     let world = World::new("install");
     let widget = world.clone("widget");
-    let hook = widget.join(".git/hooks/prepare-commit-msg");
-    std::fs::write(&hook, "#!/bin/sh\necho mine\n").unwrap();
-    let out = world.vessa(&widget, &["hook", "install"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("exists, and vessa did not write it"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&hook).unwrap(),
-        "#!/bin/sh\necho mine\n"
-    );
-    std::fs::remove_file(&hook).unwrap();
+    let prepare = widget.join(".git/hooks/prepare-commit-msg");
+    let post = widget.join(".git/hooks/post-commit");
+    for (mine, other) in [(&post, &prepare), (&prepare, &post)] {
+        std::fs::write(mine, "#!/bin/sh\necho mine\n").unwrap();
+        let out = world.vessa(&widget, &["hook", "install"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr(&out).contains("exists, and vessa did not write it"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(
+            std::fs::read_to_string(mine).unwrap(),
+            "#!/bin/sh\necho mine\n"
+        );
+        assert!(!other.exists(), "unexpected hook: {other:?}");
+        assert!(out.stdout.is_empty());
+        std::fs::remove_file(mine).unwrap();
+    }
     world.git(&widget, &["config", "core.hooksPath", "elsewhere"]);
     let out = world.vessa(&widget, &["hook", "install"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("core.hooksPath"), "{}", stderr(&out));
-    assert!(!hook.exists());
+    assert!(!prepare.exists() && !post.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_rolls_back_only_new_hooks_when_creation_fails() {
+    let world = World::new("install-rollback");
+    let widget = world.clone("widget");
+    let prepare = widget.join(".git/hooks/prepare-commit-msg");
+    let post = widget.join(".git/hooks/post-commit");
+    // Reading a dangling link reports NotFound, but creating the hook
+    // exclusively must fail. A previous installation must survive that.
+    let target = world.root.join("missing");
+    std::os::unix::fs::symlink(&target, &post).unwrap();
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!prepare.exists() && !target.exists());
+    assert!(post.is_symlink() && out.stdout.is_empty());
+
+    std::fs::remove_file(&post).unwrap();
+    assert!(world.vessa(&widget, &["hook", "install"]).status.success());
+    let original = std::fs::read(&prepare).unwrap();
+    std::fs::remove_file(&post).unwrap();
+    std::os::unix::fs::symlink(&target, &post).unwrap();
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&prepare).unwrap(), original);
+    assert!(post.is_symlink() && !target.exists());
 }
 
 fn messages(world: &World, dir: &Path, args: &[&str]) -> (Value, Output) {

@@ -50,8 +50,9 @@ Contents:
 | `vessa report --output FILE` | Writes a standalone, private HTML report. Refuses to overwrite. |
 | `vessa receipt` | Emits one session's usage as an `agent-usage.v1` receipt. |
 | `vessa messages` | Lists the messages people typed, each with the agent reply it follows. `--since`, `--raw`, `--commit REV`. |
-| `vessa hook install` | Writes a `prepare-commit-msg` hook into this clone: a commit made in it then points to the agent sessions of the clone active since its parent, when the hook finds any and its message is not one written in the editor (a plain `git commit`, without `-m` or `-F`, gets none). A clone without the hook gets no pointers. See [Commit pointers](#commit-pointers). |
+| `vessa hook install` | Installs `prepare-commit-msg` and `post-commit` for every worktree of this clone. Refuses to replace either hook. See [Commit pointers](#commit-pointers). |
 | `vessa hook prepare-commit-msg FILE [SOURCE [SHA]]` | What that hook runs: adds an `Agent-Session` trailer per session. Never stops a commit. |
+| `vessa hook post-commit` | Records a local `session.traced` event for each session named in the final commit's trailers. |
 | `vessa claude-statusline` | Renders Claude Code's status-line JSON from stdin. |
 | `vessa backup` | Copies every kept imported receipt into a directory of your choosing, with a manifest. Restore by importing again. |
 | `vessa import` | Keeps a usage receipt from elsewhere (`agent-usage.v1`, exactly as `vessa receipt` writes it) in vessa's own state, one per session, so `usage` and `stats` count sessions that ran on another machine. Strict: only that schema, no money. |
@@ -1052,13 +1053,17 @@ vessa messages --commit HEAD       # what people typed in them, for this commit
 
 ### The hook
 
-`vessa hook install` writes `prepare-commit-msg` into the clone's common git
-folder (`git rev-parse --git-common-dir`), so every worktree of the clone
-has it. It is three lines that run `vessa hook prepare-commit-msg "$@"`.
-Run again, it says the hook is unchanged. It refuses, and says why, when
-another `prepare-commit-msg` is there, which it leaves as it is, and when
-`core.hooksPath` sends git elsewhere. To keep a hook of your own, call
-`vessa hook prepare-commit-msg "$@"` from it.
+`vessa hook install` checks both hooks in the clone's common git folder
+(`git rev-parse --git-common-dir`) before installing either. Every worktree
+uses them. Run it again to add a missing hook without replacing an existing
+Vessa hook. If either hook is custom or edited, or `core.hooksPath` sends
+git elsewhere, it refuses without changing either hook.
+
+To keep your own hooks, call `vessa hook prepare-commit-msg "$@" || true`
+from `prepare-commit-msg` and `vessa hook post-commit || true` from
+`post-commit`. The first adds pointers to the message. Only the second
+records a local trace, using the new commit's ID and final trailers. A
+rejected commit leaves no trace. A trace alone does not prove a check ran.
 
 ### The trailer
 
@@ -1136,12 +1141,17 @@ the commit is made; to abort that commit, delete them too.
 
 ### Never in the way
 
-The hook never stops or holds up a commit. On any error it adds nothing,
+The prepare hook never stops a commit. On any error it adds nothing,
 says why in one line on stderr, and exits 0. It gives up after 3 seconds
 and says so. It writes the message beside the file git gave it, then
 renames it over that file, so a write that fails leaves the message as it
 was. The hook script ends in `|| true`, so a commit goes on even where
-`vessa` is not on `PATH`. It uses no network.
+`vessa` is not on `PATH`. Neither hook uses the network.
+
+The post-commit hook gives Git three seconds in total to read the commit
+and locate its git directory. It skips trailers whose agent or session ID
+is missing or unsafe to store and reports the omission without printing the ID.
+If time runs out it stops starting new writes; the commit is already made.
 
 How long it takes depends on how many session files were written since the
 parent. On one machine with about 1,100 transcripts, it took 0.1 seconds with 13
@@ -1480,8 +1490,10 @@ digest](#the-digest)). Every other command works offline.
 - vessa reads local files, and `collect` asks git, sykli and GitHub (see
   [The digest](#the-digest)). It writes stdout; the `--output` file of
   `report`; the `--to` folder of `backup`; for `share` its record under
-  this repository's `refs/vessa/usage/`; for `hook install` the hook, and
-  for the hook the `Agent-Session` trailers in the message git gives it;
+  this repository's `refs/vessa/usage/`; for `hook install` the two hooks;
+  for the prepare hook the `Agent-Session` trailers in the message git gives
+  it; for the post-commit hook local events under the worktree's git
+  directory in `false/occurrences/`;
   and its own state under `$XDG_STATE_HOME/vessa/` (or
   `~/.local/state/vessa/`): the imported receipts, the snapshot and its
   lock, the digest's cursor, and the line's cursor and log.

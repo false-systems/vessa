@@ -5,6 +5,7 @@ mod imported;
 mod line;
 mod metrics;
 mod model;
+mod occurrence;
 mod opencode;
 mod render;
 mod scrub;
@@ -216,8 +217,9 @@ enum Cmd {
 
 #[derive(Subcommand, Clone)]
 enum HookCmd {
-    /// Write the prepare-commit-msg hook into this clone's common git
-    /// folder, for every worktree of it. Refuses to replace another hook.
+    /// Write the prepare-commit-msg and post-commit hooks into this clone's
+    /// common git folder, for every worktree of it. Refuses to replace a
+    /// hook that is not vessa's own.
     Install,
     /// What the hook runs: appends an Agent-Session trailer to the message
     /// for each agent session of this clone active since the commit's
@@ -232,6 +234,10 @@ enum HookCmd {
         /// The commit a reused message comes from.
         sha: Option<String>,
     },
+    /// What the post-commit hook runs: emits one session.traced occurrence
+    /// per Agent-Session trailer the new commit carries. Never fails a commit
+    /// that has already happened.
+    PostCommit,
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -316,6 +322,13 @@ fn run_once(cli: Cli) -> Result<i32> {
                 Ok((paths, _)) => Ok(hook::prepare_commit_msg(file, source.as_deref(), paths)),
                 Err(error) => {
                     eprintln!("vessa: no Agent-Session pointers added: {error:#}");
+                    Ok(0)
+                }
+            },
+            HookCmd::PostCommit => match hook::post_commit() {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    eprintln!("vessa: no occurrences written: {error:#}");
                     Ok(0)
                 }
             },
