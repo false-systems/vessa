@@ -229,11 +229,23 @@ pub fn post_commit() -> Result<i32> {
         Ok(String::from_utf8(out.stdout)?)
     };
     // Read the ID and trailers from the same commit, in one Git invocation.
-    let format = format!("--format=%H%n%(trailers:key={KEY},valueonly,unfold)");
+    // Keep the key so even a trailer with an empty value is visible.
+    let format = format!("--format=%H%n%(trailers:key={KEY},unfold,key_value_separator=%x3a)");
     let message = git(&["show", "-s", &format, "HEAD", "--"])?;
     let mut lines = message.lines();
     let head = lines.next().context("git named no commit")?;
-    let mut sessions = lines.filter_map(session_of).peekable();
+    let mut sessions = lines
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let session = line
+                .split_once(':')
+                .and_then(|(_, value)| session_of(value));
+            if session.is_none() {
+                eprintln!("vessa: skipping malformed {KEY} trailer");
+            }
+            session
+        })
+        .peekable();
     if sessions.peek().is_none() {
         return Ok(0);
     }

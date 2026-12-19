@@ -1150,7 +1150,7 @@ was. The hook script ends in `|| true`, so a commit goes on even where
 
 The post-commit hook gives Git three seconds in total to read the commit
 and locate its git directory. It skips trailers whose agent or session ID
-is not safe to store and reports the omission without printing the ID.
+is missing or unsafe to store and reports the omission without printing the ID.
 If time runs out it stops starting new writes; the commit is already made.
 
 How long it takes depends on how many session files were written since the

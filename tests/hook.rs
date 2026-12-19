@@ -457,6 +457,41 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
 }
 
 #[test]
+fn post_commit_reports_malformed_trailers_but_not_absent_ones() {
+    let world = World::new("post-missing");
+    let widget = world.clone("widget");
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{}",
+        stderr(&out)
+    );
+    for trailer in ["Agent-Session: incomplete", "Agent-Session:"] {
+        world.git(
+            &widget,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "Replay.",
+                "-m",
+                trailer,
+            ],
+        );
+        let out = world.vessa(&widget, &["hook", "post-commit"]);
+        assert!(out.status.success());
+        assert!(
+            stderr(&out).contains("malformed Agent-Session"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("incomplete"));
+        assert!(!widget.join(".git/false/occurrences").exists());
+    }
+}
+
+#[test]
 fn post_commit_skips_invalid_pointers_but_keeps_valid_ones() {
     let world = World::new("post-ids");
     let widget = world.clone("widget");
