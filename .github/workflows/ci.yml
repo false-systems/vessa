@@ -19,21 +19,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      CARGO_TARGET_DIR: target
-      CARGO_BUILD_BUILD_DIR: target/build
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          # Keep aligned with rust-toolchain.toml; patch updates still float.
           toolchain: "1.98"
           components: clippy, rustfmt
 
@@ -61,14 +60,14 @@ jobs:
           $sudo_cmd apt-get install -y --no-install-recommends sqlite3
           sqlite3 --version
 
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
+      # Build the pinned Action outside the checkout. The repository's own
+      # full gate must pass and its receipt must verify against this head.
+      - name: Run and verify the Sykli contract
+        uses: false-systems/sykli@c89817d257c8649285700279421c7e3cd2fa03a5
+        with:
+          version: source
+          contract: sykli.json
+          upload-receipt: "false"
 
       - name: Exercise the binary on synthetic fixtures
         run: >-
