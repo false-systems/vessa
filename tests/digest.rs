@@ -1890,6 +1890,15 @@ fn each_commit_selects_one_check_across_worktrees_and_gaps_stay_partial() {
         None,
         serde_json::json!({"session":"100-42"}),
     );
+    for (id, kind) in [("review", "review.verdict"), ("land", "land.merged")] {
+        write(
+            id,
+            "sykli",
+            kind,
+            None,
+            serde_json::json!({"run":"1".repeat(64)}),
+        );
+    }
     for (id, run, outcome) in [("a", "1", "failed"), ("b", "2", "passed")] {
         write(
             &id.repeat(64),

@@ -85,12 +85,8 @@ impl<D> Occurrence<D> {
             && rfc3339(&self.timestamp).is_some()
             && self.schema_id == format!("sdlc.{}", self.occurrence_type)
             && self.schema_version == "1"
-            && matches!(
-                (self.source.as_str(), self.occurrence_type.as_str()),
-                ("toimija", "work.started")
-                    | ("sykli", "check.finished")
-                    | ("vessa", "session.traced")
-            )
+            && self.source != "ohjaa"
+            && super::sdlc::recognizes(&self.source, &self.occurrence_type)
     }
 }
 

@@ -11,6 +11,7 @@
 //! network, no new route out. The protocol is vendored at v0.2.1.
 
 mod protocol;
+mod sdlc;
 pub(crate) mod store;
 
 use protocol::{Chain, Occurrence, Outcome, Product, Relation, Severity};
@@ -76,7 +77,16 @@ fn operation_id(key: &str) -> bool {
 
 /// One concluded run and a matching start, never the latest by timestamp.
 fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a Occurrence> {
-    if !operation_id(key) || !digest_id(run) {
+    let ns = "sdlc.v1";
+    if !operation_id(key)
+        || !digest_id(run)
+        || !sdlc::permits(
+            product().as_str(),
+            (ns, "trace"),
+            (ns, "caused_by"),
+            (ns, "check"),
+        )
+    {
         return None;
     }
     let mut matching = events.iter().filter(|e| {
@@ -158,9 +168,7 @@ pub(crate) fn product() -> Product {
 /// repository, never in the crate: a trace may say it was `caused_by` a
 /// check, and `supports` a work item (§6).
 ///
-/// Consumed by the first consumer (#50), which checks a fact's relation
-/// against this before asserting it; exercised by tests until then.
-#[allow(dead_code)]
+/// The hook and the digest check this direction before linking a check.
 pub(crate) fn authority() -> [Relation; 2] {
     [
         Relation::new("sdlc.v1", "caused_by").expect("a fixed, valid relation"),
