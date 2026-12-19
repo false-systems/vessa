@@ -135,7 +135,7 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
             .unwrap();
-    assert_eq!(snapshot["schema"], "vessa-collected.v2");
+    assert_eq!(snapshot["schema"], "vessa-collected.v3");
     assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(snapshot["unplaced"], 0);
     for session in snapshot["sessions"].as_array().unwrap() {
@@ -229,7 +229,7 @@ fn a_digest_reads_its_window_from_its_cursor() {
         String::from_utf8_lossy(&out.stderr)
     );
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(record["schema"], "vessa-digest.v1");
+    assert_eq!(record["schema"], "vessa-digest.v2");
     assert_eq!(record["sessions"].as_array().unwrap().len(), 2);
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
@@ -247,7 +247,7 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v2",
+            "schema": "vessa-collected.v3",
             "at": chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0)
                 .unwrap()
                 .to_rfc3339(),
@@ -294,7 +294,7 @@ fn an_hour_old_snapshot(state: &std::path::Path) -> String {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v2", "at": an_hour_ago,
+            "schema": "vessa-collected.v3", "at": an_hour_ago,
             "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0,
             "now": {"owners": [], "pull_requests": [], "more": false,
                     "total": null, "warning": null}
@@ -525,7 +525,7 @@ fn one_collect_at_a_time_and_a_dead_lock_is_taken_over() {
     // A lock held now: said, and no snapshot is written over it.
     std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
     let out = vessa(&["collect"], &state, given.to_str().unwrap());
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(75));
     assert!(
         stdout(&out).is_empty()
             && String::from_utf8_lossy(&out.stderr).contains("a collect is running already"),

@@ -171,7 +171,9 @@ pub fn sessions(store: &Path) -> Result<(Vec<Stored>, Vec<String>)> {
                     .map(|t| t.to_rfc3339()),
                 cwd: row["directory"].as_str().unwrap_or_default().to_owned(),
                 source: store.display().to_string(),
-                last_at: None,
+                // The latest message may be a prompt awaiting a reply. The
+                // response scan intentionally reads only structured tool calls.
+                last_at: row["last"].as_i64().and_then(chrono::DateTime::from_timestamp_millis),
                 limitations: Vec::new(),
                 ohjaa: Vec::new(),
                 entrypoint: None,

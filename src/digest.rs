@@ -4,7 +4,7 @@
 //! The human view ohjaa once kept moved here with its 0.9.0 cut, as its
 //! step 5 names vessa the home. `collect` gathers what a digest wants into
 //! one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-//! (`vessa-collected.v2`), under `collect.lock`, one collect at a time: the
+//! (`vessa-collected.v3`), under `collect.lock`, one collect at a time: the
 //! sessions of the last seven days, each with its subagents, its activity and
 //! the last time a record names, and the sources' warnings. Beyond the
 //! session folders every vessa command reads, it asks other programs for
@@ -22,7 +22,7 @@
 //! time, who is live, and the gaps said as gaps. A snapshot older than five
 //! minutes is collected first: the digest starts a collect and waits for it
 //! at most ten seconds, then shows the snapshot it has while the collect
-//! goes on. `--json` prints `vessa-digest.v1` and changes nothing.
+//! goes on. `--json` prints `vessa-digest.v2` and changes nothing.
 //!
 //! The digest's cursor (`vessa/digest.json`, `vessa-digest-cursor.v1`)
 //! moves only when a person at a terminal reads a full digest: an agent's
@@ -43,7 +43,7 @@ use crate::model;
 /// v2 since the work became one row per clone judged at the remote's
 /// default branch, and what waits unknown when not counted: a v1 snapshot
 /// followed other rules, so it is not read as this one.
-const COLLECTED_SCHEMA: &str = "vessa-collected.v2";
+const COLLECTED_SCHEMA: &str = "vessa-collected.v3";
 const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
 /// A digest starts a collect past this age of the snapshot.
 const COLLECTS_AFTER_SECS: i64 = 5 * 60;
@@ -200,7 +200,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         Some(lock) => lock,
         // Held by another collect; `Lock::take` said so unless this one is
         // the background one, which says nothing.
-        None => return Ok(0),
+        None => return Ok(if background { 0 } else { 75 }),
     };
     let started = std::time::Instant::now();
     let report = match crate::import::read(paths) {
@@ -581,7 +581,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "schema": "vessa-digest.v1",
+                    "schema": "vessa-digest.v2",
                     "collected": false,
                     "collect_pending": pending,
                     "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
@@ -741,7 +741,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         ));
     }
     let record = serde_json::json!({
-        "schema": "vessa-digest.v1",
+        "schema": "vessa-digest.v2",
         "since": from.to_rfc3339(),
         "collected_at": collected.at,
         "snapshot_age_seconds": age,
@@ -1795,9 +1795,13 @@ impl Lock {
                     }
                 }
                 if !background {
-                    eprintln!(
-                        "vessa collect: a collect is running already; its snapshot is the next one ({})",
-                        path.display()
+                    crate::diagnostic(
+                        75,
+                        "vessa collect: a collect is running already",
+                        Some(&format!(
+                            "its snapshot is the next one ({})",
+                            path.display()
+                        )),
                     );
                 }
                 Ok(None)

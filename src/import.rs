@@ -1166,6 +1166,16 @@ fn parse_file(path: &Path) -> Result<Parsed> {
     let mut cwd = session.cwd.clone();
     for (line, value) in records {
         observe_time(&mut session, &value);
+        if agent == "pi"
+            && value["type"] == "session"
+            && !value["version"]
+                .as_u64()
+                .is_some_and(|v| (1..=3).contains(&v))
+        {
+            session
+                .limitations
+                .push(format!("line {line}: unsupported pi session version"));
+        }
         touched(&value, &agent, &mut cwd, &mut session.touched);
         if agent == "claude" {
             if let Err(error) = claude(&value, line, &mut session) {

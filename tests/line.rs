@@ -96,7 +96,7 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
-fn a_day_is_said_with_its_sessions_and_usage_and_kept_in_the_log() {
+fn a_day_is_said_with_its_sessions_and_kept_in_the_log() {
     let state = temp("state");
     std::fs::create_dir_all(&state).unwrap();
     let given = temp("given");
@@ -107,7 +107,7 @@ fn a_day_is_said_with_its_sessions_and_usage_and_kept_in_the_log() {
     let out = line(&["line", "--json"], &state, given.to_str().unwrap());
     assert!(out.status.success());
     let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(record["schema"], "vessa-line.v1");
+    assert_eq!(record["schema"], "vessa-line.v2");
     assert_eq!(record["sessions"], 1);
     assert_eq!(record["subagents"], 0);
     assert!(!record.to_string().contains("_tokens"));

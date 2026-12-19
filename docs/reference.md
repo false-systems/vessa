@@ -137,7 +137,7 @@ mode reports source warnings (exit 4), not limitations from unread records.
 ```sh
 vessa line              # at a terminal's opening: once a day or when it changes
 vessa line --always     # print it now, whatever the cursor says
-vessa line --json       # the vessa-line.v1 record, and nothing is kept
+vessa line --json       # the vessa-line.v2 record, and nothing is kept
 ```
 
 The line counts sessions started today (UTC), not work carried over from
@@ -220,14 +220,15 @@ it is a floor (null when everything was read).
 vessa collect               # gather the snapshot now, and say what it read
 vessa digest                # what happened since the last digest
 vessa digest --since 7d     # a question; the cursor does not move
-vessa digest --json         # the vessa-digest.v1 record, nothing kept
+vessa digest --json         # the vessa-digest.v2 record, nothing kept
 ```
 
 `collect` writes one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-(`vessa-collected.v2`): every session of the last seven days with its
+(`vessa-collected.v3`): every session of the last seven days with its
 subagents and latest observed activity, plus source warnings and the number
 of sessions no record places in time. One
-collect runs at a time, under `collect.lock`; a lock whose holder died is
+collect runs at a time, under `collect.lock`. A foreground collect that finds
+another in progress exits 75 without replacing its snapshot; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
 ran in, `sykli status --json` and `sykli status --commit <commit>
@@ -245,7 +246,7 @@ why`), a gap. vessa does not
 read ohjaa's format, so each file counts: one ohjaa cannot read as a
 proposal waits on a person too, to fix it, and `ohjaa review --list` says
 which. Proposed nodes already inside a knowledge scope are ohjaa's to
-list. A snapshot an older vessa wrote (`vessa-collected.v1`) followed
+list. A snapshot an older vessa wrote (`vessa-collected.v1` or `vessa-collected.v2`) followed
 other rules and is not read: a digest collects anew, and `--no-collect`
 says nothing was collected. Its one network use is one `gh api
 search/issues` (open pull requests) for the GitHub owners of those repositories, read from

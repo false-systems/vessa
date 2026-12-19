@@ -1450,6 +1450,14 @@ fn an_opencode_subagent_working_in_the_clone_brings_its_session() {
                 .to_string(),
             ),
             (
+                "msg_2",
+                "ses_child",
+                "user",
+                2,
+                support::at(80),
+                json!({"content":[]}).to_string(),
+            ),
+            (
                 "msg_1",
                 "ses_child",
                 "assistant",
@@ -1464,4 +1472,14 @@ fn an_opencode_subagent_working_in_the_clone_brings_its_session() {
     let out = world.share(&alice, &folder, &["--dry-run"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(ids(&record(&out)), ["ses_parent".to_owned()].into());
+    let last = record(&out)["sessions"][0]["ended_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(&last)
+            .unwrap()
+            .timestamp_millis(),
+        support::at(80)
+    );
 }

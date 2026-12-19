@@ -54,6 +54,24 @@ fn sessions_export_activity_without_accounting_or_messages() {
     }
 }
 #[test]
+fn unknown_pi_versions_are_partial() {
+    for version in [serde_json::json!(4), Value::Null] {
+        let path = temp("pi-version.jsonl");
+        let mut header = serde_json::json!({"type":"session","id":"p","cwd":"/demo"});
+        if !version.is_null() {
+            header["version"] = version;
+        }
+        std::fs::write(&path, header.to_string()).unwrap();
+        let out = cli(&["sessions", "--input", path.to_str().unwrap(), "--json"]);
+        assert_eq!(out.status.code(), Some(4));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report["sessions"][0]["limitations"]
+            .to_string()
+            .contains("unsupported pi session version"));
+    }
+}
+
+#[test]
 fn invalid_utf8_records_preserve_valid_transcript_evidence() {
     let path = temp("invalid-utf8.jsonl");
     let mut bytes = b"\xff\n".to_vec();
@@ -369,6 +387,64 @@ fn a_launched_subagent_whose_transcript_was_not_read_is_partial() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+#[test]
+fn copied_launch_records_do_not_invent_a_missing_subagent() {
+    let dir = claude_family("copied-launch", true);
+    let original = std::fs::read_to_string(dir.join("claude-demo.jsonl")).unwrap();
+    let copy = dir.join("copy.jsonl");
+    let copied = original.replace("claude-demo", "copy");
+    std::fs::write(&copy, &copied).unwrap();
+    let read = || cli(&["sessions", "--json", "--input", dir.to_str().unwrap()]);
+    let sessions = value(read());
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 3);
+    // The same child name alone does not establish a copied launch.
+    std::fs::write(
+        &copy,
+        copied
+            .replace("\"u4\"", "\"different\"")
+            .replace("task1", "task2"),
+    )
+    .unwrap();
+    let out = read();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("copy/subagent-demo"));
+}
+
+#[test]
+fn nested_codex_threads_are_selected_with_the_root_but_cannot_replace_it() {
+    let dir = temp("nested");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, parent) in [
+        ("root", None),
+        ("child", Some("root")),
+        ("nested", Some("child")),
+    ] {
+        let mut meta =
+            serde_json::json!({"id":id, "cwd":"/demo", "timestamp":"2026-09-30T09:00:00Z"});
+        if let Some(parent) = parent {
+            meta["parent_thread_id"] = parent.into();
+            meta["source"] = serde_json::json!({"subagent":{"other":"worker"}});
+        }
+        let record = serde_json::json!({"type":"session_meta","payload":meta});
+        std::fs::write(dir.join(format!("{id}.jsonl")), record.to_string()).unwrap();
+    }
+    let read = || {
+        cli(&[
+            "sessions",
+            "--input",
+            dir.to_str().unwrap(),
+            "--session",
+            "root",
+            "--json",
+        ])
+    };
+    assert_eq!(value(read())["sessions"].as_array().unwrap().len(), 3);
+    std::fs::remove_file(dir.join("root.jsonl")).unwrap();
+    let out = read();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only 2 of its subagents"));
+}
+
 /// A session header's fields: `vessa-session-headers.v1` has these and no
 /// others, each as `vessa-sessions.v1` has it.
 const HEADER: [&str; 8] = [

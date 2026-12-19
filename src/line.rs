@@ -14,7 +14,7 @@
 //!
 //! `--always` prints now, whatever the cursor and stdout say — still never
 //! under an agent marker — and counts as shown. `--json` prints the
-//! `vessa-line.v1` record and changes nothing: inspection moves no cursor.
+//! `vessa-line.v2` record and changes nothing: inspection moves no cursor.
 //!
 //! What was shown is kept: the cursor in `$XDG_STATE_HOME/vessa/line.json`
 //! (or `~/.local/state/vessa/line.json`), and one record per shown line in
@@ -102,7 +102,7 @@ struct Cursor {
 }
 
 const CURSOR_SCHEMA: &str = "vessa-line-cursor.v1";
-const LINE_SCHEMA: &str = "vessa-line.v1";
+const LINE_SCHEMA: &str = "vessa-line.v2";
 /// How long a collect's word on what waits still rides the line.
 const WAITING_WITHIN: chrono::TimeDelta = chrono::TimeDelta::seconds(12 * 3_600);
 
