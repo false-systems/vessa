@@ -1,79 +1,25 @@
 # vessa reference
 
-vessa is one Rust binary. It reads the session files coding agents leave on
-disk and reports the token usage they recorded. It has no database, no
-daemon and no JavaScript. Three commands use the network: `collect` (and a
-`digest` that starts one) asks GitHub once, through `gh`, for the open
-pull requests of the work's GitHub owners (see [The digest](#the-digest)),
-and `share` and `team` push and fetch their own refs through git (see
-[Network](#network)). Every other command works offline. It never changes
-the files it reads.
+Exit codes: 0 done; 1 failed; 2 wrong usage; 3 refused; 4 partial; 75 busy.
+With `--json`, command errors on stderr have `code`, `message` and `cause`.
+A report on stdout can still carry warnings. A partial report is not complete.
 
-Contents:
-
-- [Commands](#commands)
-- [Inputs and selection](#inputs-and-selection)
-- [Exit codes](#exit-codes)
-- [What each agent records](#what-each-agent-records)
-- [Subagents](#subagents)
-- [opencode](#opencode)
-- [Session headers](#session-headers)
-- [Status](#status)
-- [Commands and changes](#commands-and-changes)
-- [Statistics](#statistics)
-- [Claude Code status line](#claude-code-status-line)
-- [The terminal line](#the-terminal-line)
-- [Backup and restore](#backup-and-restore)
-- [Imported usage receipts](#imported-usage-receipts)
-- [The digest](#the-digest)
-- [Usage export](#usage-export)
-- [Receipts](#receipts)
-- [Linked session records](#linked-session-records)
-- [The HTML report](#the-html-report)
-- [Messages](#messages)
-- [Redaction](#redaction)
-- [What counts as a person's message](#what-counts-as-a-persons-message)
-- [Commit pointers](#commit-pointers)
-- [With a team](#with-a-team)
-- [Privacy](#privacy)
-- [Limits](#limits)
-- [Development](#development)
 
 ## Commands
 
-| Command | What it does |
+| Command | Result |
 | --- | --- |
-| `vessa sessions` | Lists sessions and what could not be read. `--headers` lists headers alone. |
-| `vessa usage` | Token categories by session, provider and model. `--by-agent` sums across sessions for each agent and model. |
-| `vessa status` | The latest recorded usage of exactly one session. |
-| `vessa stats` | Usage by calendar period, in UTC. `--period day\|week\|month\|year`; the default is `month`. |
-| `vessa report --output FILE` | Writes a standalone, private HTML report. Refuses to overwrite. |
-| `vessa receipt` | Emits one session's usage as an `agent-usage.v1` receipt. |
-| `vessa messages` | Lists the messages people typed, each with the agent reply it follows. `--since`, `--raw`, `--commit REV`. |
-| `vessa hook install` | Installs `prepare-commit-msg` and `post-commit` for every worktree of this clone. Refuses to replace either hook. See [Commit pointers](#commit-pointers). |
-| `vessa hook prepare-commit-msg FILE [SOURCE [SHA]]` | What that hook runs: adds an `Agent-Session` trailer per session. Never stops a commit. |
-| `vessa hook post-commit` | Records a local `session.traced` event for each session named in the final commit's trailers. |
-| `vessa claude-statusline` | Renders Claude Code's status-line JSON from stdin. |
-| `vessa backup` | Copies every kept imported receipt into a directory of your choosing, with a manifest. Restore by importing again. |
-| `vessa import` | Keeps a usage receipt from elsewhere (`agent-usage.v1`, exactly as `vessa receipt` writes it) in vessa's own state, one per session, so `usage` and `stats` count sessions that ran on another machine. Strict: only that schema, no money. |
-| `vessa line` | What happened, for a person at a terminal's opening: the agent sessions started today (UTC) and their usage, one line. See [The terminal line](#the-terminal-line). |
-| `vessa collect` | Gathers what `vessa digest` reads into one snapshot: the last seven days' sessions, their usage, and the sources' warnings; their repositories, judged by `git` and `sykli`; the proposals waiting in ohjaa; and the open pull requests of the repositories' GitHub owners, asked of GitHub through `gh`. |
-| `vessa digest` | What happened since the last digest (`--since` asks instead), from that snapshot: a line per session, who is live, gaps said as gaps. See [The digest](#the-digest). |
-| `vessa share` | Shares your usage in this repository with its team: one record (your git name and email; per session its id, its subagents' ids, times, branch, provider and model names, token counts and limitation kinds), committed under `refs/vessa/usage/` and pushed. `--dry-run`, `--no-push`, `--remote`. |
-| `vessa team` | What the team shared: each person's latest share, and a team total. `--by agent\|model\|week\|branch`, `--no-fetch`, `--remote`. |
+| `sessions` | Native sessions, lineage and coverage (`vessa-sessions.v1`). Use `--headers` for opening records only. |
+| `messages` | Locally recorded messages, redacted by default. |
+| `hook install` | Set up commit pointers and local trace events. Refuses to replace another hook. |
+| `line` | Today's session activity at shell startup. |
+| `collect`, `digest` | Gather or read recent work and missing evidence. |
+| `share`, `team` | Append or read session metadata via dedicated Git refs. |
 
-Every command accepts these options:
-
-| Option | Meaning |
-| --- | --- |
-| `--input PATH` | A file or directory to read. Repeatable. |
-| `--agent NAME` | Only this agent: `claude`, `codex`, `pi` or `opencode`. |
-| `--session ID` | Only this session, by the id the agent gave it. |
-| `--json` | Print JSON, where the command has a JSON form. |
-| `--watch SECONDS` | Refresh in the foreground, for `status`, `usage` and `stats`. Ctrl-C stops it. |
-| `--samples N` | Stop after N refreshes. Requires `--watch`. |
-
-With `--watch` and `--json`, each refresh is a separate JSON document.
+Use `vessa COMMAND --help` for options. A full listing reports source warnings
+and per-session limitations; if coverage is incomplete it exits 4. A missing
+timestamp is unknown. A subagent is linked to its parent when the records
+establish that relationship. Vessa does not compute token totals.
 
 ## Inputs and selection
 
@@ -99,7 +45,7 @@ read.
 - an `ohjaa-sessions.v1` JSON export, given as a file (see
   [Linked session records](#linked-session-records)). A directory search
   does not pick up `.json` files, so an agent's own metadata is not mistaken
-  for a usage source.
+  for a session source.
 
 Pass explicit paths when an agent's folder is somewhere else, or to read a
 bounded selection. A transcript given with `--input` brings its `subagents/`
@@ -112,182 +58,17 @@ own session id.
 Missing paths, malformed records and unsupported formats are reported. They
 are never counted as zero.
 
-## Exit codes
+## Linked session records
 
-| Code | Meaning |
-| --- | --- |
-| 0 | The command ran and its evidence is complete as far as vessa can tell. |
-| 1 | The command failed. |
-| 2 | `import` only: a receipt file was refused, said on stderr; the other files given were still kept. |
-| 4 | The evidence is partial: a source warning or a session limitation. Each is printed to stderr, and the last line counts them. `collect` and `digest` also exit 4 for the gaps [The digest](#the-digest) lists (the work, proposals, GitHub), and `digest` when nothing was collected yet. |
-
-Use the printed limitations to judge coverage.
-
-## What each agent records
-
-Agent, model and provider are separate fields. Input excludes cached input.
-Output includes reasoning tokens where the agent includes them, so vessa
-never adds reasoning a second time. A token category the agent did not
-record stays `null`.
-
-vessa has no spending features. It does not read, calculate or show prices,
-rate cards, currency estimates, credits or billing fields. Cost fields in
-transcripts and in linked session records are ignored.
-
-**Claude Code.** Claude Code writes one line per content block, so a request
-appears on several lines. vessa counts each request id once. In subagent
-transcripts the output count grows across the lines of one request; when
-everything else agrees, vessa keeps the largest snapshot and cites its line.
-Snapshots that disagree in any other way (input or cache counts, model) are
-flagged, the first is kept, and the result is partial.
-
-Claude Code transcripts never name a provider. vessa reads it from the
-response ids: `msg_01…` or a `req_…` request id is `anthropic`,
-`msg_bdrk_…` is `bedrock`, `msg_vrtx_…` is `vertex`, and anything else is
-`unknown`. A model name proves nothing about who served the request.
-
-Claude Code also writes `<synthetic>` assistant messages with zero usage
-where a request failed or was refused. They are not requests. Each session
-counts them in `synthetic_records`, and they are neither usage nor a
-conflict. A session whose only answers were synthetic recorded no usage, so
-it is not unknown. A synthetic message that reports usage is read as usage.
-
-**Codex.** Codex writes cumulative counters. vessa takes the difference
-between them, ignores repeated totals, and assigns each difference to the
-model in use at that point. A counter that resets is flagged and becomes a
-new baseline; vessa never invents negative usage. The provider is the
-session's `model_provider`, else `openai`. Cache writes come from
-`cache_write_input_tokens`. vessa assumes they are part of the inclusive
-input count, as cached reads are. A non-zero value is reported as a session
-limitation (exit 4), because that assumption is not confirmed. A counter
-without the field records zero cache writes.
-
-**pi.** vessa reads assistant, compaction, branch-summary and standalone
-usage entries. An entry id copied across forks is counted once, with parent
-sessions processed first when they are available.
-
-**opencode.** vessa reads assistant and compaction responses from opencode's
-store (see [opencode](#opencode)). opencode's output count leaves reasoning
-out, so vessa adds it once.
-
-## Subagents
-
-A subagent's usage belongs to its session. The rules are the same for every
-agent that has subagents:
-
-- `--session ID` selects the session and its subagents. A subagent's own id
-  selects it alone.
-- A session whose main transcript was not read is not found, even when its
-  subagents were.
-- `status` and `receipt` total the session with its subagents.
-- `stats` counts sessions, not transcripts. A subagent's usage counts toward
-  its session, and subagents are counted apart.
-- A request is counted once, however many transcripts hold it.
-
-### Claude Code
-
-Claude Code writes each subagent to its own transcript, in
-`<session>/subagents/agent-<id>.jsonl` beside the session's own. vessa names
-a subagent `<session>/<agentId>`, with the session as its `parent`.
-
-- A main transcript in which some records say they are a sidechain and
-  others say they are not is read as a subagent's, and the error says so.
-- A subagent whose requests its session already holds adds nothing, and is
-  not unknown. `status` says how many requests it shares.
-- A subagent with requests that an unrelated session also holds is partial.
-  Those requests are counted once, with that other session, and the
-  subagent's own session leaves them out.
-- A transcript that says it launched a subagent whose transcript was not
-  read is partial (exit 4). That usage is unknown, not zero.
-- A launch record can be a copy of another session's. Only the record proves
-  it: when another session's transcripts hold the same record (its `uuid`,
-  or the tool call it answers) and the subagent it names was read as that
-  session's, the subagent ran there and nothing is missing here. The
-  transcript then holds that session's history, so the session it copies is
-  counted first and the shared requests belong to the original.
-- A subagent with the same id in another session proves nothing. Nor does
-  the same record held by sessions none of which, or several of which, read
-  the subagent. Those launches stay partial, and the limitation names the
-  other sessions that hold the record.
-
-### Codex
-
-Codex writes each subagent, and each other thread a session spawns (such as
-a review), to its own transcript under its own thread id. Its `session_meta`
-says it is a subagent (`source.subagent`) and names the session at its root
-(`session_id`). Where only the thread it came from is named
-(`parent_thread_id` or `forked_from_id`), vessa follows the threads it read
-up to the root. A lineage that loops has no root: each thread in it stands
-alone, with a limitation. A thread whose `session_meta` names no other
-session stands alone.
-
-### opencode
-
-A session with a `parent_id` is a subagent. It counts toward the session at
-the top of its chain. A chain that loops has no top: each session in it
-stands alone, with a limitation.
-
-## opencode
-
-opencode keeps every session in one SQLite database. vessa has no SQLite
-dependency. It reads the store with the `sqlite3` command (3.33 or newer,
-for `-json`), read-only and with `-init /dev/null`, so a personal
-`~/.sqliterc` cannot change what it prints. vessa keeps nothing from it.
-
-A store is one of:
-
-- a file given with `--input` that is a SQLite database or ends in `.db`;
-- a file named `opencode.db` in a folder given with `--input`;
-- the default store, which is read unless `--agent` asks for another agent.
-
-An `XDG_DATA_HOME` that is empty or relative is ignored, as the XDG
-specification says.
-
-vessa reads the `session_v2` and `session_message` tables. A store in any
-other layout (a missing table or column, or a file that is not a SQLite
-database) is a source warning, never an empty store. So is a store when
-`sqlite3` is not on `PATH` or cannot print JSON. Sessions held only in a
-`session` table are a warning and are not read.
-
-- **Sessions.** A session is a row of `session_v2`: its `id`, its
-  `directory` as `cwd`, and its creation time as `started_at`. `source` is
-  the store. A message's `seq` stands for its line. Warnings about one
-  session's messages name the session, since every session counts from 0.
-- **Usage.** Each `assistant` message, and each `compaction` (the summary
-  opencode asks a model for), that records tokens is one request, under its
-  message id. opencode counts reasoning apart from output; vessa counts it
-  as output. Input is uncached, as opencode keeps it. A response that
-  records no tokens at all, such as an error before any, is not a request.
-  It is counted in `synthetic_records`. opencode's `cost` is not read.
-- **Forks.** A session with a `fork_session_id` is a fork, and that session
-  is its `parent`. opencode copies the messages of the original into the
-  fork, each under a new id but with its `seq`, creation time and data. A
-  message of the fork whose original holds one at the same `seq`, created at
-  the same time, is a copy. A copied response counts under the id of the one
-  it copies, so it is counted once, with the original. A copied message of a
-  person's is `inherited`. A fork whose original is not in the store says
-  that the messages it copied are listed nowhere.
-- **Messages.** Only `user` messages can be a person's. opencode keeps what
-  its harness adds (instruction files, background shell results, restarts,
-  instruction updates) as `synthetic` and `system` messages, which are not
-  turns. An agent reply is the text blocks of an `assistant` message. One
-  that ended in an error is `failed`, and its error message stands for its
-  text when it has none.
-- **Messages in subagent sessions.** A person can type into a subagent
-  session, so it is read. There, a `user` message is the prompt an agent
-  wrote (`subagent`) when it opens with "You are a subagent spawned by
-  another session.", or when it has neither `files` nor `agents`: opencode's
-  prompt box sends both with whatever a person types, and its subagent tool
-  sends neither. A migrated message keeps those fields only when they are
-  not empty, so in a migrated subagent session what a person typed may count
-  as a prompt.
-- **`--since`.** A session whose newest message is not after the given time
-  is counted in `unmodified_transcripts` and not read.
+An explicit `ohjaa-sessions.v1` file links session IDs only by an exact
+agent and session ID match in the record's references. Neither the directory
+nor the timestamp establishes a link. The `ohjaa` array contains only IDs;
+unmatched or unreadable records produce warnings. `messages` reads no export.
 
 ## Session headers
 
 `vessa sessions --headers` lists each session's header alone: what its
-transcript says about itself, without its usage. It reads a transcript only
+transcript says about itself. It reads a transcript only
 until its header is known, so it is fast and uses little memory on a large
 archive. With `--json` it emits `vessa-session-headers.v1`:
 
@@ -324,7 +105,7 @@ archive. With `--json` it emits `vessa-session-headers.v1`:
   how a session was started. They are null when unknown and for other
   agents.
 
-Each field equals the session's field of the same name in `vessa-usage.v2`.
+Each field equals the session's field of the same name in `vessa-sessions.v1`.
 The list holds the same sessions in the same order, with the same warnings.
 `--agent` and `--session` select as they do for `sessions`.
 
@@ -348,131 +129,8 @@ breaks those habits, or is damaged past its header, the two listings differ:
   limitations. Headers list the session without limitations, since they
   never read that far.
 
-Both listings keep the first copy's header when copies are merged. No usage
-is read, so headers carry no limitations, and exit 4 means only a source
-warning: a transcript that could not be read.
-
-## Status
-
-`vessa status` shows the latest recorded usage of exactly one session. It
-requires `--input` or `--session` and never picks the most recently modified
-file. It prints the time of the last usage record, so an old transcript is
-not mistaken for a live one.
-
-Status totals the session with its subagents, says how many it included,
-and shows each one. `status --json` emits `vessa-status.v2`:
-
-- `agent`, `session_id`, and `last_recorded_at`: the time of the latest
-  usage record of the session or its subagents.
-- `entries`: the session's deduplicated usage with its subagents', by
-  provider and model.
-- `main_entries`: the main transcript's own usage.
-- `subagents`: each subagent's `id`, `source`, `last_recorded_at` and own
-  `entries`. Empty for none, and then `entries` equals `main_entries`.
-- `insights`: the main transcript's command windows (see below).
-- `limitations`: the session's, then each subagent's, named.
-- `warnings`.
-
-## Commands and changes
-
-Status, the HTML report and usage JSON show usage by command and by change.
-
-A command is a recorded user message and the usage up to the next user
-message. Message bodies, tool arguments and tool output are not kept.
-Context that a harness injects can also appear as a user message. Each
-command shows its token usage, tool counts and the time elapsed through its
-latest usage record. Where that time is unknown, vessa says why: no usage
-was recorded in the command, the command or its usage records have no
-timestamp, or its last usage record is timestamped before it.
-
-The first request's usage is shown separately and is still included in
-totals. Logs do not separate the tokens used by starting context from that
-request's generation.
-
-A change is an explicitly successful `apply_patch`, `Edit`, `Write`,
-`MultiEdit`, `edit` or `write` call. Its window starts after the previous
-successful edit result, or at the start of the command, and ends at its own
-result. These windows are part of the command totals. They are not extra
-usage, and they do not say what caused the usage. Edits made inside shell
-commands or orchestration tools are not measured. A change is a recorded
-operation, not a verified diff or commit.
-
-```sh
-vessa status --input examples/work.jsonl
-```
-
-## Statistics
-
-`vessa stats --period day|week|month|year` groups usage records by their own
-timestamp, agent and model. Calendar periods are UTC, and weeks use ISO week
-years. A session that crosses a period boundary appears in both periods,
-with only that period's usage. Records with a missing or invalid timestamp
-go in an `undated` group. Each group shows token totals and the number of
-usage records. Unknown token categories stay null. With `--json` it emits
-`vessa-statistics.v2`. The HTML report includes all four periods.
-
-A default scan covers the transcript files on this machine, not every
-account or device.
-
-## Claude Code status line
-
-Claude Code can call vessa for its status line. In
-`~/.claude/settings.json`:
-
-```json
-{"statusLine":{"type":"command","command":"vessa claude-statusline"}}
-```
-
-vessa reads Claude Code's session identity and the last API call's input,
-output, cache-read and cache-write token counts from stdin. These are not
-cumulative session counts. A count that is absent, negative or of the wrong
-type stays unknown. Invalid JSON shows every field as unknown. The status
-line always prints and exits 0. It makes no model calls and shows no
-spending, budgets, quotas or limits. Keep any existing status-line
-customization when you add this. See the
-[Claude Code status-line contract](https://code.claude.com/docs/en/statusline).
-
-## Backup and restore
-
-```sh
-vessa backup --to ~/somewhere-safe
-```
-
-The one part of vessa's state that cannot be re-read from anywhere is
-the imported receipts: everything else — cursors, the line log — the tools
-rebuild. `vessa backup --to DIR` copies every kept receipt into a directory
-of your choosing with a `vessa-backup.v1` manifest; run it whenever you
-import. Restoring is importing again: `vessa import --file DIR/<name>.json`
-per file, exactly as the first time. Point it at whatever backup you keep;
-vessa starts no daemon and mounts nothing. `backup` exits 0 when it has
-written the copy and its manifest, and 1 when the directory cannot be
-made or written.
-
-## Imported usage receipts
-
-```sh
-vessa receipt --session ID --json > receipt.json   # on the other machine
-vessa import --file receipt.json                    # kept, one per session
-```
-
-A receipt is an `agent-usage.v1` document exactly as `vessa receipt` writes
-it. The import is strict, as an import of an assertion must be: only that
-schema, only the fields that schema has, and no field of money — prices,
-credits, billing are out for good, so a receipt that carries one is refused
-whole, never stripped and counted. An import never changes the file it
-reads; the receipt is kept in vessa's own state, one file per session
-(`$XDG_STATE_HOME/vessa/imported/`), so a session is never counted twice
-however often its receipt is imported: the same bytes again are said to be
-kept already, different bytes replace what was there, and are said to.
-Remove one by deleting its file.
-
-What is kept is counted by `vessa usage` and `vessa stats`, placed at the
-receipt's observation time, alongside the native sessions. A receipt whose
-session is also read from its transcript here is skipped by those commands
-and said so, so nothing is counted twice. A receipt carries its own
-limitations, so a count that includes one is usually partial (exit 4) with
-the numbers still there. A kept file that no longer passes the import"s
-check is a session with a limitation, never a silent gap.
+Both listings keep the first copy's header when copies are merged. Header
+mode reports source warnings (exit 4), not limitations from unread records.
 
 ## The terminal line
 
@@ -482,43 +140,11 @@ vessa line --always     # print it now, whatever the cursor says
 vessa line --json       # the vessa-line.v1 record, and nothing is kept
 ```
 
-"Today" is the UTC day, and a session counts on the day it started: one
-started yesterday and still working today is not in today's line (`vessa
-stats --period day` counts usage by the day it was recorded).
-
-The human view ohjaa once kept (its `line`, `digest` and `collect`) moved
-here with ohjaa's 0.9.0 cut; this is its first piece, built only from what
-vessa owns: the sessions the agents left on this machine and the usage they
-recorded. It reads the same folders every command reads (`--input` names
-others), and of vessa's own state its cursor and the last snapshot `collect`
-wrote (for what waits), and nothing else: no git, no network, no other
-tool's state. It starts nothing. Of those folders it reads only the
-transcripts and opencode stores written to since the UTC day began, by their
-files' times (a store by its `-wal` log too), as `messages --since` places
-transcripts: one last written before holds no session started today, so it
-is neither read nor a gap. What cannot be listed or looked at still is one.
-Given a file of linked session records, which names sessions of any day, it
-reads everything. It also reads everything, as every other command does,
-when one of two signs says older transcripts decide how a session of the day
-counts: usage dated before the day (a copy of older history, which counts
-with the session it came from), or a session id an older transcript holds
-too (a session resumed into a new file, which counts on the day it started;
-their headers alone tell it). A copy an agent stamps with the day's own time
-shows neither sign, and counts as the day's. A terminal opens without
-waiting for every session the machine ever kept to be read.
-
-A line is for a person. It prints only when stdout is a terminal and no
-agent session's marker is in the environment (an agent's shell reads
-`~/.zshrc` too), once a day or when what it says changes. `--always` prints
-now, whatever the cursor and stdout say, and counts as shown; an agent's
-shell never sees it, either way: in an agent's shell `line` prints
-nothing, `--json` included, and exits 0. A line always exits 0: a
-terminal that cannot say what happened still opens.
-
-What could not be read is part of the line (`; not all read: 1 source
-warning`), said as that, never an all-clear over a gap. A day with no
-sessions says so. Token totals follow the rule every total follows here:
-an entry that lacks a category makes the category unknown, not zero.
+The line counts sessions started today (UTC), not work carried over from
+yesterday. It reads local sessions and recent collected state for pending
+decisions. It starts no programs and does not access the network. A shell
+inside an agent is skipped. Startup always exits 0; gaps are reported on the
+line rather than blocking a terminal.
 
 What was shown is kept under `$XDG_STATE_HOME/vessa/` (or
 `~/.local/state/vessa/`): the cursor in `line.json`
@@ -551,13 +177,13 @@ Each row of `the work` is the remote's default branch as the clone last
 fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and
 the proof of the commit it points to: `sykli status --json` names the
 branch and its commit, and `sykli status --commit <commit> --contract
-sykli.json --json` judges that commit (`proven`, `failed`, `none`,
+sykli.json --json` judges that commit (`proven`, `failed`, `partial`, `none`,
 `pending` or `conflict`) by the `sykli.json` the commit itself carries,
 whatever the worktree sykli runs in holds. vessa judges only `sykli.json`
 contracts. It is
 not this clone's own branch of that name, which may be far behind. Nothing
 is fetched: a clone not fetched lately shows an older commit. An answer
-for another commit than the tip, or a verdict other than those five, is
+for another commit than the tip, or a verdict other than those six, is
 one vessa cannot read. vessa also looks for a `sykli.rs` at the tip (one
 `git ls-tree`): a tip with both contracts is gated by `sykli.rs`, so a
 verdict by its `sykli.json` is a gap (`not judged (both contracts
@@ -599,9 +225,8 @@ vessa digest --json         # the vessa-digest.v1 record, nothing kept
 
 `collect` writes one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
 (`vessa-collected.v2`): every session of the last seven days with its
-subagents, its summed usage (an entry lacking a category makes the
-category unknown, never zero) and the last time a record names, plus the
-sources' warnings and how many sessions no record places in time. One
+subagents and latest observed activity, plus source warnings and the number
+of sessions no record places in time. One
 collect runs at a time, under `collect.lock`; a lock whose holder died is
 taken over. Besides the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
@@ -663,17 +288,13 @@ no repository of the work has its origin on GitHub (then nothing is asked
 and the digest says nothing of it); `now` is null only in a snapshot
 written by a vessa that did not ask, which is a gap.
 
-Tokens are shown as recorded, in four categories: uncached input (`in`),
-`cache read`, `cache write` and output (`out`), with the session's
-subagents. A category that a record of the session lacks is `unknown`,
-and so is any total that includes it; it is never zero. With `--json`,
-each session and each `by_agent` entry carries `input_tokens`,
-`cache_read_tokens`, `cache_write_tokens` and `output_tokens`, null when
-unknown. Tokens only: no prices or costs.
+Activity uses observed record times, including subagents. The `by_agent`
+summary counts sessions, not tokens. A partial Sykli verdict describes a
+selected check, not proof for the commit.
 
 `digest` shows what happened since the last digest (or the last 24 h the
 first time): one line per session — when, the agent, the folder it worked
-in, its tokens — a day at a time, then by-agent totals, who is live on
+in — a day at a time, then by-agent totals, who is live on
 this machine (a record within the last 30 minutes), the team's open work
 (`now on GitHub`, below), and the gaps said as gaps. A snapshot
 older than five minutes is collected first: the digest starts a collect
@@ -700,107 +321,6 @@ counts as partial, with the sessions read only in part taken from the
 digest's window — a refresh that failed, or nothing collected yet. `not all read:` says each gap
 and where to look: `vessa sessions` for the sessions, the work section for
 the repositories.
-
-## Usage export
-
-```sh
-vessa usage --input /path/to/session.jsonl --json > usage.private.json
-```
-
-`usage --json` and `sessions --json` emit `vessa-usage.v2`: `sessions` and
-`warnings`. Consumers must check the schema.
-
-Each session has:
-
-- `agent` and the agent's own `id`, its source, lineage and limitations;
-- `usage`: one record per request, with its source, line, time and token
-  `entry`;
-- `totals`: calculated by vessa from the deduplicated records, grouped by
-  provider and model. Unknown categories stay null;
-- `synthetic_records`: a Claude Code session's `<synthetic>` messages, and
-  an opencode session's responses that recorded no tokens. It is 0 for
-  other agents;
-- `subagents`: the ids of its subagents;
-- `totals_with_subagents`: the session summed with its subagents. This is
-  the total to show for one session;
-- `ohjaa`: linked session records, when an export was given (see
-  [Linked session records](#linked-session-records)).
-
-`totals` is each transcript's own, so summing it across sessions counts
-every request once. Without subagents, `subagents` is empty and the two
-totals are equal. Subagents are also sessions of their own in the export.
-
-`usage --by-agent --json` is an aggregate view, not this format.
-
-A consumer joins by agent and session id only, never by directory or time.
-Whole-session usage does not show what a particular conversation pattern
-used. Incomplete source coverage stays visible in the export and in the exit
-code.
-
-Usage exports, receipts and reports carry no message text. What they print
-of other words is scrubbed of secrets by the rules under
-[Redaction](#redaction): warnings, limitations, linked session records, and
-the provider and model names in usage records. stderr says how many tokens
-were redacted, when any were. An error printed on stderr is scrubbed too, by
-every command except `messages --raw`.
-
-## Receipts
-
-```sh
-vessa receipt --input /path/to/session.jsonl > receipt.json
-```
-
-`vessa receipt` requires exactly one session and emits an `agent-usage.v1`
-document: `agent`, `session_id`, `source`, `observed_at_ms`, `complete`,
-`limitations` and `entries` by provider and model. It carries token fields
-only.
-
-A receipt totals the session with its subagents. `agent-usage.v1` has no
-field for subagents, so the receipt names them in `limitations`: how many,
-and each by id up to ten. Past ten it names the first ten in id order and
-counts the rest, which `vessa status --session ID` lists.
-
-## Linked session records
-
-`--input` also accepts an `ohjaa-sessions.v1` JSON export: a list of session
-records, each of which can carry `agent-usage.v1` receipts. vessa attaches a
-record to a session only when one of the record's receipts names that
-session's agent and id. Directory and time never establish a link.
-
-- A linked record appears in the session's `ohjaa` field in usage JSON, and
-  beside the session in the HTML report.
-- A record that names no session vessa read is reported as a warning.
-- A session the export says it could not read is reported as a warning.
-- Receipt totals and transcript totals are never added together.
-- An export holds no conversation content, and `messages` does not read one.
-
-```sh
-vessa report --input /path/to/session.jsonl --input /path/to/export.json --output work.html
-```
-
-## The HTML report
-
-`vessa report --output FILE` writes one standalone HTML file. It needs no
-server and has no frontend dependencies. Links, disclosure controls and the
-browser's Find provide navigation.
-
-- The header, and the `report:` line the command prints, count sessions as
-  `stats` does, with subagents apart.
-- The report shows usage-record counts and groups sessions with their
-  subagents. Expand a command to see its token categories, its tool, failure
-  and edit counts, and its source location.
-- It includes statistics for all four calendar periods.
-- No prompt text is kept to label commands.
-- It ends with general advice on reducing repeated work. It does not
-  measure savings: a linked session record proves association, not that
-  anything saved tokens.
-- All source content shown is escaped, and a Content Security Policy blocks
-  executable content.
-- A new report is written with mode 0600 on Unix. An existing path is never
-  overwritten.
-
-A report holds private usage data. `reports/` and `*.private.json` are
-ignored by Git in this repository.
 
 ## Messages
 
@@ -884,7 +404,7 @@ reads every source it knows of.
 sessions it was forked from. Messages come in file order.
 
 **Damaged records.** Malformed JSON records, including invalid UTF-8, are
-skipped without losing valid records elsewhere in the transcript. The usage
+skipped without losing valid records elsewhere in the transcript. The session
 and message readers report these gaps with their line numbers and exit 4.
 
 **Exit codes.** Exit 4 means the list is partial: a source warning, a gap or
@@ -1214,21 +734,12 @@ Neither appears without `--commit`.
 
 ## With a team
 
-A repository's team is whoever can push to it. `vessa share` adds each
-person's usage to that repository, under git refs of its own, and
-`vessa team` reads what everyone shared. There is no server. A share
-holds the person's git name and email, and for each session its agent,
-the agent's session id, times, git branch, subagent ids, provider and
-model names, token counts and limitations by kind (see [The
-record](#the-record)). It holds nothing anyone wrote, no path and no
-machine name.
-
 ```sh
-vessa share --dry-run   # what would be shared, and nothing else
-vessa share --dry-run --json   # the record always, an empty `sessions` meaning no new or changed sessions
-vessa share             # share your sessions in this repository, and push
-vessa team              # each person's sessions, with a team total
-vessa team --by branch  # the same sessions, by branch
+vessa share --dry-run  # inspect the record, change nothing
+vessa share --no-push  # append in this clone without pushing
+vessa share            # append and push
+vessa team --no-fetch  # read already fetched shares
+vessa team             # fetch and read the team's traces
 ```
 
 ### Which sessions are shared
@@ -1278,123 +789,23 @@ touched: the worktrees of one clone are one repository. `vessa team` marks
 such sessions, since a total across repositories would count them more
 than once.
 
-vessa reads every session, as `vessa usage` does, so each is counted as
-`usage` counts it, and then shares those of this repository. A session's
-subagents are counted with it. `--input` reads other places than the
-agents' own folders, as elsewhere; `--agent` and `--session` do not apply.
-`share` says on stderr how many sessions it found, and by which rule.
+Subagents travel with their parent. `--input` selects sources;
+`--agent` and `--session` do not apply to a share.
 
 ### The record
 
-Each share is one `vessa-team-usage.v1` record, the one file of a commit
-on the person's ref (see [Where it is kept](#where-it-is-kept)):
-
-```json
-{
-  "schema": "vessa-team-usage.v1",
-  "person": {"name": "Ada Lovelace", "email": "ada@example.org"},
-  "shared_at": "2026-11-11T09:36:15Z",
-  "entries_include_subagents": true,
-  "source_warnings": 0,
-  "sessions": [
-    {
-      "agent": "claude",
-      "id": "ada-1",
-      "started_at": "2026-11-09T09:00:00Z",
-      "ended_at": "2026-11-09T09:20:00Z",
-      "branch": "main",
-      "subagents": [],
-      "partial": false,
-      "limitations": {},
-      "entries": [
-        {"provider": "anthropic", "model": "demo-model", "input_tokens": 1200,
-         "output_tokens": 420, "cache_read_tokens": 9100, "cache_write_tokens": 640}
-      ]
-    }
-  ]
-}
-```
-
-- `person`: `git config user.name` and `user.email` in the clone.
-- `shared_at`: when it was shared, in UTC.
-- `entries_include_subagents`: always true.
-- `source_warnings`: the warnings of this share alone: each source vessa
-  could not read, since sessions of this repository may be among them, and
-  one more when sessions of this repository were left out because their id
-  reads as a secret or a path.
-- `sessions`: the sessions new since, or changed from, their latest record
-  in the ref's history, in agent and id order. Each is whole, as it stood
-  when shared:
-  - `agent`, and `id`: the agent's own session id;
-  - `started_at`, and `ended_at`: the time of its latest usage record, its
-    subagents' included. RFC 3339 in UTC; null when unknown;
-  - `branch`: the first git branch its transcript records (Claude Code's
-    `gitBranch`, Codex's `git.branch`). Null when it records none, as pi and
-    opencode do not;
-  - `subagents`: each subagent its entries include, with its `id`, as `vessa
-    status` names it, and its own `entries`;
-  - `repositories_touched`: how many repositories it touched, only when
-    more than one;
-  - `entries`: its tokens by provider and model, as `vessa usage` counts
-    them, its subagents' included. A category the agent did not record is
-    null;
-  - `partial`, and `limitations`: vessa's limitations of the session, counted
-    by kind. A partial session's numbers are incomplete; on the machine that
-    shared it, `vessa status --session ID` says why.
-
-| Kind | The session |
-| --- | --- |
-| `malformed_record` | holds a record that is not JSON |
-| `unreadable_record` | holds a record vessa could not read for usage |
-| `subagent_not_read` | launched a subagent whose transcript was not read |
-| `conflicting_usage` | holds two snapshots of one request that disagree |
-| `no_usage_recorded` | recorded no usage |
-| `counted_with_another_session` | holds requests counted with another session |
-| `lineage_loop` | is a subagent whose lineage loops |
-| `copied_launch_records` | and another hold copies of each other's launch records |
-| `codex_cache_writes` | is a Codex session that recorded cache writes |
-| `messages_unreadable` | is an opencode session whose messages could not be read |
-| `other` | has another limitation |
-
-**Never in the record:** what a person or an agent wrote (prompts, replies,
-thinking, tool input and output, commit messages, summaries), any file path,
-absolute or relative, the paths that placed a session, the machine's name,
-and prices or costs. A limitation's own words are not kept, since they
-quote record ids, other sessions' ids and names: only its kind is.
-
-**Branch names.** A branch is kept when it is a valid git branch name, as
-`git check-ref-format --branch` judges one (vessa checks git's rules
-itself), and is not a path from the root, from home or from a dot; else it
-is written `[path]`. `HEAD`, which Claude Code records for a detached
-checkout, is no branch name, so it is written `[path]` too. A branch kept is
-scrubbed by the rules under [Redaction](#redaction).
-
-**Provider and model names** are scrubbed by those rules, and one that
-reads as a path is written `[path]`. A name reads as a path when it holds a
-separator (`/` or `\`), starts with `~` or a dot, is a file URL, or ends in
-an extension model weights are kept in (`.gguf`, `.ggml`, `.ggjt`, `.bin`,
-`.safetensors`, `.pt`, `.pth`, `.onnx`, `.ckpt`, `.h5`, `.tflite`,
-`.mlmodel`, `.llamafile`, `.pkl`). Names withheld alike in one session are
-one entry. A separator is kept only in the one model shape vessa itself
-writes: the entry's own provider, `/`, then the model (`anthropic/claude-…`
-under the provider `anthropic`).
-
-**Session ids.** A session is known by its id, and its subagents by
-theirs. A session is not shared at all when its id or a subagent's id would
-be changed by the scrub or reads as a path: any stand-in made from it would
-be its fingerprint. The one id with a separator that is written as it is,
-is the one vessa writes for a Claude Code subagent, `<session>/<agentId>`.
-`share` says how many sessions were left out, and counts it in
-`source_warnings`.
-
-`--dry-run` prints the record that would be written, and changes nothing;
-when nothing is new, it prints nothing and says so. `--json` prints the
-record that was written, byte for byte, and nothing when none was.
+`vessa-team-trace.v1` records Git name and email, share time, source warning
+count and changed sessions. A session carries its agent, native ID, start,
+latest activity, branch, subagent IDs, partial flag and limitation counts.
+`repositories_touched` marks sessions placed in more than one repository.
+No conversation text, file paths, hostnames, provider, model or token counts
+are shared. A count-only change does not cause a new share. Old refs are not
+read, rewritten or deleted.
 
 ### Where it is kept
 
-The record is the one file, `usage.json`, of a commit on
-`refs/vessa/usage/<key>`. `<key>` is the first 16 hex digits of the git
+The record is the one file, `traces.json`, of a commit on
+`refs/vessa/traces/<key>`. `<key>` is the first 16 hex digits of the git
 hash of the lower-cased email, so the ref name does not spell the address:
 
 ```sh
@@ -1427,7 +838,7 @@ NAME` names. `--no-push` keeps it in the clone. The push is never forced.
 When the remote refuses it because the ref moved, someone shared under the
 same key: from another clone, another machine, or another person with the
 same email. vessa fetches that share into
-`refs/vessa/remotes/<remote>/usage/<key>`, pushes nothing, and says whose
+`refs/vessa/remotes/<remote>/traces/<key>`, pushes nothing, and says whose
 share it is (exit 1). Nothing on the remote is overwritten, and the new
 share stays in the clone. `vessa share` run again joins the two copies with
 a commit on both, whether or not it adds a session, and pushes. Reading
@@ -1435,9 +846,9 @@ both histories then gives the sessions of both.
 
 ### `vessa team`
 
-`vessa team` fetches `refs/vessa/usage/*` from `origin`, or the remote
-`--remote NAME` names, into `refs/vessa/remotes/<remote>/usage/*`, and drops
-those the remote no longer has. It never fetches into `refs/vessa/usage/`,
+`vessa team` fetches `refs/vessa/traces/*` from `origin`, or the remote
+`--remote NAME` names, into `refs/vessa/remotes/<remote>/traces/*`, and drops
+those the remote no longer has. It never fetches into `refs/vessa/traces/`,
 so a share kept in the clone is never replaced. `--no-fetch` reads only what
 the clone already has.
 
@@ -1453,7 +864,7 @@ record that is a subagent alone, which another session's latest record
 names in `subagents`, gives way to that session, which counts it. How many
 did is shown (`subagents_counted_with_their_session`, and in the plain form
 beside the person). When such a record was shared after the session's, and
-holds other numbers than the session holds for it or is partial, the
+holds different activity than the session holds for it or is partial, the
 subagent went on after its session was shared (its session's transcript
 gone by then): what it says is not counted, and is counted in
 `subagents_newer_than_their_session`.
@@ -1462,39 +873,14 @@ A person is partial when their most recent share had source warnings, when
 one of their sessions' latest records is partial, or when a subagent went on
 after its session was shared.
 
-It prints one block per person, with when they last shared, their sessions,
-and their tokens by agent, provider and model, then the team total. `--by
-agent|model|week|branch` groups the sessions by that instead. A week is the
-ISO week of a session's start, in UTC, named as `stats` names it. It says
-how many people have shared. A person who has not shared does not appear,
-and is never counted as zero. A sum with an unknown category is unknown.
-Partial sessions, and sessions that touched several repositories, are
-counted and listed.
-
-With `--json` it emits `vessa-team.v1`:
-
-- `remote`; `fetched`, false with `--no-fetch` or when the fetch failed;
-  `by`, `person` unless `--by` names another;
-- `people`: each person's `key`, `name`, `email`, `shared_at` (their most
-  recent share), `shares` (how many their history holds), `pushed` (false
-  when this clone's copy is ahead of the remote's), `partial`,
-  `source_warnings` (of their most recent share),
-  `subagents_counted_with_their_session`,
-  `subagents_newer_than_their_session`, and `sessions`, each the latest
-  record;
-- `groups`: by person, with the person's key as `key`, or by what `--by`
-  names. Each has its `key` (null when unknown: no branch recorded, no
-  start, no usage recorded), how many `people`, `sessions`,
-  `partial_sessions` and `sessions_in_several_repositories` it holds, and
-  `entries` by agent, provider and model, each with how many `sessions` it
-  sums;
-- `total`: the same, for everyone, without a key;
-- `warnings`.
+The default grouping is by person. Use `--by agent`, `--by week` (ISO
+week of the UTC start) or `--by branch`. `--json` returns `vessa-team.v2`.
+A missing source or incomplete share remains visible, including in groups.
 
 ### Network
 
 `share` and `team` use the network only through git, only while they run,
-and only to push or fetch `refs/vessa/usage/*`. Each push and fetch names
+and only to push or fetch `refs/vessa/traces/*`. Each push and fetch names
 its refspec, and takes no tags and no submodules, whatever the clone's
 settings say. git uses the remote's own address and credentials. The one
 other use is `collect`'s (and so a `digest`'s that starts a collect): one
@@ -1512,66 +898,13 @@ digest](#the-digest)). Every other command works offline.
 
 ## Privacy
 
-- vessa reads local files, and `collect` asks git, sykli and GitHub (see
-  [The digest](#the-digest)). It writes stdout; the `--output` file of
-  `report`; the `--to` folder of `backup`; for `share` its record under
-  this repository's `refs/vessa/usage/`; for `hook install` the two hooks;
-  for the prepare hook the `Agent-Session` trailers in the message git gives
-  it; for the post-commit hook local events under the clone's common git
-  directory in `false/occurrences/`;
-  and its own state under `$XDG_STATE_HOME/vessa/` (or
-  `~/.local/state/vessa/`): the imported receipts, the snapshot and its
-  lock, the digest's cursor, and the line's cursor and log.
-- A commit holds pointers only: an agent, a session id, a count and a time
-  (see [Commit pointers](#commit-pointers)).
-- Only `messages` prints conversation text, and it redacts secret-looking
-  tokens unless `--raw` is given.
-- Text from transcripts that a command prints for a terminal (the status
-  line, the plain form of every command, warnings and limitations) drops
-  control characters and the bidirectional formatting characters that would
-  reorder what is shown. JSON keeps the text as it was read.
-- JSON printed to stdout gets the permissions of wherever you send it.
-
-## Limits
-
-vessa reads selected sessions into memory. For a very large archive, select
-narrower input directories, or list headers alone with `sessions --headers`.
-
-A local transcript cannot establish everything. These limit what vessa can
-say:
-
-- schema versions it does not support;
-- fork history inherited without its original source;
-- model rerouting that the logs do not record;
-- requests that were never logged;
-- a clone made with `git clone --separate-git-dir`: its common git folder
-  is not a `.git` folder inside its main worktree, so `collect` cannot tell
-  which worktree is the main one and asks sykli in the first worktree a
-  session ran in, where receipts kept only in the main worktree may be
-  missed;
-- agent runs that keep no session file. vessa cannot detect them: their
-  sessions and tokens are in no count, and nothing says they ran. `sykli
-  review` runs Codex as `codex exec --ephemeral`, which writes no session
-  file, so the reviews it runs with Codex are such runs.
+Message text stays local. Treat session listings, exports and command output
+as private. Review `share --dry-run` before publishing Git identity, branch
+names or session IDs. Redaction reduces risk; it does not guarantee that all
+sensitive text has been removed.
 
 ## Development
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. The tests that build
-an opencode store need `sqlite3` on `PATH`.
-
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo run -- usage --input examples/claude.jsonl --input examples/codex.jsonl --input examples/pi.jsonl
-```
-
-The files in `examples/` are synthetic. Real transcripts, credentials and
-generated reports do not belong in this repository.
-
-The exports use these schemas: `vessa-usage.v2`, `vessa-status.v2`,
-`vessa-statistics.v2`, `vessa-session-headers.v1`, `vessa-messages.v1`,
-`vessa-digest.v1`, `vessa-line.v1`, `vessa-backup.v1`,
-`vessa-team-usage.v1`, `vessa-team.v1` and `agent-usage.v1`. vessa's own
-state uses `vessa-collected.v2`, `vessa-digest-cursor.v1` and
-`vessa-line-cursor.v1`. Consumers must check the schema.
+Use synthetic fixtures only. Run `cargo fmt --check`,
+`cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`
+and `cargo run --locked -- sessions --input examples/pi.jsonl`.

@@ -1,6 +1,6 @@
 repo:
   name: vessa
-  role: Local agent-session token usage accounting, and the one reader of agent conversations; imports native usage records, lists the messages people typed, renders CLI, JSON exports and standalone HTML reports, and shares numbers-only usage with a repository's team through its own git refs.
+  role: Local session traces, commit pointers and team activity. Reads agent conversations locally; never shares their text.
   not:
     - agent harness
     - pricing or billing
@@ -26,8 +26,8 @@ validation:
 boundaries:
   - Rust only.
   - 'No spending features: do not import or calculate prices, currency estimates, credits or billing.'
-  - No runtime dependency on any other repository.
+  - Builds independently. Missing commands used by collect are reported as gaps.
   - No database or daemon.
-  - 'Every command works offline, except `share` and `team`: they use the network only through git, only while they run, and only to push or fetch `refs/vessa/usage/*`.'
-  - '`share` writes numbers only: never what anyone wrote, a path or the machine''s name.'
+  - 'Only collect (including through digest) asks GitHub; share and team use git for refs/vessa/traces/*.'
+  - '`share` writes session metadata only: never what anyone wrote, a path or the machine''s name.'
   - '`team` reads only what was shared, never anyone''s session files.'

@@ -168,8 +168,7 @@ pub fn tail(text: &str, chars: usize) -> Tail {
 /// What a usage command prints of transcripts' and linked records' words,
 /// scrubbed in place: the report's warnings, each session's limitations,
 /// the session records linked to it, which hold what a session was
-/// asked and handed over, and the names its usage records give: the
-/// provider and model a transcript names.
+/// Scrub untrusted session metadata before display.
 pub fn report(report: &mut Report) -> Redactions {
     let mut found = Redactions::default();
     found.lines(&mut report.warnings);
@@ -177,10 +176,6 @@ pub fn report(report: &mut Report) -> Redactions {
         found.lines(&mut session.limitations);
         for record in &mut session.ohjaa {
             found.value(record);
-        }
-        for usage in &mut session.usage {
-            let entry = &mut usage.entry;
-            found.lines([&mut entry.provider, &mut entry.model]);
         }
     }
     found

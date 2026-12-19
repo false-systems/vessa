@@ -1,4 +1,4 @@
-use crate::model::{Conversation, Coverage, Entry, Message, Reply, Report, Session, Usage};
+use crate::model::{Conversation, Coverage, Message, Reply, Report, Session};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -10,7 +10,7 @@ pub fn read(paths: &[PathBuf]) -> Result<Report> {
     // summaries if archive size makes this one-shot reader too expensive.
     let (mut report, wrappers) = sessions(paths, parse_file, true);
     roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), true);
-    deduplicate(&mut report);
+    check_launches(&mut report);
     link(&mut report, wrappers);
     say_when_none(&mut report);
     Ok(report)
@@ -38,7 +38,7 @@ pub fn read_for_day(paths: &[PathBuf], began: chrono::DateTime<chrono::FixedOffs
     let read = |files: Vec<PathBuf>, stores: Vec<PathBuf>, warnings: Vec<String>, said: bool| {
         let (mut report, wrappers) = sessions_of(files, stores, warnings, parse_file, true);
         roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), true);
-        deduplicate(&mut report);
+        check_launches(&mut report);
         link(&mut report, wrappers);
         if said {
             say_when_none(&mut report);
@@ -103,8 +103,7 @@ pub fn headers_of(sources: &[PathBuf]) -> Report {
 
 /// The sessions under `paths` with their headers alone: what each transcript
 /// says about itself, read by the same rules as [`read`], from only as many
-/// of its records as settle them (see [`Scan::settled`]). No usage is read,
-/// so the sessions carry no usage and no limitations.
+/// of its records as settle them (see [`Scan::settled`]).
 pub fn headers(paths: &[PathBuf]) -> Result<Report> {
     let (mut report, wrappers) = sessions(paths, header_file, false);
     // Headers carry no limitations: a looping lineage stands alone silently.
@@ -118,16 +117,14 @@ pub fn headers(paths: &[PathBuf]) -> Result<Report> {
 /// Every transcript under `paths`, read with `parse`, one session per native
 /// identity, parents first; with the linked session records given. Both
 /// readers start here, so they list the same sessions in the same order.
-/// An opencode store's sessions come with them, their usage read when
-/// `usage`.
 fn sessions(
     paths: &[PathBuf],
     parse: fn(&Path) -> Result<Parsed>,
-    usage: bool,
+    activity: bool,
 ) -> (Report, Vec<Value>) {
     let mut warnings = Vec::new();
     let (files, stores) = transcripts(paths, &mut warnings);
-    sessions_of(files, stores, warnings, parse, usage)
+    sessions_of(files, stores, warnings, parse, activity)
 }
 
 /// [`sessions`] of these transcripts and stores, already listed, with the
@@ -137,10 +134,10 @@ fn sessions_of(
     stores: Vec<PathBuf>,
     warnings: Vec<String>,
     parse: fn(&Path) -> Result<Parsed>,
-    usage: bool,
+    activity: bool,
 ) -> (Report, Vec<Value>) {
     let mut report = Report {
-        schema: "vessa-usage.v2".into(),
+        schema: "vessa-sessions.v1".into(),
         warnings,
         ..Default::default()
     };
@@ -150,23 +147,16 @@ fn sessions_of(
         HashMap::new();
     for (store, stored) in opencode_sessions(&stores, &mut warn(&mut report.warnings)) {
         let mut s = stored.session;
-        if usage {
+        if activity {
             let read = responses.entry(store.clone()).or_insert_with(|| {
                 crate::opencode::responses(&store).map_err(|error| format!("{error:#}"))
             });
             match read {
                 Ok(by_session) => {
-                    for (line, mut v) in by_session.remove(&s.id).unwrap_or_default() {
-                        // A fork's copy of a response is that response: under
-                        // its id, it is counted once, with the session forked
-                        // from, which comes first as a fork's parent.
-                        if let Some(origin) = stored.facts.copied.get(&line) {
-                            v["id"] = origin.as_str().into();
-                        }
+                    for (line, v) in by_session.remove(&s.id).unwrap_or_default() {
+                        observe_time(&mut s, &v);
                         if let Some(why) = v["malformed"].as_str() {
                             s.limitations.push(format!("message {line}: {why}"));
-                        } else if let Err(error) = opencode(&v, line, &mut s) {
-                            s.limitations.push(format!("message {line}: {error:#}"));
                         }
                         // The files its tool parts name, against its folder.
                         for path in v["data"]["paths"].as_array().into_iter().flatten() {
@@ -176,9 +166,7 @@ fn sessions_of(
                         }
                     }
                 }
-                Err(why) => s
-                    .limitations
-                    .push(format!("messages unreadable, so no usage read: {why}")),
+                Err(why) => s.limitations.push(format!("messages unreadable: {why}")),
             }
         }
         report.sessions.push(s);
@@ -195,17 +183,14 @@ fn sessions_of(
                 .push(format!("{}: {error:#}", file.display())),
         }
     }
-    // Native IDs survive resume. Merge transcript copies, then deduplicate real
-    // request/message identities; never use equal text to deduplicate usage.
+    // Native IDs survive resume. Keep the latest activity across copies.
     let mut merged: BTreeMap<(String, String), Session> = BTreeMap::new();
     for session in report.sessions {
         let key = (session.agent.clone(), session.id.clone());
         if let Some(old) = merged.get_mut(&key) {
-            old.usage.extend(session.usage);
-            old.work.extend(session.work);
+            old.last_at = old.last_at.max(session.last_at);
             old.limitations.extend(session.limitations);
             old.launched.extend(session.launched);
-            old.synthetic.extend(session.synthetic);
             old.touched.extend(session.touched);
         } else {
             merged.insert(key, session);
@@ -297,7 +282,7 @@ fn transcript_sources(paths: &[PathBuf]) -> Sources {
             gaps.push((path.clone(), error.to_string()));
         }
         // Claude Code keeps a session's subagent transcripts beside it, in
-        // `<session>/subagents/`. They are that session's usage, so a
+        // `<session>/subagents/`. They belong to that session, so a
         // transcript selected on its own brings them along.
         let subagents = path.with_extension("").join("subagents");
         if path.extension().is_some_and(|s| s == "jsonl")
@@ -657,52 +642,13 @@ fn active_store(
     Ok(sessions)
 }
 
-/// Counts each request once across the sessions, and says what the usage
-/// evidence leaves unknown.
-fn deduplicate(report: &mut Report) {
-    // ponytail: lineage lookup scans the selected sessions; index IDs and
-    // source paths if large archives make that scan measurable.
-    let pi_lineages: HashMap<_, _> = report
-        .sessions
-        .iter()
-        .filter(|s| s.agent == "pi")
-        .map(|s| {
-            let mut current = s;
-            let mut visited = std::collections::HashSet::new();
-            while visited.insert(current.id.as_str()) {
-                let Some(parent) = &current.parent else {
-                    break;
-                };
-                let Some(found) = report.sessions.iter().find(|other| {
-                    other.agent == "pi" && (&other.id == parent || &other.source == parent)
-                }) else {
-                    break;
-                };
-                current = found;
-            }
-            (s.id.clone(), current.id.clone())
-        })
-        .collect();
-    // One record per usage identity: (owning session, slot, owner ID).
-    let mut seen: HashMap<(String, String), (usize, usize, String)> = HashMap::new();
-    let mut kept: Vec<Vec<Usage>> = report.sessions.iter().map(|_| Vec::new()).collect();
-    // Requests a session holds that an earlier session already counted.
-    let mut elsewhere: Vec<std::collections::HashSet<String>> =
-        report.sessions.iter().map(|_| Default::default()).collect();
-    // Of those, the ones counted outside its own session and subagents, by
-    // the session that counted them: its own total leaves them out.
-    let mut outside: Vec<BTreeMap<String, usize>> =
-        report.sessions.iter().map(|_| Default::default()).collect();
-    // The session each one counts to, itself or the one it is a subagent of.
+/// Report missing launches even when another session holds a copied launch.
+fn check_launches(report: &mut Report) {
     let family: Vec<(String, String)> = report
         .sessions
         .iter()
         .map(|s| (s.agent.clone(), s.subagent_of().unwrap_or(&s.id).to_owned()))
         .collect();
-    // A session whose transcript holds another's launch records holds that
-    // session's history: the session it copies counts first, so the
-    // requests both hold are the original's whichever id sorts first.
-    // Otherwise the order stands: sessions first, then subagents.
     let copies = copies(&report.sessions);
     let mut memo = HashMap::new();
     let depth: Vec<Option<usize>> = family
@@ -718,61 +664,10 @@ fn deduplicate(report: &mut Report) {
         let session = &mut report.sessions[index];
         if depth[index].is_none() && session.subagent_of().is_none() {
             session.limitations.push(
-                "its transcript and another session's hold copies of each other's launch records, so where the requests they share began is unknown; each is counted with the first session by id".into(),
+                "its transcript and another session's hold copies of each other's launch records, so the original is unknown".into(),
             );
         }
-        for item in session.usage.drain(..) {
-            let started = session
-                .started_at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-            let at = item
-                .at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-            if session.parent.is_some() && started.zip(at).is_some_and(|(start, at)| at < start) {
-                // Copied context is not new consumption, even when the original
-                // session file is unavailable or a grandchild sorts first.
-                continue;
-            }
-            let event_id = if session.agent == "pi" {
-                format!("{}:{}", pi_lineages[&session.id], item.id)
-            } else {
-                item.id.clone()
-            };
-            let key = (session.agent.clone(), event_id);
-            if let Some((owner, slot, owner_id)) = seen.get(&key) {
-                if *owner != index
-                    && elsewhere[index].insert(item.id.clone())
-                    && family[*owner] != family[index]
-                {
-                    *outside[index].entry(owner_id.clone()).or_default() += 1;
-                }
-                let old = &mut kept[*owner][*slot];
-                if extends(&old.entry, &item.entry) {
-                    // A later snapshot of the same request. Within one file it
-                    // becomes the evidence line; a copy elsewhere only supplies
-                    // the count, so the record stays with its owner's source.
-                    if old.source == item.source {
-                        *old = item;
-                    } else {
-                        old.entry = item.entry;
-                    }
-                } else if !extends(&item.entry, &old.entry) && old.entry != item.entry {
-                    session.limitations.push(format!(
-                        "conflicting usage {} (first seen in {owner_id}): {}; first record retained",
-                        item.id,
-                        difference(&old.entry, &item.entry)
-                    ));
-                }
-            } else {
-                seen.insert(key, (index, kept[index].len(), session.id.clone()));
-                kept[index].push(item);
-            }
-        }
     }
-    // A launched subagent writes its own transcript. One that was not read
-    // leaves the session's usage incomplete, never silently smaller.
     let read: std::collections::HashSet<_> = report
         .sessions
         .iter()
@@ -795,7 +690,7 @@ fn deduplicate(report: &mut Report) {
                 continue;
             }
             let mut said = format!(
-                "line {}: subagent {id} was launched, but its transcript was not read; its usage is unknown, not zero",
+                "line {}: subagent {id} was launched, but its transcript was not read",
                 launch.line
             );
             if let Some(twins) = copies.twins.get(&(index, n)) {
@@ -808,47 +703,7 @@ fn deduplicate(report: &mut Report) {
             session.limitations.push(said);
         }
     }
-    for (((session, usage), elsewhere), outside) in report
-        .sessions
-        .iter_mut()
-        .zip(kept)
-        .zip(elsewhere)
-        .zip(outside)
-    {
-        session.usage = usage;
-        session.counted_elsewhere = elsewhere.len();
-        // A subagent whose every request its session (or another of its
-        // subagents) already holds has had its usage counted there; it is
-        // not unknown. Nor is a session whose only answers were synthetic:
-        // what it recorded holds no usage.
-        let away: usize = outside.values().sum();
-        let within = elsewhere.len() - away;
-        let subagent = session.subagent_of().is_some();
-        let others = outside.keys().cloned().collect::<Vec<_>>().join(", ");
-        let them = |n: usize| if n == 1 { "it" } else { "them" };
-        if session.usage.is_empty() && !(subagent && within > 0) && session.synthetic.is_empty() {
-            session.limitations.push(if outside.is_empty() {
-                "No usage records found; consumption is unknown, not zero".into()
-            } else {
-                // Its requests were counted once, with another session, so
-                // the total of the session it belongs to leaves them out.
-                format!(
-                    "No usage of its own: its {} {} counted with another session ({others}), so this session's total leaves {} out",
-                    crate::render::many(elsewhere.len(), "request"),
-                    if elsewhere.len() == 1 { "was" } else { "were" },
-                    them(elsewhere.len()),
-                )
-            });
-        } else if subagent && away > 0 {
-            // Some of a subagent's requests, counted with an unrelated
-            // session, are missing from its own session's total too.
-            session.limitations.push(format!(
-                "{away} of its {} {} counted with another session ({others}), so this session's total leaves {} out",
-                crate::render::many(session.usage.len() + elsewhere.len(), "request"),
-                if away == 1 { "was" } else { "were" },
-                them(away),
-            ));
-        }
+    for session in &mut report.sessions {
         session.limitations.sort();
         session.limitations.dedup();
     }
@@ -959,28 +814,7 @@ fn link(report: &mut Report, wrappers: Vec<Value>) {
                     .iter()
                     .any(|r| r["agent"] == session.agent && r["session_id"] == session.id)
             }) {
-                let mut record = wrapper.clone();
-                // A linked record may carry spending fields. Keep its
-                // token evidence, but do not export money data.
-                if let Some(receipts) = record["usage"].as_array_mut() {
-                    for receipt in receipts {
-                        if let Some(entries) = receipt["entries"].as_array_mut() {
-                            for entry in entries {
-                                if let Some(entry) = entry.as_object_mut() {
-                                    for key in [
-                                        "estimated_usd_micros",
-                                        "estimate_basis",
-                                        "billed",
-                                        "credits",
-                                    ] {
-                                        entry.remove(key);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                session.ohjaa.push(record);
+                session.ohjaa.push(serde_json::json!({"id": wrapper["id"]}));
             }
         }
     }
@@ -998,61 +832,12 @@ fn link(report: &mut Report, wrappers: Vec<Value>) {
     }
 }
 
-/// No session at all is a gap, never zero usage.
 fn say_when_none(report: &mut Report) {
     if report.sessions.is_empty() {
         report
             .warnings
-            .push("No supported native sessions found; usage is unknown".into());
+            .push("No supported native sessions found".into());
     }
-}
-
-/// True when `new` is a strictly later snapshot of the same request as `old`:
-/// only the output count has grown, and everything else, including the input
-/// and cache counts, agrees. Claude Code writes one line per content block,
-/// and in subagent transcripts the output count grows across those lines.
-fn extends(old: &Entry, new: &Entry) -> bool {
-    let (Some(before), Some(after)) = (old.output_tokens, new.output_tokens) else {
-        return false;
-    };
-    after > before
-        && Entry {
-            output_tokens: old.output_tokens,
-            ..new.clone()
-        } == *old
-}
-
-/// Names what two snapshots of one request disagree on, so a partial result
-/// can be judged: a model fallback reads differently from changed counts.
-fn difference(old: &Entry, new: &Entry) -> String {
-    let show = |n: Option<u64>| n.map_or("unknown".into(), |n| n.to_string());
-    let mut parts = Vec::new();
-    for (name, a, b) in [
-        ("provider", &old.provider, &new.provider),
-        ("model", &old.model, &new.model),
-    ] {
-        if a != b {
-            parts.push(format!("{name} {a} then {b}"));
-        }
-    }
-    for (name, a, b) in [
-        ("input", old.input_tokens, new.input_tokens),
-        ("output", old.output_tokens, new.output_tokens),
-        ("cache read", old.cache_read_tokens, new.cache_read_tokens),
-        (
-            "cache write",
-            old.cache_write_tokens,
-            new.cache_write_tokens,
-        ),
-    ] {
-        if a != b {
-            parts.push(format!("{name} {} then {}", show(a), show(b)));
-        }
-    }
-    if parts.is_empty() {
-        parts.push("recorded amounts differ".into());
-    }
-    parts.join(", ")
 }
 
 /// The transcripts under `path` into `out`, and the opencode stores in the
@@ -1071,7 +856,7 @@ fn discover(path: &Path, out: &mut Vec<PathBuf>, stores: &mut Vec<PathBuf>) -> R
                 stores.push(item.path().canonicalize()?);
                 continue;
             }
-            // Native session directories also hold JSON metadata, not usage
+            // Native session directories also hold JSON metadata, not session
             // exports. JSON exports must be selected explicitly with --input.
             if kind.is_dir() || item.path().extension().is_some_and(|s| s == "jsonl") {
                 discover(&item.path(), out, stores)?;
@@ -1134,7 +919,7 @@ fn header(path: &Path) -> Result<Session> {
             continue;
         }
         // A malformed record is skipped, as `parse_file` skips it; saying so
-        // is a usage limitation, which this reader does not report.
+        // is a full-listing limitation, which this reader does not report.
         if let Ok(value) = serde_json::from_slice::<Value>(&line) {
             scan.observe(&value);
             if scan.settled() {
@@ -1287,7 +1072,7 @@ impl Scan {
         dated && placed && (agent != "claude" || claude())
     }
 
-    /// The session the records seen say this is, with no usage read yet.
+    /// The session the records seen say this is.
     fn session(self, path: &Path, limitations: Vec<String>) -> Result<Session> {
         let Some((agent, _)) = self.opening() else {
             bail!("unsupported or missing native session header");
@@ -1342,13 +1127,10 @@ impl Scan {
                 .flatten(),
             touched: Default::default(),
             source: path.display().to_string(),
-            usage: Vec::new(),
+            last_at: None,
             limitations,
             ohjaa: Vec::new(),
-            work: Vec::new(),
             launched: Vec::new(),
-            counted_elsewhere: 0,
-            synthetic: Default::default(),
             root,
             subagent: (agent == "claude" && self.sidechain)
                 || (agent == "codex" && opening.subagent_source),
@@ -1380,43 +1162,15 @@ fn parse_file(path: &Path) -> Result<Parsed> {
     }
     let mut session = scan.session(path, limitations)?;
     let agent = session.agent.clone();
-    let mut model = "unknown".to_owned();
-    // Codex is OpenAI's agent; its session_meta names the provider when it
-    // is another one. Pi is multi-provider and gets no default.
-    let mut provider = if agent == "codex" {
-        "openai"
-    } else {
-        "unknown"
-    }
-    .to_owned();
-    let mut previous: Option<[u64; 4]> = None;
-    let mut pi_model_changed = false;
     // The folder the session recorded at this point.
     let mut cwd = session.cwd.clone();
     for (line, value) in records {
-        crate::work::observe(&value, line, &mut session);
+        observe_time(&mut session, &value);
         touched(&value, &agent, &mut cwd, &mut session.touched);
-        let result = match agent.as_str() {
-            "claude" => claude(&value, line, &mut session),
-            "codex" => codex(
-                &value,
-                line,
-                &mut session,
-                &mut model,
-                &mut provider,
-                &mut previous,
-            ),
-            _ => pi(
-                &value,
-                line,
-                &mut session,
-                &mut model,
-                &mut provider,
-                &mut pi_model_changed,
-            ),
-        };
-        if let Err(error) = result {
-            session.limitations.push(format!("line {line}: {error:#}"));
+        if agent == "claude" {
+            if let Err(error) = claude(&value, line, &mut session) {
+                session.limitations.push(format!("line {line}: {error:#}"));
+            }
         }
     }
     Ok(Parsed::Session(Box::new(session)))
@@ -1552,37 +1306,13 @@ fn timestamp(v: &Value) -> Option<String> {
             .map(|t| t.to_rfc3339())
     }
 }
-fn count(v: &Value, key: &str) -> Result<Option<u64>> {
-    if v[key].is_null() {
-        return Ok(None);
-    }
-    Ok(Some(v[key].as_u64().with_context(|| {
-        format!("invalid nonnegative integer {key}")
-    })?))
-}
-fn base(provider: String, model: String) -> Entry {
-    Entry {
-        provider,
-        model,
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
+fn observe_time(session: &mut Session, record: &Value) {
+    if let Some(at) =
+        timestamp(record).and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+    {
+        session.last_at = session.last_at.max(Some(at.to_utc()));
     }
 }
-fn add(s: &mut Session, v: &Value, line: usize, id: String, entry: Entry) {
-    s.usage.push(Usage {
-        id,
-        entry,
-        at: timestamp(v),
-        source: s.source.clone(),
-        line,
-    });
-}
-fn fallback(s: &Session, line: usize) -> String {
-    format!("{}:{}:{line}", s.id, s.source)
-}
-
 fn claude(v: &Value, line: usize, s: &mut Session) -> Result<()> {
     if v["sessionId"].is_string() {
         ensure!(
@@ -1602,166 +1332,8 @@ fn claude(v: &Value, line: usize, s: &mut Session) -> Result<()> {
             tool_use: tool_use.map(str::to_owned),
         });
     }
-    let m = &v["message"];
-    if v["type"] == "assistant" && m["usage"].is_object() {
-        let usage = &m["usage"];
-        let mut entry = base(
-            v["provider"]
-                .as_str()
-                .unwrap_or_else(|| claude_provider(v))
-                .into(),
-            m["model"].as_str().unwrap_or("unknown").into(),
-        );
-        entry.input_tokens = count(usage, "input_tokens")?;
-        entry.output_tokens = count(usage, "output_tokens")?;
-        entry.cache_read_tokens = count(usage, "cache_read_input_tokens")?;
-        entry.cache_write_tokens = count(usage, "cache_creation_input_tokens")?;
-        let id = v["requestId"]
-            .as_str()
-            .or_else(|| m["id"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| fallback(s, line));
-        // Claude Code writes a `<synthetic>` message itself, with zero usage,
-        // where a request failed or was refused; it may carry that request's
-        // id. It is no request, so it is counted apart, never as usage that
-        // conflicts with the request. One that reports usage is read as usage.
-        let counts = [
-            entry.input_tokens,
-            entry.output_tokens,
-            entry.cache_read_tokens,
-            entry.cache_write_tokens,
-        ];
-        if entry.model == "<synthetic>" && counts.iter().all(|n| n.unwrap_or(0) == 0) {
-            let own = m["id"].as_str().map_or_else(|| id.clone(), str::to_owned);
-            s.synthetic.insert(own);
-            return Ok(());
-        }
-        // Claude writes a line per content block of one request. Equal usage
-        // deduplicates, a growing output count keeps the largest snapshot, and
-        // conflicting snapshots are reported instead of summed (see `read`).
-        add(s, v, line, id, entry);
-    }
     Ok(())
 }
-
-/// Claude Code transcripts never name a provider, and the same transcript
-/// shape comes from Anthropic's API, Amazon Bedrock, Google Vertex AI or an
-/// Anthropic-compatible gateway. The response ids tell them apart: Anthropic
-/// returns `msg_01…` with `req_…` request ids, Bedrock `msg_bdrk_…` and Vertex
-/// `msg_vrtx_…`. Anything else stays unknown; a model name proves nothing.
-fn claude_provider(v: &Value) -> &'static str {
-    let message = v["message"]["id"].as_str().unwrap_or_default();
-    if message.starts_with("msg_bdrk_") {
-        "bedrock"
-    } else if message.starts_with("msg_vrtx_") {
-        "vertex"
-    } else if message.starts_with("msg_01")
-        || v["requestId"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("req_"))
-    {
-        "anthropic"
-    } else {
-        "unknown"
-    }
-}
-
-fn codex(
-    v: &Value,
-    line: usize,
-    s: &mut Session,
-    model: &mut String,
-    provider: &mut String,
-    previous: &mut Option<[u64; 4]>,
-) -> Result<()> {
-    let p = &v["payload"];
-    if matches!(v["type"].as_str(), Some("session_meta" | "turn_context")) {
-        if let Some(m) = p["model"].as_str() {
-            *model = m.into();
-        }
-        if let Some(p) = p["model_provider"].as_str() {
-            *provider = p.into();
-        }
-    }
-    if v["type"] == "event_msg" && p["type"] == "token_count" && p["info"].is_object() {
-        let total = &p["info"]["total_token_usage"];
-        let values = [
-            count(total, "input_tokens")?,
-            count(total, "output_tokens")?,
-            count(total, "cached_input_tokens")?,
-        ];
-        let [Some(input), Some(output), Some(cached)] = values else {
-            bail!("missing cumulative token categories; cannot safely derive request usage");
-        };
-        // Codex can also count cache writes. Vessa assumes that, like cached
-        // reads, they are part of the inclusive input. Nothing confirms it,
-        // so a non-zero one is reported. A counter without the field records
-        // none: OpenAI prompt caching has no write category.
-        let written = cache_writes(total)?;
-        if written > 0 {
-            let note = "cache_write_input_tokens is non-zero: Vessa assumes cache writes are part of input_tokens, which no transcript has confirmed; uncached input may be undercounted";
-            if !s.limitations.iter().any(|l| l == note) {
-                s.limitations.push(note.into());
-            }
-        }
-        ensure!(
-            cached
-                .checked_add(written)
-                .is_some_and(|cache| cache <= input),
-            "cached tokens exceed inclusive input tokens"
-        );
-        let current = [input, output, cached, written];
-        let mut prior = previous.unwrap_or([0; 4]);
-        if previous.is_none() && s.parent.is_some() {
-            let breakdown = &p["info"]["last_token_usage"];
-            let last = [
-                count(breakdown, "input_tokens")?,
-                count(breakdown, "output_tokens")?,
-                count(breakdown, "cached_input_tokens")?,
-            ];
-            let lw = cache_writes(breakdown)?;
-            *previous = Some(current);
-            let [Some(li), Some(lo), Some(lc)] = last else {
-                bail!("first child counter has no last-request breakdown; inherited usage cannot be attributed");
-            };
-            for (i, last) in [li, lo, lc, lw].into_iter().enumerate() {
-                prior[i] = current[i]
-                    .checked_sub(last)
-                    .context("last-request tokens exceed cumulative total")?;
-            }
-        }
-        *previous = Some(current);
-        let delta: Vec<_> = current
-            .iter()
-            .zip(prior)
-            .map(|(a, b)| {
-                a.checked_sub(b)
-                    .context("cumulative counters reset; baseline re-established")
-            })
-            .collect::<Result<_>>()?;
-        if delta.iter().all(|n| *n == 0) {
-            return Ok(());
-        }
-        let uncached = delta[0]
-            .checked_sub(delta[2])
-            .and_then(|rest| rest.checked_sub(delta[3]))
-            .context("cache delta exceeds input delta")?;
-        let mut entry = base(provider.clone(), model.clone());
-        entry.input_tokens = Some(uncached);
-        entry.output_tokens = Some(delta[1]);
-        entry.cache_read_tokens = Some(delta[2]);
-        entry.cache_write_tokens = Some(delta[3]);
-        add(
-            s,
-            v,
-            line,
-            format!("{}:total:{input}:{output}:{cached}", s.id),
-            entry,
-        );
-    }
-    Ok(())
-}
-
 /// The sessions of each opencode store, with the store that holds each;
 /// what a store could not say is handed to `gap`, with the store.
 fn opencode_sessions(
@@ -1784,109 +1356,6 @@ fn opencode_sessions(
 /// A warning about `path`, as the readers word one.
 fn warn(warnings: &mut Vec<String>) -> impl FnMut(&Path, String) + '_ {
     |path, why| warnings.push(format!("{}: {why}", path.display()))
-}
-
-/// One opencode model response (an assistant message, or the summary a
-/// compaction asks for): one request, when it records tokens. opencode
-/// counts reasoning apart from output; it is output, as Codex's
-/// `output_tokens` counts it. Input is uncached, as opencode keeps it. A
-/// response that records no tokens at all, such as an error before any, is
-/// a known record with no usage, as Claude Code's `<synthetic>` replies are.
-fn opencode(v: &Value, line: usize, s: &mut Session) -> Result<()> {
-    let d = &v["data"];
-    let t = &d["tokens"];
-    if !matches!(v["type"].as_str(), Some("assistant" | "compaction")) || !t.is_object() {
-        return Ok(());
-    }
-    let named = |key: &str| {
-        d["model"][key]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .unwrap_or("unknown")
-            .to_owned()
-    };
-    let mut entry = base(named("providerID"), named("id"));
-    entry.input_tokens = count(t, "input")?;
-    entry.output_tokens = match (count(t, "output")?, count(t, "reasoning")?) {
-        (Some(output), reasoning) => Some(
-            output
-                .checked_add(reasoning.unwrap_or(0))
-                .context("output and reasoning tokens overflow")?,
-        ),
-        (None, _) => None,
-    };
-    entry.cache_read_tokens = count(&t["cache"], "read")?;
-    entry.cache_write_tokens = count(&t["cache"], "write")?;
-    let counts = [
-        entry.input_tokens,
-        entry.output_tokens,
-        entry.cache_read_tokens,
-        entry.cache_write_tokens,
-    ];
-    let id = v["id"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| fallback(s, line));
-    if counts.iter().all(|n| n.unwrap_or(0) == 0) {
-        s.synthetic.insert(id);
-        return Ok(());
-    }
-    add(s, v, line, id, entry);
-    Ok(())
-}
-
-/// Codex cache writes, zero when the counter predates the field.
-fn cache_writes(usage: &Value) -> Result<u64> {
-    Ok(count(usage, "cache_write_input_tokens")?.unwrap_or(0))
-}
-
-fn pi(
-    v: &Value,
-    line: usize,
-    s: &mut Session,
-    model: &mut String,
-    provider: &mut String,
-    changed: &mut bool,
-) -> Result<()> {
-    if v["type"] == "session" {
-        ensure!(
-            v["version"].as_u64().is_some_and(|n| (1..=3).contains(&n)),
-            "unsupported pi session version"
-        );
-    }
-    if v["type"] == "model_change" {
-        *model = string(v, "modelId");
-        *provider = string(v, "provider");
-        *changed = true;
-    }
-    let m = if v["type"] == "message" {
-        &v["message"]
-    } else {
-        v
-    };
-    let id = v["id"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| fallback(s, line));
-    if m["usage"].is_object() {
-        let u = &m["usage"];
-        let mut entry = base(
-            m["provider"]
-                .as_str()
-                .unwrap_or(if *changed { provider } else { "unknown" })
-                .into(),
-            m["model"]
-                .as_str()
-                .unwrap_or(if *changed { model } else { "unknown" })
-                .into(),
-        );
-        entry.input_tokens = count(u, "input")?;
-        entry.output_tokens = count(u, "output")?;
-        entry.cache_read_tokens = count(u, "cacheRead")?;
-        entry.cache_write_tokens = count(u, "cacheWrite")?;
-        add(s, v, line, id, entry);
-    }
-    Ok(())
 }
 
 // ---- messages ----------------------------------------------------------------

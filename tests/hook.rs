@@ -1229,7 +1229,7 @@ fn install_refuses_either_conflict_without_adding_the_other_hook() {
     for (mine, other) in [(&post, &prepare), (&prepare, &post)] {
         std::fs::write(mine, "#!/bin/sh\necho mine\n").unwrap();
         let out = world.vessa(&widget, &["hook", "install"]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(3));
         assert!(
             stderr(&out).contains("exists, and vessa did not write it"),
             "{}",
@@ -1245,7 +1245,7 @@ fn install_refuses_either_conflict_without_adding_the_other_hook() {
     }
     world.git(&widget, &["config", "core.hooksPath", "elsewhere"]);
     let out = world.vessa(&widget, &["hook", "install"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(stderr(&out).contains("core.hooksPath"), "{}", stderr(&out));
     assert!(!prepare.exists() && !post.exists());
 }

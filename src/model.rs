@@ -1,25 +1,5 @@
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Entry {
-    pub provider: String,
-    pub model: String,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-    pub cache_write_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Usage {
-    pub id: String,
-    pub at: Option<String>,
-    pub source: String,
-    pub line: usize,
-    pub entry: Entry,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -29,11 +9,10 @@ pub struct Session {
     pub started_at: Option<String>,
     pub cwd: String,
     pub source: String,
-    pub usage: Vec<Usage>,
+    #[serde(skip)]
+    pub last_at: Option<chrono::DateTime<chrono::Utc>>,
     pub limitations: Vec<String>,
     pub ohjaa: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub work: Vec<crate::work::Event>,
     /// How a Claude session was started, as its transcript says: `cli` for
     /// an interactive session, `sdk-cli` for `claude -p`. Null when unknown.
     #[serde(default)]
@@ -57,15 +36,6 @@ pub struct Session {
     /// transcripts read.
     #[serde(skip)]
     pub launched: Vec<Launch>,
-    /// Requests this transcript holds that an earlier session counted.
-    #[serde(skip)]
-    pub counted_elsewhere: usize,
-    /// Claude Code's own `<synthetic>` messages, by id: written with zero
-    /// usage for an API error or a refusal, they are no model request.
-    /// Known records with no usage, so neither usage nor a conflict; the
-    /// usage export counts them as `synthetic_records`.
-    #[serde(skip)]
-    pub synthetic: std::collections::BTreeSet<String>,
     /// The session a Codex subagent counts to: the root its `session_meta`
     /// names. None for every other session.
     #[serde(skip)]
@@ -106,9 +76,9 @@ impl Launch {
     }
 }
 
-/// What a session's transcript says about itself, without its usage: one
+/// What a session's transcript says about itself: one
 /// entry of `vessa-session-headers.v1`. Each field is the session's field of
-/// the same name in `vessa-usage.v2`.
+/// the same name in `vessa-sessions.v1`.
 #[derive(Debug, Serialize)]
 pub struct Header<'a> {
     pub agent: &'a str,
@@ -162,16 +132,12 @@ pub struct Family<'a> {
 }
 
 impl Family<'_> {
-    pub fn usage(&self) -> impl Iterator<Item = &Usage> {
+    pub fn last_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         std::iter::once(self.main)
             .chain(self.subagents.iter().copied())
-            .flat_map(|s| &s.usage)
+            .filter_map(|s| s.last_at)
+            .max()
     }
-    /// Deduplicated totals of the session and its subagents.
-    pub fn totals(&self) -> Result<Vec<Entry>> {
-        aggregate_usage(self.usage())
-    }
-    /// The session's limitations, then each subagent's, named.
     pub fn limitations(&self) -> Vec<String> {
         let mut all = self.main.limitations.clone();
         for s in &self.subagents {
@@ -220,7 +186,7 @@ pub fn families(sessions: &[Session]) -> Vec<Family<'_>> {
 }
 
 /// How many sessions these transcripts are, and how many of them are
-/// subagents, counted with their session as `stats` counts them: a subagent
+/// subagents, counted with their session: a subagent
 /// read without its session's transcript still counts that session.
 pub fn count(sessions: &[Session]) -> (usize, usize) {
     let roots: std::collections::BTreeSet<_> = sessions
@@ -234,112 +200,11 @@ pub fn count(sessions: &[Session]) -> (usize, usize) {
     (roots.len(), subagents)
 }
 
-/// "N sessions", with " · M subagents" when there are any.
-pub fn counted(sessions: &[Session]) -> String {
-    use crate::render::many;
-    match count(sessions) {
-        (n, 0) => many(n, "session"),
-        (n, m) => format!("{} · {}", many(n, "session"), many(m, "subagent")),
-    }
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Report {
     pub schema: String,
     pub sessions: Vec<Session>,
     pub warnings: Vec<String>,
-}
-
-pub fn aggregate(session: &Session) -> Result<Vec<Entry>> {
-    aggregate_usage(session.usage.iter())
-}
-
-pub fn aggregate_usage<'a>(usage: impl Iterator<Item = &'a Usage>) -> Result<Vec<Entry>> {
-    let mut groups: BTreeMap<(String, String), Entry> = BTreeMap::new();
-    for usage in usage {
-        let entry = &usage.entry;
-        let key = (entry.provider.clone(), entry.model.clone());
-        if let Some(total) = groups.get_mut(&key) {
-            total.input_tokens = add(total.input_tokens, entry.input_tokens)?;
-            total.output_tokens = add(total.output_tokens, entry.output_tokens)?;
-            total.cache_read_tokens = add(total.cache_read_tokens, entry.cache_read_tokens)?;
-            total.cache_write_tokens = add(total.cache_write_tokens, entry.cache_write_tokens)?;
-        } else {
-            groups.insert(key, entry.clone());
-        }
-    }
-    Ok(groups.into_values().collect())
-}
-
-/// The sum of two counts; unknown when either is.
-pub fn add(a: Option<u64>, b: Option<u64>) -> Result<Option<u64>> {
-    match (a, b) {
-        (Some(a), Some(b)) => Ok(Some(
-            a.checked_add(b)
-                .ok_or_else(|| anyhow::anyhow!("usage overflow"))?,
-        )),
-        _ => Ok(None),
-    }
-}
-
-/// How many subagents a receipt names. A session can have dozens, and their
-/// ids would make one limitation thousands of characters long.
-const NAMED_SUBAGENTS: usize = 10;
-
-/// The receipt for one session, its subagents included. `agent-usage.v1`
-/// has no field for them, and ohjaa refuses one it does not know, so the
-/// receipt says it in `limitations`: how many, and the first ten by id.
-pub fn receipt(family: &Family) -> Result<serde_json::Value> {
-    let session = family.main;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis();
-    let mut limitations =
-        vec!["Local transcript snapshot; unlogged requests are not verified".to_owned()];
-    if !family.subagents.is_empty() {
-        let n = family.subagents.len();
-        // Sessions come in id order, so a session's subagents do too.
-        let ids = |count: usize| {
-            family
-                .subagents
-                .iter()
-                .take(count)
-                .map(|s| s.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let named = if n <= NAMED_SUBAGENTS {
-            format!(": {}", ids(n))
-        } else {
-            format!(
-                "; the first {NAMED_SUBAGENTS} in id order: {}; {} more are not named here, and `vessa status --session {}` lists every one",
-                ids(NAMED_SUBAGENTS),
-                n - NAMED_SUBAGENTS,
-                session.id
-            )
-        };
-        limitations.push(format!(
-            "Entries include {n} {} {} of this session, each read from its own {}{named}",
-            match session.agent.as_str() {
-                "codex" => "Codex",
-                "opencode" => "opencode",
-                _ => "Claude",
-            },
-            if n == 1 { "subagent" } else { "subagents" },
-            if session.agent == "opencode" {
-                "session in opencode's store"
-            } else {
-                "transcript"
-            },
-        ));
-    }
-    limitations.extend(family.limitations());
-    Ok(serde_json::json!({
-        "schema": "agent-usage.v1", "agent": session.agent, "session_id": session.id,
-        "source": session.source, "observed_at_ms": now, "complete": false,
-        "limitations": limitations,
-        "entries": family.totals()?
-    }))
 }
 
 /// One message a person typed into an agent session: a record of

@@ -14,6 +14,6 @@
 <path d="M700 270H760" stroke-width="10" stroke-dasharray="6 8"/>
 </g>
 <text x="64" y="188" font-family="Geist, 'Helvetica Neue', Arial, sans-serif" font-size="132" font-weight="600" letter-spacing="-7" fill="#171715">vessa</text>
-<text x="66" y="254" font-family="'Geist Mono', ui-monospace, Menlo, monospace" font-size="24" fill="#57594f">TOKENS COUNTED, NOT GUESSED.</text>
+<text x="66" y="254" font-family="'Geist Mono', ui-monospace, Menlo, monospace" font-size="24" fill="#57594f">SESSION TRACES AND TEAM ACTIVITY.</text>
 
 </svg>

@@ -72,7 +72,7 @@ jobs:
 
       - name: Exercise the binary on synthetic fixtures
         run: >-
-          cargo run --locked -- usage
+          cargo run --locked -- sessions
           --input examples/claude.jsonl
           --input examples/codex.jsonl
           --input examples/pi.jsonl
