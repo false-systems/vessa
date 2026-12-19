@@ -64,7 +64,8 @@ enum Cmd {
     /// time, and the sources' warnings; the work those sessions did, as
     /// other programs on this machine judge it; and the team's open pull
     /// requests, from one question to GitHub. One collect at a time. Exit
-    /// codes: 0 all read, 4 partial, 1 the snapshot could not be written.
+    /// codes: 0 all read, 4 partial, 75 another collect is running,
+    /// 1 the snapshot could not be written.
     ///
     /// The work: one `git rev-parse --show-toplevel --git-common-dir` per
     /// folder the sessions ran in (the worktrees of one clone are one
