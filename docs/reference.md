@@ -1065,6 +1065,31 @@ from `prepare-commit-msg` and `vessa hook post-commit || true` from
 records a local trace, using the new commit's ID and final trailers. A
 rejected commit leaves no trace. A trace alone does not prove a check ran.
 
+### Link a check to the commit
+
+Inside a Toimija launch, choose the exact run at commit time. Use the
+`run` ID from the Sykli receipt, not a commit or the receipt digest:
+
+```sh
+VESSA_CHECK_RUN="$run_id" git commit -m "Fix the widget"
+```
+
+Without that variable the hook writes session pointers only. With it,
+the hook requires one matching concluded check and its work start from
+this launch and checkout. It never picks the latest check. A missing or
+ambiguous selection warns and leaves the trace unlinked. The hook never
+changes the commit's trailers to include the check.
+
+The three tools retain up to 200 raw events together per clone. For
+each clone in the snapshot, `vessa collect` follows each linked trace
+back to its check and start. `vessa digest --json` shows these paths in
+`repos[].traces` when present, including the native session, commit,
+operation, event IDs, run and outcome. They describe retained attempts,
+not the digest's time window or proof of a commit. A failed check is
+still a check. Unreadable records or missing links (including evicted
+parents) give a separate `trace_warning` and exit 4; other complete
+paths remain visible. `--no-collect` reads only the snapshot.
+
 ### The trailer
 
 The hook adds one trailer for each agent session of this clone that was
@@ -1492,7 +1517,7 @@ digest](#the-digest)). Every other command works offline.
   `report`; the `--to` folder of `backup`; for `share` its record under
   this repository's `refs/vessa/usage/`; for `hook install` the two hooks;
   for the prepare hook the `Agent-Session` trailers in the message git gives
-  it; for the post-commit hook local events under the worktree's git
+  it; for the post-commit hook local events under the clone's common git
   directory in `false/occurrences/`;
   and its own state under `$XDG_STATE_HOME/vessa/` (or
   `~/.local/state/vessa/`): the imported receipts, the snapshot and its

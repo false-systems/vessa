@@ -22,4 +22,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Parse transcript timestamps and UTC calendar periods correctly.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-false-protocol = { version = "0.2.1", git = "https://github.com/false-systems/false-protocol.git", tag = "v0.2.1" }

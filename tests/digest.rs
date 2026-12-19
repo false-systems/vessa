@@ -1854,6 +1854,125 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn each_commit_selects_one_check_across_worktrees_and_gaps_stay_partial() {
+    let state = temp("state");
+    let given = temp("given");
+    let main = temp("main");
+    for dir in [&state, &given, &main] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    git_init(&main);
+    commit_base(&main);
+    let work = temp("linked");
+    git_in(
+        &main,
+        &["worktree", "add", "--detach", work.to_str().unwrap()],
+    );
+    session_in(&given, "native", &work);
+    let dir = main.join(".git/false/occurrences");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write =
+        |id: &str, source: &str, kind: &str, parent: Option<&str>, data: serde_json::Value| {
+            let event = serde_json::json!({
+                "id": id, "source": source, "type": kind, "severity": "info",
+                "schema_id": format!("sdlc.{kind}"), "schema_version": "1",
+                "timestamp": "2026-01-01T00:00:00Z", "correlation_keys": ["100-42"],
+                "causation_id": parent, "data": data
+            });
+            std::fs::write(dir.join(format!("{id}.json")), event.to_string()).unwrap();
+        };
+    write(
+        "work-100-42",
+        "toimija",
+        "work.started",
+        None,
+        serde_json::json!({"session":"100-42"}),
+    );
+    for (id, run, outcome) in [("a", "1", "failed"), ("b", "2", "passed")] {
+        write(
+            &id.repeat(64),
+            "sykli",
+            "check.finished",
+            Some("work-100-42"),
+            serde_json::json!({"run":run.repeat(64), "outcome":outcome}),
+        );
+    }
+    for run in ["1", "2"] {
+        git_in(
+            &work,
+            &[
+                "-c",
+                "user.name=Demo",
+                "-c",
+                "user.email=demo@example.org",
+                "commit",
+                "--allow-empty",
+                "-m",
+                run,
+                "-m",
+                "Agent-Session: claude native",
+            ],
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_vessa"))
+            .current_dir(&work)
+            .env("TOIMIJA_SESSION", "100-42")
+            .env("TOIMIJA_WORK_STARTED_ID", "work-100-42")
+            .env("TOIMIJA_REPO_ROOT", &work)
+            .env("VESSA_CHECK_RUN", run.repeat(64))
+            .args(["hook", "post-commit"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let bin = programs(None);
+    let collect = || vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+    let digest = || {
+        vessa_with(
+            &bin,
+            &["digest", "--no-collect", "--json"],
+            &state,
+            given.to_str().unwrap(),
+        )
+    };
+    let out = collect();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(&digest().stdout).unwrap();
+    let traces = snapshot["repos"][0]["traces"]
+        .as_array()
+        .expect("two traces");
+    assert_eq!(traces.len(), 2);
+    for (id, run, outcome) in [("a", "1", "failed"), ("b", "2", "passed")] {
+        let row = traces.iter().find(|t| t["run"] == run.repeat(64)).unwrap();
+        assert_eq!(row["start"], "work-100-42");
+        assert_eq!(row["check"], id.repeat(64));
+        assert_eq!(row["outcome"], outcome);
+        assert_eq!(row["session"], "native");
+    }
+    std::fs::remove_file(dir.join(format!("{}.json", "a".repeat(64)))).unwrap();
+    assert_eq!(digest().status.code(), Some(0), "reads the snapshot only");
+    assert_eq!(collect().status.code(), Some(4));
+    let out = digest();
+    assert_eq!(out.status.code(), Some(4));
+    let snapshot: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let repo = &snapshot["repos"][0];
+    assert_eq!(repo["traces"].as_array().unwrap().len(), 1);
+    assert_eq!(repo["traces"][0]["run"], "2".repeat(64));
+    assert!(repo["trace_warning"].is_string());
+    for path in [main, work, given, state, bin] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
 /// The work is one row per clone: sessions in three worktrees of one
 /// clone are one repository, named by its main worktree, judged once.
 /// Before, each worktree was a row of its own, each with the same proof.
