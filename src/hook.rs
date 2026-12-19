@@ -249,18 +249,40 @@ pub fn post_commit() -> Result<i32> {
     if sessions.peek().is_none() {
         return Ok(0);
     }
-    let git_dir = git(&["rev-parse", "--absolute-git-dir"])?;
-    let occurrences =
-        PathBuf::from(git_dir.trim_end_matches(['\n', '\r'])).join("false/occurrences");
+    let git_dir = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = PathBuf::from(git_dir.trim_end_matches(['\n', '\r']));
+    let requested = std::env::var_os("VESSA_CHECK_RUN").is_some();
+    let link = if requested {
+        let root = git(&["rev-parse", "--show-toplevel"]).ok();
+        let link = root.as_ref().and_then(|path| {
+            crate::occurrence::Link::selected(
+                &common,
+                Path::new(path.trim_end_matches(['\n', '\r'])),
+            )
+        });
+        if link.is_none() {
+            eprintln!(
+                "vessa: no unique check for this work and VESSA_CHECK_RUN; leaving trace unlinked"
+            );
+        }
+        link
+    } else {
+        None
+    };
     for (agent, session) in sessions {
         if Instant::now() >= deadline {
             eprintln!("vessa: post-commit timed out; some occurrences were not written");
             break;
         }
         let occurrence = crate::occurrence::session_traced(&agent, &session, head);
-        if let Err(error) = occurrence
-            .and_then(|occurrence| false_protocol::occurrence::save(&occurrences, &occurrence))
-        {
+        if let Err(error) = occurrence.and_then(|mut event| {
+            if let Some(link) = &link {
+                link.attach(&mut event);
+            } else if requested {
+                event.data["link_missing"] = true.into();
+            }
+            crate::occurrence::store::save(&common, &event)
+        }) {
             eprintln!(
                 "vessa: occurrence write failed: {}",
                 shown(&format!("{error:#}"))

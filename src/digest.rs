@@ -155,6 +155,10 @@ const NOW_SHOWN: usize = 20;
 /// One clone the work touched, as the digest reports it.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub(crate) struct RepoState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traces: Vec<crate::occurrence::Trace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_warning: Option<String>,
     /// The clone's name: its main worktree's folder name.
     pub name: String,
     /// The worktree sykli was asked in, absolute.
@@ -379,22 +383,28 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     owners.sort();
     let repos: Vec<RepoState> = clones
         .iter()
-        .map(|(clone, root, unasked)| match unasked {
-            None => repo_state(&clone.name(), root),
-            Some(why) => RepoState {
-                name: clone.name(),
-                root: root.display().to_string(),
-                remote: None,
-                branch: None,
-                commit: None,
-                proof: "unknown".to_owned(),
-                reason: None,
-                ahead: None,
-                behind: None,
-                warning: Some(format!(
-                    "its main worktree cannot be asked whether it is a checkout: {why}"
-                )),
-            },
+        .map(|(clone, root, unasked)| {
+            let mut state = match unasked {
+                None => repo_state(&clone.name(), root),
+                Some(why) => RepoState {
+                    traces: Vec::new(),
+                    trace_warning: None,
+                    name: clone.name(),
+                    root: root.display().to_string(),
+                    remote: None,
+                    branch: None,
+                    commit: None,
+                    proof: "unknown".to_owned(),
+                    reason: None,
+                    ahead: None,
+                    behind: None,
+                    warning: Some(format!(
+                        "its main worktree cannot be asked whether it is a checkout: {why}"
+                    )),
+                },
+            };
+            (state.traces, state.trace_warning) = crate::occurrence::traces(&clone.common);
+            state
         })
         .collect();
     // The team's open work: one question to GitHub for all owners, the one
@@ -442,7 +452,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     let gaps = not_read(&collected, collected.sessions.iter());
     if !background && !gaps.is_empty() {
         for repo in &collected.repos {
-            if let Some(why) = &repo.warning {
+            for why in repo.warning.iter().chain(&repo.trace_warning) {
                 eprintln!(
                     "vessa: {}: {}",
                     crate::render::for_terminal(&repo.name),
@@ -497,6 +507,13 @@ fn not_read<'a>(collected: &Collected, sessions: impl Iterator<Item = &'a SnapSe
             "{} (vessa sessions says more)",
             of_sessions.join(", ")
         ));
+    }
+    if collected
+        .repos
+        .iter()
+        .any(|repo| repo.trace_warning.is_some())
+    {
+        said.push("incomplete traces (see the work)".to_owned());
     }
     let unjudged = collected
         .repos
@@ -722,6 +739,17 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         text.push_str("\nthe work (each remote's default branch, as this clone last fetched it)\n");
         for repo in &collected.repos {
             text.push_str(&format!("  {}\n", work_line(repo)));
+            for trace in &repo.traces {
+                let line = format!(
+                    "    trace: {} -> run {} ({}) -> {} {} at {}",
+                    trace.start, trace.run, trace.outcome, trace.agent, trace.session, trace.commit
+                );
+                text.push_str(&crate::render::for_terminal(&line));
+                text.push('\n');
+            }
+            if let Some(why) = &repo.trace_warning {
+                text.push_str(&format!("    {}\n", crate::render::for_terminal(why)));
+            }
         }
     }
     // Not all read, what was counted is a floor: said as one.
@@ -1011,6 +1039,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Option<String>, String> {
 /// cannot read is the `warning`, a gap — never a guess.
 fn repo_state(name: &str, root: &Path) -> RepoState {
     let mut state = RepoState {
+        traces: Vec::new(),
+        trace_warning: None,
         name: name.to_owned(),
         root: root.display().to_string(),
         remote: None,

@@ -8,11 +8,15 @@
 //! `supports`) here, in its own repository, never in the crate.
 //!
 //! The emission is local-only — a file under the git dir, no server, no
-//! network, no new route out. The timestamp and the bounded write come from
-//! the protocol.
+//! network, no new route out. The protocol is vendored at v0.2.1.
 
-use false_protocol::occurrence::{Chain, Occurrence, Outcome, Severity};
-use false_protocol::semantic::{Product, Relation};
+mod protocol;
+mod sdlc;
+pub(crate) mod store;
+
+use protocol::{Chain, Occurrence, Outcome, Product, Relation, Severity};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// Build the `session.traced` occurrence for one commit traced to a session.
 ///
@@ -40,20 +44,118 @@ pub(crate) fn session_traced(
         return Err("invalid commit id".into());
     }
     let id = format!("{agent}-{session}-{commit}");
-    Occurrence::new(product().as_str(), "session.traced")
-        .with_id(&id)
-        .with_timestamp(false_protocol::occurrence::timestamp_now())
-        .with_schema("sdlc.session.traced", "1")
-        .severity(Severity::Info)
-        .outcome(Outcome::Success)
-        .with_correlation_key(session)
-        .with_data(serde_json::json!({
+    let mut event = Occurrence::raw(
+        product().as_str(),
+        "session.traced",
+        &id,
+        Severity::Info,
+        Outcome::Success,
+        serde_json::json!({
             "agent": agent,
             "session": session,
             "commit": commit,
-        }))
-        .build()
-        .map_err(|error| error.to_string())
+        }),
+    );
+    event.correlation_keys.push(session.into());
+    Ok(event)
+}
+
+fn digest_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn operation_id(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(time, pid)| {
+        [time, pid]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// One concluded run and a matching start, never the latest by timestamp.
+fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a Occurrence> {
+    let ns = "sdlc.v1";
+    if !operation_id(key)
+        || !digest_id(run)
+        || !sdlc::permits(
+            product().as_str(),
+            (ns, "trace"),
+            (ns, "caused_by"),
+            (ns, "check"),
+        )
+    {
+        return None;
+    }
+    let mut matching = events.iter().filter(|e| {
+        e.source == "sykli"
+            && e.occurrence_type == "check.finished"
+            && e.data["run"].as_str() == Some(run)
+    });
+    let check = matching.next()?;
+    if !matches!(
+        check.data["outcome"].as_str()?,
+        "passed" | "failed" | "cached" | "blocked" | "errored"
+    ) {
+        return None;
+    }
+    let start_id = format!("work-{key}");
+    if matching.next().is_some()
+        || !digest_id(&check.id)
+        || !check.correlation_keys.iter().any(|k| k == key)
+        || check.causation_id.as_ref() != Some(&start_id)
+        || !events.iter().any(|e| {
+            e.id == start_id
+                && e.source == "toimija"
+                && e.occurrence_type == "work.started"
+                && e.causation_id.is_none()
+                && e.data["session"] == key
+                && e.correlation_keys.iter().any(|k| k == key)
+        })
+    {
+        return None;
+    }
+    Some(check)
+}
+
+pub(crate) struct Link {
+    operation: String,
+    check: String,
+    run: String,
+}
+
+impl Link {
+    pub(crate) fn selected(common: &Path, root: &Path) -> Option<Self> {
+        let run = std::env::var("VESSA_CHECK_RUN").ok()?;
+        let operation = std::env::var("TOIMIJA_SESSION").ok()?;
+        let launch = std::env::var_os("TOIMIJA_REPO_ROOT")?;
+        if std::env::var("TOIMIJA_WORK_STARTED_ID").ok()? != format!("work-{operation}")
+            || std::fs::canonicalize(launch).ok()? != root.canonicalize().ok()?
+        {
+            return None;
+        }
+        let (events, partial) = store::read(common);
+        if partial {
+            return None;
+        }
+        let check = check_for(&events, &operation, &run)?.id.clone();
+        Some(Self {
+            operation,
+            check,
+            run,
+        })
+    }
+
+    pub(crate) fn attach(&self, event: &mut Occurrence) {
+        if !event.correlation_keys.contains(&self.operation) {
+            event.correlation_keys.push(self.operation.clone());
+        }
+        event.causation_id = Some(self.check.clone());
+        event.data["operation"] = self.operation.clone().into();
+        event.data["run"] = self.run.clone().into();
+    }
 }
 
 /// vessa's own name in the protocol. It names itself; the protocol owns the
@@ -66,9 +168,7 @@ pub(crate) fn product() -> Product {
 /// repository, never in the crate: a trace may say it was `caused_by` a
 /// check, and `supports` a work item (§6).
 ///
-/// Consumed by the first consumer (#50), which checks a fact's relation
-/// against this before asserting it; exercised by tests until then.
-#[allow(dead_code)]
+/// The hook and the digest check this direction before linking a check.
 pub(crate) fn authority() -> [Relation; 2] {
     [
         Relation::new("sdlc.v1", "caused_by").expect("a fixed, valid relation"),
@@ -79,7 +179,6 @@ pub(crate) fn authority() -> [Relation; 2] {
 /// Select one trace, not every retry sharing its operation key. The protocol
 /// allows an external parent, but a complete Vessa trace needs the actual
 /// check and work start. Missing or ambiguous evidence stays incomplete.
-#[allow(dead_code)]
 pub(crate) fn stack(key: &str, trace_id: &str, occurrences: &[Occurrence]) -> Option<Chain> {
     let find = |id: &str, source: &str, kind: &str| {
         let mut matches = occurrences
@@ -101,6 +200,77 @@ pub(crate) fn stack(key: &str, trace_id: &str, occurrences: &[Occurrence]) -> Op
         return None;
     }
     Chain::stack(key, vec![start.clone(), check.clone(), trace.clone()])
+}
+
+/// The only occurrence fields copied into a snapshot. Never forward a
+/// producer's free-form data or present a trace as a proof verdict.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub(crate) struct Trace {
+    pub operation: String,
+    pub start: String,
+    pub check: String,
+    pub run: String,
+    pub outcome: String,
+    pub trace: String,
+    pub agent: String,
+    pub session: String,
+    pub commit: String,
+}
+
+fn project(event: &Occurrence, events: &[Occurrence]) -> Option<Trace> {
+    let data = &event.data;
+    let key = data["operation"].as_str()?;
+    let run = data["run"].as_str()?;
+    let check = check_for(events, key, run)?;
+    let chain = stack(key, &event.id, events)?;
+    if chain.iter().nth(1)?.id != check.id {
+        return None;
+    }
+    let outcome = check.data["outcome"].as_str()?;
+    let agent = data["agent"].as_str()?;
+    let session = data["session"].as_str()?;
+    let commit = data["commit"].as_str()?;
+    if !matches!(commit.len(), 40 | 64)
+        || !event.correlation_keys.iter().any(|k| k == session)
+        || session_traced(agent, session, commit).ok()?.id != event.id
+    {
+        return None;
+    }
+    Some(Trace {
+        start: chain.root().id.clone(),
+        trace: chain.last().id.clone(),
+        check: check.id.clone(),
+        operation: chain.key,
+        run: run.into(),
+        outcome: outcome.into(),
+        agent: agent.into(),
+        session: session.into(),
+        commit: commit.into(),
+    })
+}
+
+pub(crate) fn traces(common: &Path) -> (Vec<Trace>, Option<String>) {
+    let (events, mut partial) = store::read(common);
+    let mut traces = Vec::new();
+    for event in events
+        .iter()
+        .filter(|e| e.source == "vessa" && e.occurrence_type == "session.traced")
+    {
+        if event.causation_id.is_none() && event.data.get("operation").is_none() {
+            partial |= event.data["link_missing"] == true;
+            continue;
+        }
+        match project(event, &events) {
+            Some(trace) => traces.push(trace),
+            None => partial = true,
+        }
+    }
+    traces.sort_by(|a, b| a.trace.cmp(&b.trace));
+    (
+        traces,
+        partial
+            .then(|| "incomplete traces: unreadable records or missing or ambiguous links".into()),
+    )
 }
 
 #[cfg(test)]
@@ -135,15 +305,42 @@ mod tests {
             "session.traced" => "vessa",
             _ => panic!("unexpected test event {kind}"),
         };
-        let mut builder = Occurrence::new(source, kind)
-            .with_id(id)
-            .with_timestamp("2026-01-01T00:00:00Z")
-            .with_schema(format!("sdlc.{kind}"), "1")
-            .with_correlation_key(key);
-        if let Some(c) = causation {
-            builder = builder.with_causation(c);
-        }
-        builder.build().unwrap()
+        let mut event = Occurrence::raw(
+            source,
+            kind,
+            id,
+            Severity::Info,
+            Outcome::Success,
+            serde_json::json!({}),
+        );
+        event.correlation_keys.push(key.into());
+        event.causation_id = causation.map(String::from);
+        event
+    }
+
+    #[test]
+    fn a_run_must_be_unique_and_belong_to_this_operation() {
+        let run = "1".repeat(64);
+        let mut start = occ("work-100-42", "100-42", None, "work.started");
+        start.data = serde_json::json!({"session":"100-42"});
+        let mut check = occ(
+            &"a".repeat(64),
+            "100-42",
+            Some("work-100-42"),
+            "check.finished",
+        );
+        check.data = serde_json::json!({"run":run});
+        let mut events = vec![start, check.clone()];
+        assert!(check_for(&events, "100-42", &run).is_none());
+        events[1].data["outcome"] = "unrecognized".into();
+        assert!(check_for(&events, "100-42", &run).is_none());
+        events[1].data["outcome"] = "passed".into();
+        assert!(check_for(&events, "100-42", &run).is_some());
+        assert!(check_for(&events, "101-43", &run).is_none());
+        assert!(check_for(&events, "100-42", &"2".repeat(64)).is_none());
+        check.id = "b".repeat(64);
+        events.push(check);
+        assert!(check_for(&events, "100-42", &run).is_none());
     }
 
     #[test]
