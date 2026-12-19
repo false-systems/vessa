@@ -62,16 +62,31 @@ pub(crate) fn authority() -> [Relation; 2] {
     ]
 }
 
-/// Stack the occurrences of one attempt — one correlation key — into causal
-/// order, root first. `None` when the key names no occurrence, or the
-/// occurrences do not form one complete path: a missing start, a duplicate
-/// id, a fork or a cycle.
-///
-/// Consumed by the first consumer (#50), which reads an attempt's occurrences
-/// back as one chain; exercised by tests until then.
+/// Select one trace, not every retry sharing its operation key. The protocol
+/// allows an external parent, but a complete Vessa trace needs the actual
+/// check and work start. Missing or ambiguous evidence stays incomplete.
 #[allow(dead_code)]
-pub(crate) fn stack(key: &str, occurrences: Vec<Occurrence>) -> Option<Chain> {
-    Chain::stack(key, occurrences)
+pub(crate) fn stack(key: &str, trace_id: &str, occurrences: &[Occurrence]) -> Option<Chain> {
+    let find = |id: &str, source: &str, kind: &str| {
+        let mut matches = occurrences
+            .iter()
+            .filter(|o| o.id == id && o.correlation_keys.iter().any(|k| k == key));
+        let event = matches.next()?;
+        if matches.next().is_some()
+            || event.source != source
+            || event.occurrence_type.as_str() != kind
+        {
+            return None;
+        }
+        Some(event)
+    };
+    let trace = find(trace_id, product().as_str(), "session.traced")?;
+    let check = find(trace.causation_id.as_deref()?, "sykli", "check.finished")?;
+    let start = find(check.causation_id.as_deref()?, "toimija", "work.started")?;
+    if start.causation_id.is_some() {
+        return None;
+    }
+    Chain::stack(key, vec![start.clone(), check.clone(), trace.clone()])
 }
 
 #[cfg(test)]
@@ -92,15 +107,21 @@ mod tests {
     /// One occurrence of the chain the spec names end-to-end: a work item, a
     /// check that proved it, a commit traced to a session.
     fn occ(id: &str, key: &str, causation: Option<&str>, kind: &str) -> Occurrence {
-        let mut o = Occurrence::new("test", kind)
+        let source = match kind {
+            "work.started" => "toimija",
+            "check.finished" => "sykli",
+            "session.traced" => "vessa",
+            _ => panic!("unexpected test event {kind}"),
+        };
+        let mut builder = Occurrence::new(source, kind)
             .with_id(id)
             .with_timestamp("2026-01-01T00:00:00Z")
-            .with_schema("sdlc", "1")
+            .with_schema(format!("sdlc.{kind}"), "1")
             .with_correlation_key(key);
         if let Some(c) = causation {
-            o = o.with_causation(c);
+            builder = builder.with_causation(c);
         }
-        o.build().unwrap()
+        builder.build().unwrap()
     }
 
     #[test]
@@ -121,11 +142,7 @@ mod tests {
         let work = occ("work-1", "attempt-1", None, "work.started");
         let check = occ("check-1", "attempt-1", Some("work-1"), "check.finished");
         let trace = occ("trace-1", "attempt-1", Some("check-1"), "session.traced");
-        let chain = stack(
-            "attempt-1",
-            vec![trace.clone(), work.clone(), check.clone()],
-        )
-        .unwrap();
+        let chain = stack("attempt-1", "trace-1", &[trace, work, check]).unwrap();
         let ids: Vec<&str> = chain.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, ["work-1", "check-1", "trace-1"]);
         assert_eq!(chain.root().id, "work-1");
@@ -133,20 +150,55 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_a_cycle_or_a_missing_key_stacks_nothing() {
-        // A fork: one work, two checks it caused — not one linear path.
-        let work = occ("work-1", "attempt-1", None, "work.started");
-        let check_a = occ("check-1", "attempt-1", Some("work-1"), "check.finished");
-        let check_b = occ("check-2", "attempt-1", Some("work-1"), "check.finished");
-        assert!(stack("attempt-1", vec![work, check_a, check_b]).is_none());
+    fn selects_each_retry_from_the_same_unordered_operation() {
+        let events = [
+            occ("trace-b", "op", Some("b"), "session.traced"),
+            occ("a", "op", Some("start"), "check.finished"),
+            occ("start", "op", None, "work.started"),
+            occ("trace-a", "op", Some("a"), "session.traced"),
+            occ("b", "op", Some("start"), "check.finished"),
+        ];
+        for (trace, check) in [("trace-a", "a"), ("trace-b", "b")] {
+            let chain = stack("op", trace, &events).unwrap();
+            let ids: Vec<_> = chain.iter().map(|o| o.id.as_str()).collect();
+            assert_eq!(ids, ["start", check, trace]);
+        }
+        // A missing check on one branch doesn't hide the other attempt.
+        assert!(stack("op", "trace-b", &events[..4]).is_none());
+        assert!(stack("op", "trace-a", &events[..4]).is_some());
+    }
 
-        // A cycle: each names the other as its cause.
-        let a = occ("a", "attempt-1", Some("b"), "check.finished");
-        let b = occ("b", "attempt-1", Some("a"), "check.finished");
-        assert!(stack("attempt-1", vec![a, b]).is_none());
+    #[test]
+    fn an_unlinked_commit_trace_is_not_a_complete_attempt() {
+        let trace = session_traced("claude", "sess", "deadbeef").unwrap();
+        assert!(stack("sess", &trace.id, std::slice::from_ref(&trace)).is_none());
+    }
 
-        // A key that names no occurrence.
-        let work = occ("work-1", "attempt-1", None, "work.started");
-        assert!(stack("attempt-2", vec![work]).is_none());
+    #[test]
+    fn incomplete_or_ambiguous_evidence_is_not_a_trace() {
+        let start = occ("start", "op", None, "work.started");
+        let check = occ("check", "op", Some("start"), "check.finished");
+        let trace = occ("trace", "op", Some("check"), "session.traced");
+        let path = [start.clone(), check.clone(), trace.clone()];
+        assert!(stack("op", "trace", &path[1..]).is_none());
+        assert!(stack("op", "trace", &path[..2]).is_none());
+        assert!(stack("other", "trace", &path).is_none());
+        assert!(stack("op", "missing", &path).is_none());
+        let mut duplicate = path.to_vec();
+        duplicate.push(check.clone());
+        assert!(stack("op", "trace", &duplicate).is_none());
+
+        let mut wrong_producer = check.clone();
+        wrong_producer.source = "vessa".into();
+        for wrong in [
+            wrong_producer,
+            occ("check", "other", Some("start"), "check.finished"),
+            occ("check", "op", Some("start"), "work.started"),
+            occ("check", "op", Some("trace"), "check.finished"),
+        ] {
+            assert!(stack("op", "trace", &[start.clone(), wrong, trace.clone()]).is_none());
+        }
+        let cycle = occ("start", "op", Some("trace"), "work.started");
+        assert!(stack("op", "trace", &[cycle, check, trace]).is_none());
     }
 }
