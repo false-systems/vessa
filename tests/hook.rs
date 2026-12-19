@@ -1091,28 +1091,60 @@ fn the_installed_hook_points_each_commit_and_a_replay_keeps_its_own() {
 }
 
 #[test]
-fn install_leaves_another_hook_alone_and_refuses_a_hooks_path() {
+fn install_refuses_either_conflict_without_adding_the_other_hook() {
     let world = World::new("install");
     let widget = world.clone("widget");
-    let hook = widget.join(".git/hooks/prepare-commit-msg");
-    std::fs::write(&hook, "#!/bin/sh\necho mine\n").unwrap();
-    let out = world.vessa(&widget, &["hook", "install"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("exists, and vessa did not write it"),
-        "{}",
-        stderr(&out)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&hook).unwrap(),
-        "#!/bin/sh\necho mine\n"
-    );
-    std::fs::remove_file(&hook).unwrap();
+    let prepare = widget.join(".git/hooks/prepare-commit-msg");
+    let post = widget.join(".git/hooks/post-commit");
+    for (mine, other) in [(&post, &prepare), (&prepare, &post)] {
+        std::fs::write(mine, "#!/bin/sh\necho mine\n").unwrap();
+        let out = world.vessa(&widget, &["hook", "install"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr(&out).contains("exists, and vessa did not write it"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(
+            std::fs::read_to_string(mine).unwrap(),
+            "#!/bin/sh\necho mine\n"
+        );
+        assert!(!other.exists(), "unexpected hook: {other:?}");
+        assert!(out.stdout.is_empty());
+        std::fs::remove_file(mine).unwrap();
+    }
     world.git(&widget, &["config", "core.hooksPath", "elsewhere"]);
     let out = world.vessa(&widget, &["hook", "install"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("core.hooksPath"), "{}", stderr(&out));
-    assert!(!hook.exists());
+    assert!(!prepare.exists() && !post.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_rolls_back_only_new_hooks_when_creation_fails() {
+    let world = World::new("install-rollback");
+    let widget = world.clone("widget");
+    let prepare = widget.join(".git/hooks/prepare-commit-msg");
+    let post = widget.join(".git/hooks/post-commit");
+    // Reading a dangling link reports NotFound, but creating the hook
+    // exclusively must fail. A previous installation must survive that.
+    let target = world.root.join("missing");
+    std::os::unix::fs::symlink(&target, &post).unwrap();
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!prepare.exists() && !target.exists());
+    assert!(post.is_symlink() && out.stdout.is_empty());
+
+    std::fs::remove_file(&post).unwrap();
+    assert!(world.vessa(&widget, &["hook", "install"]).status.success());
+    let original = std::fs::read(&prepare).unwrap();
+    std::fs::remove_file(&post).unwrap();
+    std::os::unix::fs::symlink(&target, &post).unwrap();
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(&prepare).unwrap(), original);
+    assert!(post.is_symlink() && !target.exists());
 }
 
 fn messages(world: &World, dir: &Path, args: &[&str]) -> (Value, Output) {

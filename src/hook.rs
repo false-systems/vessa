@@ -21,6 +21,7 @@ use crate::team::{self, Here};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, FixedOffset};
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,58 +70,76 @@ pub fn install() -> Result<i32> {
     let folder = Path::new(common).join("hooks");
     if Path::new(active) != folder {
         eprintln!(
-            "vessa hook install: refusing: core.hooksPath sends git to {active}, so a hook in {} would never run; unset it, or call `vessa hook prepare-commit-msg \"$@\"` from the prepare-commit-msg hook there",
+            "vessa hook install: refusing: core.hooksPath sends git to {active}, so hooks in {} would never run; unset it, or call `vessa hook prepare-commit-msg \"$@\"` and `vessa hook post-commit` from the corresponding hooks there",
             folder.display()
         );
         return Ok(1);
     }
-    let refused = install_one(&folder, "prepare-commit-msg", &prepare_script())?
-        | install_one(&folder, "post-commit", &post_script())?;
-    Ok(if refused { 1 } else { 0 })
-}
-
-/// Write one hook, unless another is there. `true` when it was refused.
-fn install_one(folder: &Path, name: &str, wanted: &str) -> Result<bool> {
-    let path = folder.join(name);
-    match std::fs::read(&path) {
-        Ok(existing) if existing == wanted.as_bytes() => {
-            println!("unchanged: {}", path.display());
-            Ok(false)
+    let hooks = [
+        (folder.join("prepare-commit-msg"), prepare_script()),
+        (folder.join("post-commit"), post_script()),
+    ];
+    // Check both destinations before enabling either hook.
+    let mut missing = Vec::new();
+    for (path, wanted) in &hooks {
+        match std::fs::read(path) {
+            Ok(existing) if existing == wanted.as_bytes() => {}
+            Ok(existing) => {
+                let why = if String::from_utf8_lossy(&existing).contains(MARKER) {
+                    "is a vessa hook someone has edited"
+                } else {
+                    "exists, and vessa did not write it"
+                };
+                eprintln!(
+                    "vessa hook install: refusing: {} {why}; neither hook changed",
+                    path.display()
+                );
+                return Ok(1);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push((path, wanted));
+            }
+            Err(error) => bail!("cannot read {}: {error}", path.display()),
         }
-        Ok(existing) => {
-            let why = if String::from_utf8_lossy(&existing).contains(MARKER) {
-                "is a vessa hook someone has edited"
-            } else {
-                "exists, and vessa did not write it"
-            };
-            eprintln!(
-                "vessa hook install: refusing: {} {why}; vessa leaves it as it is",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(folder)
-                .and_then(|()| std::fs::write(&path, wanted))
-                .and_then(|()| executable(&path))
-                .with_context(|| format!("cannot write {}", path.display()))?;
-            println!("installed: {}", path.display());
-            Ok(false)
-        }
-        Err(error) => bail!("cannot read {}: {error}", path.display()),
     }
-}
 
-#[cfg(unix)]
-fn executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-}
-
-/// Git for Windows runs hooks through its own `sh`, executable bit or not.
-#[cfg(not(unix))]
-fn executable(_: &Path) -> std::io::Result<()> {
-    Ok(())
+    std::fs::create_dir_all(&folder)
+        .with_context(|| format!("cannot create {}", folder.display()))?;
+    let mut created = Vec::new();
+    for (path, script) in missing {
+        // A hook may have appeared since the check. Only undo our own creates,
+        // including a partial write or a failure to make the file executable.
+        let written = std::fs::File::create_new(path).and_then(|mut file| {
+            created.push(path);
+            file.write_all(script.as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            for new in created.iter().rev() {
+                if let Err(undo) = std::fs::remove_file(new) {
+                    eprintln!(
+                        "vessa hook install: cannot remove {}: {undo}",
+                        new.display()
+                    );
+                }
+            }
+            bail!("cannot write {}: {error}", path.display());
+        }
+    }
+    for (path, _) in &hooks {
+        let status = if created.contains(&path) {
+            "installed"
+        } else {
+            "unchanged"
+        };
+        println!("{status}: {}", path.display());
+    }
+    Ok(0)
 }
 
 /// `vessa hook prepare-commit-msg FILE [SOURCE [SHA]]`, as git calls it:
