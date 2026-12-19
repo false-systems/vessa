@@ -1137,7 +1137,9 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
             }
             // Only the verdicts sykli documents; any other is unreadable.
             let verdict = match read["verdict"].as_str() {
-                Some(verdict @ ("passed" | "failed" | "none" | "pending" | "conflict")) => verdict,
+                Some(
+                    verdict @ ("passed" | "partial" | "failed" | "none" | "pending" | "conflict"),
+                ) => verdict,
                 Some(other) => {
                     return Err(format!("sykli's verdict {other:?} is not one vessa knows"))
                 }

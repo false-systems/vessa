@@ -1371,6 +1371,20 @@ fn the_proof_is_of_the_remotes_default_branch_as_sykli_names_it() {
     assert!(!said.contains("main"), "{said}");
 }
 
+#[cfg(unix)]
+#[test]
+fn selected_tasks_are_partial_not_proven() {
+    let commit = serde_json::json!({
+        "schema": "sykli-commit-status.v1", "commit": BASE,
+        "verdict": "partial", "conflict": null, "unreadable_runs": []
+    });
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit.to_string())]);
+    assert_eq!(repo["proof"], "partial", "{repo}");
+    assert!(said.contains("973f6a7 partial"), "{said}");
+    // The collection itself was complete. Only the gate was partial.
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
 /// sykli saying why it cannot judge is a fact, shown with sykli's own
 /// reason; not a gap. Before, the row said `unknown` with no reason, and
 /// sykli's reason was dropped.

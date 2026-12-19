@@ -97,7 +97,7 @@ fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a O
     let check = matching.next()?;
     if !matches!(
         check.data["outcome"].as_str()?,
-        "passed" | "failed" | "cached" | "blocked" | "errored"
+        "passed" | "partial" | "failed" | "cached" | "blocked" | "errored"
     ) {
         return None;
     }
