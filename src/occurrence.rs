@@ -85,6 +85,12 @@ fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a O
             && e.data["run"].as_str() == Some(run)
     });
     let check = matching.next()?;
+    if !matches!(
+        check.data["outcome"].as_str()?,
+        "passed" | "failed" | "cached" | "blocked" | "errored"
+    ) {
+        return None;
+    }
     let start_id = format!("work-{key}");
     if matching.next().is_some()
         || !digest_id(&check.id)
@@ -213,12 +219,6 @@ fn project(event: &Occurrence, events: &[Occurrence]) -> Option<Trace> {
         return None;
     }
     let outcome = check.data["outcome"].as_str()?;
-    if !matches!(
-        outcome,
-        "passed" | "failed" | "cached" | "blocked" | "errored"
-    ) {
-        return None;
-    }
     let agent = data["agent"].as_str()?;
     let session = data["session"].as_str()?;
     let commit = data["commit"].as_str()?;
@@ -323,6 +323,10 @@ mod tests {
         );
         check.data = serde_json::json!({"run":run});
         let mut events = vec![start, check.clone()];
+        assert!(check_for(&events, "100-42", &run).is_none());
+        events[1].data["outcome"] = "unrecognized".into();
+        assert!(check_for(&events, "100-42", &run).is_none());
+        events[1].data["outcome"] = "passed".into();
         assert!(check_for(&events, "100-42", &run).is_some());
         assert!(check_for(&events, "101-43", &run).is_none());
         assert!(check_for(&events, "100-42", &"2".repeat(64)).is_none());

@@ -413,6 +413,61 @@ fn a_commit_points_to_each_session_of_this_clone_active_since_its_parent() {
 }
 
 #[test]
+fn retention_keeps_other_files_and_evicts_the_oldest_raw_event() {
+    let world = World::new("retention");
+    let repo = world.clone("widget");
+    let dir = repo.join(".git/false/occurrences");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..201 {
+        let event = json!({
+            "id": i.to_string(), "source": "sykli", "type": "check.finished",
+            "schema_id": "sdlc.check.finished", "schema_version": "1",
+            "severity": "info", "timestamp": "2026-01-01T00:00:00Z",
+            "enrichment_state": if i == 200 { "entity_resolved" } else { "raw" },
+            "data": {"run": i.to_string()}
+        });
+        let path = dir.join(format!("{i}.json"));
+        std::fs::write(&path, event.to_string()).unwrap();
+        if i == 0 || i == 200 {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+                .unwrap();
+        }
+    }
+    std::fs::write(dir.join("notes.json"), "{}").unwrap();
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    world.git(
+        &repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "work",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&repo, &["rev-parse", "HEAD"]);
+    let out = world.vessa(&repo, &["hook", "post-commit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(dir.join(format!("claude-native-{head}.json")).is_file());
+    assert!(!dir.join("0.json").exists());
+    assert!(dir.join("200.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("notes.json")).unwrap(),
+        "{}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("broken.json")).unwrap(),
+        "{"
+    );
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 203);
+}
+
+#[test]
 fn a_traced_commit_emits_a_session_traced_occurrence() {
     let world = World::new("occurrence");
     let widget = world.clone("widget");
