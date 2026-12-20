@@ -52,11 +52,32 @@ pub struct TraceFacet {
     /// Transcript formats this harness writes; each names a vessa importer.
     #[serde(default)]
     pub formats: Vec<String>,
-    /// Where its sessions live, when fixed. Not read yet: the importer
-    /// mapping that consults this lands with the first importer.
+    /// Where its sessions live, when fixed: each a path, relative to `$HOME`
+    /// when not absolute. Read for a harness whose format maps to the JSONL
+    /// importer; opencode's store is found by its own rules, not here.
     #[serde(default)]
-    #[allow(dead_code)]
     pub paths: Option<Vec<String>>,
+}
+
+/// The importer vessa ships for a transcript format. A format is a parser,
+/// which is code, not data: `trace.formats` names it, and a name not mapped
+/// here is untraced, never invented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Importer {
+    /// opencode's SQLite store, read by [`crate::opencode`] with `sqlite3`.
+    OpencodeStore,
+    /// A native JSONL transcript: claude, codex or pi, read by the JSONL
+    /// importer in [`crate::import`], which tells them apart by content.
+    Jsonl,
+}
+
+/// The importer for a `trace.formats` name, if vessa ships one.
+pub fn importer(format: &str) -> Option<Importer> {
+    match format {
+        "opencode-store" => Some(Importer::OpencodeStore),
+        "claude-jsonl" | "codex-jsonl" | "pi-jsonl" => Some(Importer::Jsonl),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,12 +103,9 @@ const BUILTIN: &[(&str, &str)] = &[
 ];
 
 impl Harnesses {
-    /// Load built-in, global and repository profiles and merge them. The
-    /// importer mapping (a format to the parser that reads it) lands with the
-    /// first importer that consults the profiles; until then this reader
-    /// declares the trace facet and the profiles stay unified with the other
-    /// tools.
-    #[allow(dead_code)]
+    /// Load built-in, global and repository profiles and merge them. Each
+    /// command that resolves a harness (against a profile's `trace` facet, to
+    /// find its sessions) loads once through here.
     pub fn load(repo_root: Option<&Path>) -> Result<Self, String> {
         let global = global_dir();
         let repository = repo_root.map(|root| root.join(".toimija/harnesses"));
@@ -158,12 +176,43 @@ impl Harnesses {
 
     /// The transcript formats a harness writes, by basename. Each format
     /// names a vessa importer; a format with no importer is untraced.
-    #[allow(dead_code)]
     pub fn formats(&self, program: &str) -> Option<&[String]> {
         self.by_name
             .get(basename(program))
             .and_then(|sourced| sourced.profile.trace.as_ref())
             .map(|trace| trace.formats.as_slice())
+    }
+
+    /// Every harness that declares a `trace` facet, built-ins in their
+    /// declared order (the order its sources were tried before) then
+    /// non-builtin harnesses in name order.
+    pub fn traces(&self) -> Vec<(&str, &TraceFacet)> {
+        let mut traced = Vec::new();
+        for (name, _) in BUILTIN {
+            if let Some(facet) = self
+                .by_name
+                .get(*name)
+                .and_then(|s| s.profile.trace.as_ref())
+            {
+                traced.push((*name, facet));
+            }
+        }
+        for (name, sourced) in &self.by_name {
+            if !BUILTIN.iter().any(|(builtin, _)| builtin == name) {
+                if let Some(facet) = sourced.profile.trace.as_ref() {
+                    traced.push((name.as_str(), facet));
+                }
+            }
+        }
+        traced
+    }
+
+    /// Whether vessa traces this program: its profile declares a trace facet
+    /// naming at least one format vessa ships an importer for. A harness
+    /// whose formats are all unknown is untraced, never invented.
+    pub fn traced(&self, program: &str) -> bool {
+        self.formats(program)
+            .is_some_and(|formats| formats.iter().any(|format| importer(format).is_some()))
     }
 
     /// Built-in profiles only, no discovery: unit tests stay hermetic.
@@ -242,6 +291,36 @@ mod tests {
             Some(&["opencode-store".to_string()][..])
         );
         assert_eq!(harnesses.formats("gemini"), None);
+    }
+
+    #[test]
+    fn importer_maps_a_format_to_the_parser() {
+        assert_eq!(importer("opencode-store"), Some(Importer::OpencodeStore));
+        assert_eq!(importer("claude-jsonl"), Some(Importer::Jsonl));
+        assert_eq!(importer("codex-jsonl"), Some(Importer::Jsonl));
+        assert_eq!(importer("pi-jsonl"), Some(Importer::Jsonl));
+        assert_eq!(importer("vibe-journal"), None);
+    }
+
+    #[test]
+    fn a_harness_without_a_shipped_format_is_untraced() {
+        let harnesses = Harnesses::builtin();
+        assert!(harnesses.traced("claude"));
+        assert!(harnesses.traced("codex"));
+        assert!(harnesses.traced("pi"));
+        assert!(harnesses.traced("opencode"));
+        // gemini has a profile but no trace facet: untraced.
+        assert!(!harnesses.traced("gemini"));
+        assert!(!harnesses.traced("vibe"));
+    }
+
+    #[test]
+    fn traces_orders_builtins_first_then_named() {
+        let harnesses = Harnesses::builtin();
+        let names: Vec<&str> = harnesses.traces().iter().map(|(name, _)| *name).collect();
+        // The former try order: claude, codex, pi, then opencode (gemini has
+        // no trace facet).
+        assert_eq!(names, ["claude", "codex", "pi", "opencode"]);
     }
 
     #[test]
