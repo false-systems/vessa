@@ -582,6 +582,8 @@ git elsewhere, it refuses without changing either hook.
 
 The installed hooks call the installing binary by its own absolute path, so
 a different or stale `vessa` earlier on `PATH` at commit time never answers.
+Running `vessa hook install` again upgrades a hook it wrote before this
+change (the bare-`vessa` form) in place, and reports it as `updated`.
 
 To keep your own hooks, call `vessa hook prepare-commit-msg "$@" || true`
 from `prepare-commit-msg` and `vessa hook post-commit || true` from

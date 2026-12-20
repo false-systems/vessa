@@ -1250,6 +1250,81 @@ fn the_installed_hook_embeds_the_binary_not_a_path_lookup() {
 }
 
 #[test]
+fn install_upgrades_the_legacy_path_resolving_hook() {
+    let world = World::new("install-legacy");
+    let widget = world.clone("widget");
+    let common = PathBuf::from(world.git(
+        &widget,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let hooks = common.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let post = hooks.join("post-commit");
+    let legacy = "#!/bin/sh\n# Installed by `vessa hook install`: Agent-Session pointers; it never stops a commit.\nvessa hook post-commit || true\n";
+    std::fs::write(&post, legacy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&post, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let prepare = hooks.join("prepare-commit-msg");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "installed: {}\nupdated: {}\n",
+            prepare.display(),
+            post.display()
+        )
+    );
+    let script = std::fs::read_to_string(&post).unwrap();
+    assert!(script.contains(" hook post-commit || true"), "{script}");
+    assert!(
+        !script.contains("\nvessa hook post-commit"),
+        "still resolves vessa via PATH: {script}"
+    );
+}
+
+#[test]
+fn an_explicit_pin_without_a_handshake_is_said_not_silent() {
+    let world = World::new("pin-no-handshake");
+    let widget = world.clone("widget");
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Pinned without a handshake.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let commit = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("VESSA_CHECK_RUN", "1".repeat(64))
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // The explicit pin is not silently ignored: the trace says it is unlinked.
+    assert!(
+        stderr(&out).contains("no launch handshake"),
+        "{}",
+        stderr(&out)
+    );
+    let event = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{commit}.json"));
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&event).unwrap()).unwrap();
+    assert_eq!(value["data"]["link_missing"], true);
+}
+
+#[test]
 fn install_refuses_either_conflict_without_adding_the_other_hook() {
     let world = World::new("install");
     let widget = world.clone("widget");

@@ -92,15 +92,29 @@ pub fn install() -> Result<i32> {
     // `|| true` would swallow even its "unrecognized subcommand").
     let vessa =
         shell_word(&std::env::current_exe().context("cannot find the running vessa binary")?);
+    // Each hook: its destination, the script to write now, and the legacy
+    // script (the bare-`vessa` form) a safe upgrade rewrites.
     let hooks = [
-        (folder.join("prepare-commit-msg"), prepare_script(&vessa)),
-        (folder.join("post-commit"), post_script(&vessa)),
+        (
+            folder.join("prepare-commit-msg"),
+            prepare_script(&vessa),
+            prepare_script("vessa"),
+        ),
+        (
+            folder.join("post-commit"),
+            post_script(&vessa),
+            post_script("vessa"),
+        ),
     ];
-    // Check both destinations before enabling either hook.
+    // Check both destinations before enabling either hook. A hook holding the
+    // legacy script is ours too and is upgraded; anything else that exists is
+    // left alone.
     let mut missing = Vec::new();
-    for (path, wanted) in &hooks {
+    let mut upgrade = Vec::new();
+    for (path, wanted, legacy) in &hooks {
         match std::fs::read(path) {
             Ok(existing) if existing == wanted.as_bytes() => {}
+            Ok(existing) if existing == legacy.as_bytes() => upgrade.push((path, wanted)),
             Ok(existing) => {
                 let why = if String::from_utf8_lossy(&existing).contains(MARKER) {
                     "is a vessa hook someone has edited"
@@ -126,12 +140,12 @@ pub fn install() -> Result<i32> {
 
     std::fs::create_dir_all(&folder)
         .with_context(|| format!("cannot create {}", folder.display()))?;
-    let mut created = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
     for (path, script) in missing {
         // A hook may have appeared since the check. Only undo our own creates,
         // including a partial write or a failure to make the file executable.
         let written = std::fs::File::create_new(path).and_then(|mut file| {
-            created.push(path);
+            created.push(path.clone());
             file.write_all(script.as_bytes())?;
             #[cfg(unix)]
             {
@@ -152,9 +166,28 @@ pub fn install() -> Result<i32> {
             bail!("cannot write {}: {error}", path.display());
         }
     }
-    for (path, _) in &hooks {
-        let status = if created.contains(&path) {
+    // Rewrite a legacy hook in place (atomically), and undo our own creates if
+    // that fails, so the clone is never left half-upgraded.
+    let mut upgraded: Vec<PathBuf> = Vec::new();
+    for (path, script) in upgrade {
+        if let Err(error) = replace(path, script) {
+            for new in created.iter().rev() {
+                if let Err(undo) = std::fs::remove_file(new) {
+                    eprintln!(
+                        "vessa hook install: cannot remove {}: {undo}",
+                        new.display()
+                    );
+                }
+            }
+            bail!("cannot update {}: {error}", path.display());
+        }
+        upgraded.push(path.clone());
+    }
+    for (path, _, _) in &hooks {
+        let status = if created.contains(path) {
             "installed"
+        } else if upgraded.contains(path) {
+            "updated"
         } else {
             "unchanged"
         };
@@ -272,26 +305,37 @@ pub fn post_commit() -> Result<i32> {
     }
     let git_dir = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let common = PathBuf::from(git_dir.trim_end_matches(['\n', '\r']));
-    // The launch handshake (toimija's session, work and repo) makes this
-    // commit's trace linkable: link it to the unique check for that work
-    // automatically, `VESSA_CHECK_RUN` pinning the run when a person wants
-    // one in particular.
+    // The launch handshake (toimija's session, work and repo) links the trace
+    // to the unique check for that work automatically; `VESSA_CHECK_RUN` pins
+    // the run when a person wants one in particular. An explicit pin is
+    // honoured even without a handshake: a failure to link is then said, not
+    // silent.
+    let requested = std::env::var_os("VESSA_CHECK_RUN").is_some();
     let handshake = crate::occurrence::handshake().is_some();
     let link = if handshake {
         let root = git(&["rev-parse", "--show-toplevel"]).ok();
-        let link = root.as_ref().and_then(|path| {
+        root.as_ref().and_then(|path| {
             crate::occurrence::Link::selected(
                 &common,
                 Path::new(path.trim_end_matches(['\n', '\r'])),
             )
-        });
-        if link.is_none() {
-            eprintln!("vessa: no unique check for this work; leaving trace unlinked");
-        }
-        link
+        })
     } else {
         None
     };
+    let expected = handshake || requested;
+    if expected && link.is_none() {
+        eprintln!(
+            "vessa: {}; leaving trace unlinked",
+            if !handshake {
+                "VESSA_CHECK_RUN is set, but there is no launch handshake"
+            } else if requested {
+                "no check for this work's pinned run"
+            } else {
+                "no unique check for this work"
+            }
+        );
+    }
     for (agent, session) in sessions {
         if Instant::now() >= deadline {
             eprintln!("vessa: post-commit timed out; some occurrences were not written");
@@ -301,7 +345,7 @@ pub fn post_commit() -> Result<i32> {
         if let Err(error) = occurrence.and_then(|mut event| {
             if let Some(link) = &link {
                 link.attach(&mut event);
-            } else if handshake {
+            } else if expected {
                 event.data["link_missing"] = true.into();
             }
             crate::occurrence::store::save(&common, &event)
