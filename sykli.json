@@ -148,6 +148,7 @@
         "examples/codex.jsonl",
         "examples/pi.jsonl",
         "examples/work.jsonl",
+        "fixtures/harness.v1.fixture.json",
         "install.sh",
         "installer/test.sh",
         "rust-toolchain.toml",

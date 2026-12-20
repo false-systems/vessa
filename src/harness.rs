@@ -330,4 +330,25 @@ mod tests {
             .unwrap_err()
             .contains("schema"));
     }
+
+    /// The golden fixture of the contract, vendored from false-brain
+    /// `agent-tooling/contracts/harness.v1.fixture.json`. Vessa's reader must
+    /// load it and read its `trace` facet: `vibe` declares a format no
+    /// importer ships, so it is untraced, never invented.
+    #[test]
+    fn the_golden_fixture_loads_and_delivers() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("harness.v1.fixture.json");
+        let text = fs::read_to_string(&path).unwrap();
+        let profile: HarnessProfile = serde_json::from_str(&text).unwrap();
+        validate(&profile, &path).unwrap();
+        assert_eq!(profile.name, "vibe");
+        let trace = profile.trace.as_ref().unwrap();
+        assert_eq!(trace.formats, ["vibe-journal".to_string()]);
+        assert_eq!(trace.paths, None);
+        // No importer ships for `vibe-journal`: untraced.
+        assert_eq!(importer("vibe-journal"), None);
+        assert!(!Harnesses::builtin().traced("vibe"));
+    }
 }
