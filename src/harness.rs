@@ -341,14 +341,19 @@ mod tests {
             .join("fixtures")
             .join("harness.v1.fixture.json");
         let text = fs::read_to_string(&path).unwrap();
-        let profile: HarnessProfile = serde_json::from_str(&text).unwrap();
-        validate(&profile, &path).unwrap();
+        // Through the production reader (serde_yaml), not a JSON-only parse.
+        let profile = parse_profile(&text, &path).unwrap();
         assert_eq!(profile.name, "vibe");
         let trace = profile.trace.as_ref().unwrap();
         assert_eq!(trace.formats, ["vibe-journal".to_string()]);
         assert_eq!(trace.paths, None);
-        // No importer ships for `vibe-journal`: untraced.
+        // No importer ships for `vibe-journal`: untraced, never invented.
         assert_eq!(importer("vibe-journal"), None);
-        assert!(!Harnesses::builtin().traced("vibe"));
+        let mut harnesses = Harnesses::builtin();
+        harnesses.insert(profile, Origin::Repository);
+        assert!(!harnesses.traced("vibe"));
+        // Positive control: the built-in claude is traced, so the negative
+        // assertion just above is not vacuous.
+        assert!(harnesses.traced("claude"));
     }
 }

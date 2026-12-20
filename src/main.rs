@@ -403,53 +403,49 @@ fn inputs(cli: &Cli) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let mut paths = Vec::new();
     let mut warnings = Vec::new();
     for (agent, trace) in harnesses.traces() {
-        // Each harness's declared formats, mapped to the importer vessa
-        // ships; a format with none is untraced.
-        let importer = trace
-            .formats
-            .iter()
-            .find_map(|format| harness::importer(format));
-        let sources: Vec<PathBuf> = match importer {
-            // opencode's store is found by its own rules (XDG), not a fixed
-            // path in the profile.
-            Some(harness::Importer::OpencodeStore) => {
-                opencode::default_store().into_iter().collect()
-            }
-            // A native JSONL transcript lives where the profile says, under
-            // `$HOME` unless the path is absolute.
-            Some(harness::Importer::Jsonl) => trace
-                .paths
-                .iter()
-                .flatten()
-                .map(|path| {
-                    let path = Path::new(path);
-                    if path.is_absolute() {
-                        path.to_path_buf()
-                    } else {
-                        home.join(path)
-                    }
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        for path in sources {
+        // Each declared format names an importer; a harness may write more
+        // than one, and each is read. A format with no importer is untraced.
+        for format in &trace.formats {
+            let importer = match harness::importer(format) {
+                Some(importer) => importer,
+                None => continue,
+            };
             // opencode's store is read apart from the folders: asked for
             // another agent, it is not read, so what is wrong with it cannot
             // leave that answer partial.
-            if agent == "opencode" && cli.agent.as_deref().is_some_and(|asked| asked != agent) {
-                continue;
-            }
-            // Any other failure to look, such as a folder that cannot be
-            // read, is still read and reported.
-            let missing = std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-            if !missing {
-                paths.push(path);
-            } else if cli.agent.as_deref() == Some(agent) {
-                warnings.push(format!(
-                    "{agent}: not installed here ({} does not exist), so its sessions cannot be read",
-                    path.display()
-                ));
+            let store = matches!(importer, harness::Importer::OpencodeStore);
+            let sources: Vec<PathBuf> = match importer {
+                harness::Importer::OpencodeStore => opencode::default_store().into_iter().collect(),
+                harness::Importer::Jsonl => trace
+                    .paths
+                    .iter()
+                    .flatten()
+                    .map(|path| {
+                        let path = Path::new(path);
+                        if path.is_absolute() {
+                            path.to_path_buf()
+                        } else {
+                            home.join(path)
+                        }
+                    })
+                    .collect(),
+            };
+            for path in sources {
+                if store && cli.agent.as_deref().is_some_and(|asked| asked != agent) {
+                    continue;
+                }
+                // Any other failure to look, such as a folder that cannot be
+                // read, is still read and reported.
+                let missing = std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                if !missing {
+                    paths.push(path);
+                } else if cli.agent.as_deref() == Some(agent) {
+                    warnings.push(format!(
+                        "{agent}: not installed here ({} does not exist), so its sessions cannot be read",
+                        path.display()
+                    ));
+                }
             }
         }
     }
@@ -457,11 +453,25 @@ fn inputs(cli: &Cli) -> Result<(Vec<PathBuf>, Vec<String>)> {
 }
 
 /// The harnesses vessa resolves against: built-in, then the global `toimija`
-/// harnesses, then the repository's `.toimija/harnesses/` (the current
-/// directory, where vessa runs).
+/// harnesses, then the repository's `.toimija/harnesses/`.
 fn harnesses() -> Result<harness::Harnesses> {
-    let root = std::env::current_dir().ok();
-    harness::Harnesses::load(root.as_deref()).map_err(anyhow::Error::msg)
+    harness::Harnesses::load(repo_root().as_deref()).map_err(anyhow::Error::msg)
+}
+
+/// The repository root `.toimija/harnesses/` is found under: the nearest
+/// ancestor directory (including the current one) that holds a
+/// `.toimija/harnesses/`, walked up without a git call — `vessa line` reads
+/// no git, and this path serves every command. None when the walk reaches the
+/// filesystem root without finding one.
+fn repo_root() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut dir = cwd.as_path();
+    loop {
+        if dir.join(".toimija/harnesses").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+    }
 }
 
 fn supported(agent: &str) -> Result<()> {
