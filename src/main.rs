@@ -1,4 +1,5 @@
 mod digest;
+mod harness;
 mod hook;
 mod import;
 mod line;
