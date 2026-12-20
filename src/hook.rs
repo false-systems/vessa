@@ -40,15 +40,29 @@ const MARKER: &str =
     "# Installed by `vessa hook install`: Agent-Session pointers; it never stops a commit.";
 
 /// The `prepare-commit-msg` hook `install` writes: the work is vessa's;
-/// whatever happens, the commit goes on.
-fn prepare_script() -> String {
-    format!("#!/bin/sh\n{MARKER}\nvessa hook prepare-commit-msg \"$@\" || true\n")
+/// whatever happens, the commit goes on. `vessa` is the installing binary's
+/// own absolute path, embedded so the hook never resolves it through PATH at
+/// commit time.
+fn prepare_script(vessa: &str) -> String {
+    format!("#!/bin/sh\n{MARKER}\n{vessa} hook prepare-commit-msg \"$@\" || true\n")
 }
 
 /// The `post-commit` hook `install` writes: emits the trace once the commit
-/// is made; whatever happens, the commit has already gone through.
-fn post_script() -> String {
-    format!("#!/bin/sh\n{MARKER}\nvessa hook post-commit || true\n")
+/// is made; whatever happens, the commit has already gone through. `vessa`
+/// is the installing binary's own absolute path, embedded so the hook never
+/// resolves it through PATH at commit time.
+fn post_script(vessa: &str) -> String {
+    format!("#!/bin/sh\n{MARKER}\n{vessa} hook post-commit || true\n")
+}
+
+/// The path as one shell word for `#!/bin/sh`, single-quoted.
+fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text.contains('\'') {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    } else {
+        format!("'{text}'")
+    }
 }
 
 /// `vessa hook install`: the two hooks in the clone's common git folder, so
@@ -73,9 +87,14 @@ pub fn install() -> Result<i32> {
             folder.display())), None);
         return Ok(3);
     }
+    // The hook embeds this binary's own path, so it never resolves `vessa`
+    // through PATH at commit time (where a stale binary would answer, and the
+    // `|| true` would swallow even its "unrecognized subcommand").
+    let vessa =
+        shell_word(&std::env::current_exe().context("cannot find the running vessa binary")?);
     let hooks = [
-        (folder.join("prepare-commit-msg"), prepare_script()),
-        (folder.join("post-commit"), post_script()),
+        (folder.join("prepare-commit-msg"), prepare_script(&vessa)),
+        (folder.join("post-commit"), post_script(&vessa)),
     ];
     // Check both destinations before enabling either hook.
     let mut missing = Vec::new();
@@ -253,8 +272,12 @@ pub fn post_commit() -> Result<i32> {
     }
     let git_dir = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let common = PathBuf::from(git_dir.trim_end_matches(['\n', '\r']));
-    let requested = std::env::var_os("VESSA_CHECK_RUN").is_some();
-    let link = if requested {
+    // The launch handshake (toimija's session, work and repo) makes this
+    // commit's trace linkable: link it to the unique check for that work
+    // automatically, `VESSA_CHECK_RUN` pinning the run when a person wants
+    // one in particular.
+    let handshake = crate::occurrence::handshake().is_some();
+    let link = if handshake {
         let root = git(&["rev-parse", "--show-toplevel"]).ok();
         let link = root.as_ref().and_then(|path| {
             crate::occurrence::Link::selected(
@@ -263,9 +286,7 @@ pub fn post_commit() -> Result<i32> {
             )
         });
         if link.is_none() {
-            eprintln!(
-                "vessa: no unique check for this work and VESSA_CHECK_RUN; leaving trace unlinked"
-            );
+            eprintln!("vessa: no unique check for this work; leaving trace unlinked");
         }
         link
     } else {
@@ -280,7 +301,7 @@ pub fn post_commit() -> Result<i32> {
         if let Err(error) = occurrence.and_then(|mut event| {
             if let Some(link) = &link {
                 link.attach(&mut event);
-            } else if requested {
+            } else if handshake {
                 event.data["link_missing"] = true.into();
             }
             crate::occurrence::store::save(&common, &event)

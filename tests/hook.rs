@@ -1221,6 +1221,35 @@ fn the_installed_hook_points_each_commit_and_a_replay_keeps_its_own() {
 }
 
 #[test]
+fn the_installed_hook_embeds_the_binary_not_a_path_lookup() {
+    let world = World::new("install-path");
+    let widget = world.clone("widget");
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let common = PathBuf::from(world.git(
+        &widget,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    for name in ["prepare-commit-msg", "post-commit"] {
+        let script = std::fs::read_to_string(common.join("hooks").join(name)).unwrap();
+        let line = script
+            .lines()
+            .find(|line| !line.starts_with('#') && line.contains(" hook "))
+            .unwrap_or_else(|| panic!("no hook command in {name}: {script}"));
+        // The command is the installing binary's own absolute path, quoted;
+        // never the bare `vessa` that resolves through PATH at commit time.
+        assert!(
+            line.starts_with('\''),
+            "{name} does not embed a quoted path: {line}"
+        );
+        assert!(
+            !line.starts_with("vessa "),
+            "{name} still resolves vessa via PATH: {line}"
+        );
+    }
+}
+
+#[test]
 fn install_refuses_either_conflict_without_adding_the_other_hook() {
     let world = World::new("install");
     let widget = world.clone("widget");

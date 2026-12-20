@@ -580,6 +580,9 @@ uses them. Run it again to add a missing hook without replacing an existing
 Vessa hook. If either hook is custom or edited, or `core.hooksPath` sends
 git elsewhere, it refuses without changing either hook.
 
+The installed hooks call the installing binary by its own absolute path, so
+a different or stale `vessa` earlier on `PATH` at commit time never answers.
+
 To keep your own hooks, call `vessa hook prepare-commit-msg "$@" || true`
 from `prepare-commit-msg` and `vessa hook post-commit || true` from
 `post-commit`. The first adds pointers to the message. Only the second
@@ -588,16 +591,19 @@ rejected commit leaves no trace. A trace alone does not prove a check ran.
 
 ### Link a check to the commit
 
-Inside a Toimija launch, choose the exact run at commit time. Use the
-`run` ID from the Sykli receipt, not a commit or the receipt digest:
+Inside a Toimija launch, the handshake (the launch's session, work and
+repository) links the commit's trace to the work's check automatically: the
+one concluded check for that work, never the latest. `VESSA_CHECK_RUN` pins
+the run when the work has more than one (or you want one in particular); use
+the `run` ID from the Sykli receipt, not a commit or the receipt digest:
 
 ```sh
 VESSA_CHECK_RUN="$run_id" git commit -m "Fix the widget"
 ```
 
-Without that variable the hook writes session pointers only. With it,
-the hook requires one matching concluded check and its work start from
-this launch and checkout. It never picks the latest check. A missing or
+Without that variable the hook still links when exactly one check concluded
+for this launch's work. With it, the hook requires that run's concluded
+check and its work start from this launch and checkout. A missing or
 ambiguous selection warns and leaves the trace unlinked. The hook never
 changes the commit's trailers to include the check.
 
