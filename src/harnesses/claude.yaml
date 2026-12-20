@@ -1,0 +1,10 @@
+# Built-in harness.v1 profile. Shape: false-brain agent-tooling/contracts/harness.v1.md.
+# Vessa reads the trace facet only; other facets are other tools' data.
+schema: harness.v1
+name: claude
+display: Claude Code
+launch:
+  prompt: positional
+trace:
+  formats:
+    - claude-jsonl
