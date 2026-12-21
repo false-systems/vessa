@@ -1221,6 +1221,194 @@ fn the_installed_hook_points_each_commit_and_a_replay_keeps_its_own() {
 }
 
 #[test]
+fn the_installed_hook_embeds_the_binary_not_a_path_lookup() {
+    let world = World::new("install-path");
+    let widget = world.clone("widget");
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let common = PathBuf::from(world.git(
+        &widget,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    for name in ["prepare-commit-msg", "post-commit"] {
+        let script = std::fs::read_to_string(common.join("hooks").join(name)).unwrap();
+        let line = script
+            .lines()
+            .find(|line| !line.starts_with('#') && line.contains(" hook "))
+            .unwrap_or_else(|| panic!("no hook command in {name}: {script}"));
+        // The command is the installing binary's own absolute path, quoted;
+        // never the bare `vessa` that resolves through PATH at commit time.
+        assert!(
+            line.starts_with('\''),
+            "{name} does not embed a quoted path: {line}"
+        );
+        assert!(
+            !line.starts_with("vessa "),
+            "{name} still resolves vessa via PATH: {line}"
+        );
+    }
+}
+
+#[test]
+fn install_upgrades_the_legacy_path_resolving_hook() {
+    let world = World::new("install-legacy");
+    let widget = world.clone("widget");
+    let common = PathBuf::from(world.git(
+        &widget,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let hooks = common.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let post = hooks.join("post-commit");
+    let legacy = "#!/bin/sh\n# Installed by `vessa hook install`: Agent-Session pointers; it never stops a commit.\nvessa hook post-commit || true\n";
+    std::fs::write(&post, legacy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&post, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = world.vessa(&widget, &["hook", "install"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let prepare = hooks.join("prepare-commit-msg");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "installed: {}\nupdated: {}\n",
+            prepare.display(),
+            post.display()
+        )
+    );
+    let script = std::fs::read_to_string(&post).unwrap();
+    assert!(script.contains(" hook post-commit || true"), "{script}");
+    assert!(
+        !script.contains("\nvessa hook post-commit"),
+        "still resolves vessa via PATH: {script}"
+    );
+}
+
+#[test]
+fn an_explicit_pin_without_a_handshake_is_said_not_silent() {
+    let world = World::new("pin-no-handshake");
+    let widget = world.clone("widget");
+    world.git_at(
+        &widget,
+        "10:05:00",
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Pinned without a handshake.",
+            "-m",
+            "Agent-Session: claude in-repo",
+        ],
+    );
+    let commit = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("VESSA_CHECK_RUN", "1".repeat(64))
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // The explicit pin is not silently ignored: the trace says it is unlinked.
+    assert!(
+        stderr(&out).contains("no launch handshake"),
+        "{}",
+        stderr(&out)
+    );
+    let event = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-in-repo-{commit}.json"));
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&event).unwrap()).unwrap();
+    assert_eq!(value["data"]["link_missing"], true);
+}
+
+/// A check whose run is not a digest id is not linked automatically: the
+/// hook says so and leaves the trace unlinked, marked `link_missing`, as
+/// the digest would refuse the link anyway. Before, the hook linked to a
+/// malformed run silently and copied it, and the digest then refused the
+/// trace — the two disagreed.
+#[test]
+fn a_check_without_a_digest_run_is_left_unlinked_and_said() {
+    let world = World::new("auto-link-bad-run");
+    let widget = world.clone("widget");
+    let dir = widget.join(".git/false/occurrences");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write =
+        |id: &str, source: &str, kind: &str, parent: Option<&str>, key: &str, data: Value| {
+            let event = json!({
+                "id": id, "source": source, "type": kind, "severity": "info",
+                "schema_id": format!("sdlc.{kind}"), "schema_version": "1",
+                "timestamp": "2026-10-01T10:00:00Z", "correlation_keys": [key],
+                "causation_id": parent, "data": data
+            });
+            std::fs::write(dir.join(format!("{id}.json")), event.to_string()).unwrap();
+        };
+    // Two operations, each with one concluded check: a malformed run, and a
+    // null one. Neither is a digest id, so neither can be linked.
+    for (key, id, run) in [
+        ("100-42", "a".repeat(64), json!("not-a-digest")),
+        ("100-43", "b".repeat(64), json!(null)),
+    ] {
+        write(
+            &format!("work-{key}"),
+            "toimija",
+            "work.started",
+            None,
+            key,
+            json!({"session": key}),
+        );
+        write(
+            &id,
+            "sykli",
+            "check.finished",
+            Some(&format!("work-{key}")),
+            key,
+            json!({"run": run, "outcome": "passed"}),
+        );
+        world.git_at(
+            &widget,
+            "10:05:00",
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "Work without a digest run.",
+                "-m",
+                "Agent-Session: claude in-repo",
+            ],
+        );
+        let commit = world.git(&widget, &["rev-parse", "HEAD"]);
+        let out = world
+            .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+            .env("TOIMIJA_SESSION", key)
+            .env("TOIMIJA_WORK_STARTED_ID", format!("work-{key}"))
+            .env("TOIMIJA_REPO_ROOT", &widget)
+            .env_remove("VESSA_CHECK_RUN")
+            .args(["hook", "post-commit"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        // The failed automatic link is said, not silent.
+        assert!(
+            stderr(&out).contains("no unique check for this work"),
+            "{}",
+            stderr(&out)
+        );
+        let event = dir.join(format!("claude-in-repo-{commit}.json"));
+        let value: Value = serde_json::from_slice(&std::fs::read(&event).unwrap()).unwrap();
+        // The trace is left unlinked and says so; no malformed run is copied.
+        assert!(value["causation_id"].is_null(), "{value}");
+        assert_eq!(value["correlation_keys"], json!(["in-repo"]));
+        assert_eq!(value["data"]["link_missing"], true);
+        assert!(value["data"].get("run").is_none(), "{value}");
+        assert!(value["data"].get("operation").is_none(), "{value}");
+    }
+}
+
+#[test]
 fn install_refuses_either_conflict_without_adding_the_other_hook() {
     let world = World::new("install");
     let widget = world.clone("widget");

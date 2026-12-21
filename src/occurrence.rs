@@ -16,7 +16,7 @@ pub(crate) mod store;
 
 use protocol::{Chain, Occurrence, Outcome, Product, Relation, Severity};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Build the `session.traced` occurrence for one commit traced to a session.
 ///
@@ -75,6 +75,21 @@ fn operation_id(key: &str) -> bool {
     })
 }
 
+/// Whether a `work.started` from toimija opens this operation at its root:
+/// the start every check of the operation is caused by, and the thing a trace
+/// ultimately supports.
+fn started(events: &[Occurrence], key: &str) -> bool {
+    let start_id = format!("work-{key}");
+    events.iter().any(|e| {
+        e.id == start_id
+            && e.source == "toimija"
+            && e.occurrence_type == "work.started"
+            && e.causation_id.is_none()
+            && e.data["session"] == key
+            && e.correlation_keys.iter().any(|k| k == key)
+    })
+}
+
 /// One concluded run and a matching start, never the latest by timestamp.
 fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a Occurrence> {
     let ns = "sdlc.v1";
@@ -106,18 +121,57 @@ fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a O
         || !digest_id(&check.id)
         || !check.correlation_keys.iter().any(|k| k == key)
         || check.causation_id.as_ref() != Some(&start_id)
-        || !events.iter().any(|e| {
-            e.id == start_id
-                && e.source == "toimija"
-                && e.occurrence_type == "work.started"
-                && e.causation_id.is_none()
-                && e.data["session"] == key
-                && e.correlation_keys.iter().any(|k| k == key)
-        })
+        || !started(events, key)
     {
         return None;
     }
     Some(check)
+}
+
+/// The one `check.finished` this operation caused, when there is exactly one:
+/// the check a trace links to when no run is pinned. None for none, or for
+/// several (a retried work): the evidence must be unique, never guessed.
+/// The chosen check must hold a digest run id, exactly as `check_for`
+/// requires of a pinned run: a check whose run is malformed or absent can be
+/// linked by no path — the digest refuses the trace it would produce — so
+/// the automatic path must not link to it either, and says the link is
+/// missing instead.
+fn unique_check_for<'a>(events: &'a [Occurrence], key: &str) -> Option<&'a Occurrence> {
+    let ns = "sdlc.v1";
+    if !operation_id(key)
+        || !sdlc::permits(
+            product().as_str(),
+            (ns, "trace"),
+            (ns, "caused_by"),
+            (ns, "check"),
+        )
+        || !started(events, key)
+    {
+        return None;
+    }
+    let start_id = format!("work-{key}");
+    let mut matching = events.iter().filter(|e| {
+        e.source == "sykli"
+            && e.occurrence_type == "check.finished"
+            && e.causation_id.as_ref() == Some(&start_id)
+            && e.correlation_keys.iter().any(|k| k == key)
+            && digest_id(&e.id)
+            && matches!(
+                e.data["outcome"].as_str(),
+                Some("passed" | "partial" | "failed" | "cached" | "blocked" | "errored")
+            )
+    });
+    let check = matching.next()?;
+    // Several concluded checks: a retried work, ambiguous, never guessed.
+    if matching.next().is_some() {
+        return None;
+    }
+    // The run a trace would copy must be a digest id, as the explicit pin
+    // requires in `check_for`: a malformed or absent run links by no path.
+    check.data["run"]
+        .as_str()
+        .is_some_and(digest_id)
+        .then_some(check)
 }
 
 pub(crate) struct Link {
@@ -126,24 +180,49 @@ pub(crate) struct Link {
     run: String,
 }
 
+/// The launch handshake, when present and consistent: toimija named the
+/// session (`TOIMIJA_SESSION`), the work it started (`TOIMIJA_WORK_STARTED_ID`
+/// = `work-<session>`) and the repository it launched in (`TOIMIJA_REPO_ROOT`).
+/// This is what makes a commit's trace linkable to its work's check.
+pub(crate) fn handshake() -> Option<(String, PathBuf)> {
+    let operation = std::env::var("TOIMIJA_SESSION").ok()?;
+    let launch = std::env::var_os("TOIMIJA_REPO_ROOT")?;
+    if std::env::var("TOIMIJA_WORK_STARTED_ID").ok()? != format!("work-{operation}") {
+        return None;
+    }
+    Some((operation, PathBuf::from(launch)))
+}
+
 impl Link {
+    /// Select the check to link this commit's trace to, when there is one.
+    /// `VESSA_CHECK_RUN` pins the run; without it, the unique check for this
+    /// work is used, and only one holding a digest run id qualifies (see
+    /// [`unique_check_for`]). None when the launch handshake is absent, the
+    /// repository does not match it, the store is partial, or no unique
+    /// check exists.
     pub(crate) fn selected(common: &Path, root: &Path) -> Option<Self> {
-        let run = std::env::var("VESSA_CHECK_RUN").ok()?;
-        let operation = std::env::var("TOIMIJA_SESSION").ok()?;
-        let launch = std::env::var_os("TOIMIJA_REPO_ROOT")?;
-        if std::env::var("TOIMIJA_WORK_STARTED_ID").ok()? != format!("work-{operation}")
-            || std::fs::canonicalize(launch).ok()? != root.canonicalize().ok()?
-        {
+        let (operation, launch) = handshake()?;
+        if std::fs::canonicalize(launch).ok()? != root.canonicalize().ok()? {
             return None;
         }
         let (events, partial) = store::read(common);
         if partial {
             return None;
         }
-        let check = check_for(&events, &operation, &run)?.id.clone();
+        let (check, run) = match std::env::var("VESSA_CHECK_RUN").ok() {
+            Some(run) => {
+                let check = check_for(&events, &operation, &run)?;
+                (check, run)
+            }
+            None => {
+                let check = unique_check_for(&events, &operation)?;
+                let run = check.data["run"].as_str()?.to_owned();
+                (check, run)
+            }
+        };
         Some(Self {
             operation,
-            check,
+            check: check.id.clone(),
             run,
         })
     }
@@ -341,6 +420,82 @@ mod tests {
         check.id = "b".repeat(64);
         events.push(check);
         assert!(check_for(&events, "100-42", &run).is_none());
+    }
+
+    #[test]
+    fn the_unique_check_for_a_work_is_chosen_once_only() {
+        let mut start = occ("work-100-42", "100-42", None, "work.started");
+        start.data = serde_json::json!({"session":"100-42"});
+        let mut one = occ(
+            &"a".repeat(64),
+            "100-42",
+            Some("work-100-42"),
+            "check.finished",
+        );
+        one.data = serde_json::json!({"run":"1".repeat(64), "outcome":"passed"});
+
+        // None without a concluded check for the work.
+        assert!(unique_check_for(&[start.clone()], "100-42").is_none());
+        // Exactly one concluded check: the unique one.
+        assert_eq!(
+            unique_check_for(&[start.clone(), one.clone()], "100-42")
+                .unwrap()
+                .id,
+            "a".repeat(64)
+        );
+        // A second concluded check: ambiguous, never guessed.
+        let mut two = occ(
+            &"b".repeat(64),
+            "100-42",
+            Some("work-100-42"),
+            "check.finished",
+        );
+        two.data = serde_json::json!({"run":"2".repeat(64), "outcome":"passed"});
+        assert!(unique_check_for(&[start.clone(), one, two], "100-42").is_none());
+        // A check of another operation is not this work's.
+        let mut other = occ(
+            &"c".repeat(64),
+            "101-43",
+            Some("work-101-43"),
+            "check.finished",
+        );
+        other.data = serde_json::json!({"run":"3".repeat(64), "outcome":"passed"});
+        assert!(unique_check_for(&[start, other], "100-42").is_none());
+    }
+
+    #[test]
+    fn a_unique_check_without_a_digest_run_is_not_linked() {
+        let mut start = occ("work-100-42", "100-42", None, "work.started");
+        start.data = serde_json::json!({"session":"100-42"});
+        let check = |id: &str, data: serde_json::Value| {
+            let mut check = occ(id, "100-42", Some("work-100-42"), "check.finished");
+            check.data = data;
+            check
+        };
+        // A malformed run: the explicit pin refuses it, and so must the
+        // automatic path — before, it linked to it and copied the run.
+        let malformed = check(
+            &"a".repeat(64),
+            serde_json::json!({"run":"not-a-digest", "outcome":"passed"}),
+        );
+        let events = [start.clone(), malformed.clone()];
+        assert!(unique_check_for(&events, "100-42").is_none());
+        assert!(check_for(&events, "100-42", "not-a-digest").is_none());
+        // A null or absent run is no digest id either.
+        for data in [
+            serde_json::json!({"run":null, "outcome":"passed"}),
+            serde_json::json!({"outcome":"passed"}),
+        ] {
+            let check = check(&"a".repeat(64), data);
+            assert!(unique_check_for(&[start.clone(), check], "100-42").is_none());
+        }
+        // Ambiguity is still counted over every concluded check: a malformed
+        // one beside a valid one leaves the evidence ambiguous, never guessed.
+        let valid = check(
+            &"b".repeat(64),
+            serde_json::json!({"run":"1".repeat(64), "outcome":"passed"}),
+        );
+        assert!(unique_check_for(&[start, malformed, valid], "100-42").is_none());
     }
 
     #[test]
