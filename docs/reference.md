@@ -604,10 +604,12 @@ VESSA_CHECK_RUN="$run_id" git commit -m "Fix the widget"
 ```
 
 Without that variable the hook still links when exactly one check concluded
-for this launch's work. With it, the hook requires that run's concluded
-check and its work start from this launch and checkout. A missing or
-ambiguous selection warns and leaves the trace unlinked. The hook never
-changes the commit's trailers to include the check.
+for this launch's work, and only when that check's `run` is a digest ID like
+the pinned one: a concluded check whose run is malformed or absent is left
+unlinked rather than linked to a run no digest could read back. With it, the
+hook requires that run's concluded check and its work start from this launch
+and checkout. A missing or ambiguous selection warns and leaves the trace
+unlinked. The hook never changes the commit's trailers to include the check.
 
 The three tools retain up to 200 raw events together per clone. For
 each clone in the snapshot, `vessa collect` follows each linked trace

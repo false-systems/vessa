@@ -1324,6 +1324,90 @@ fn an_explicit_pin_without_a_handshake_is_said_not_silent() {
     assert_eq!(value["data"]["link_missing"], true);
 }
 
+/// A check whose run is not a digest id is not linked automatically: the
+/// hook says so and leaves the trace unlinked, marked `link_missing`, as
+/// the digest would refuse the link anyway. Before, the hook linked to a
+/// malformed run silently and copied it, and the digest then refused the
+/// trace — the two disagreed.
+#[test]
+fn a_check_without_a_digest_run_is_left_unlinked_and_said() {
+    let world = World::new("auto-link-bad-run");
+    let widget = world.clone("widget");
+    let dir = widget.join(".git/false/occurrences");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write =
+        |id: &str, source: &str, kind: &str, parent: Option<&str>, key: &str, data: Value| {
+            let event = json!({
+                "id": id, "source": source, "type": kind, "severity": "info",
+                "schema_id": format!("sdlc.{kind}"), "schema_version": "1",
+                "timestamp": "2026-10-01T10:00:00Z", "correlation_keys": [key],
+                "causation_id": parent, "data": data
+            });
+            std::fs::write(dir.join(format!("{id}.json")), event.to_string()).unwrap();
+        };
+    // Two operations, each with one concluded check: a malformed run, and a
+    // null one. Neither is a digest id, so neither can be linked.
+    for (key, id, run) in [
+        ("100-42", "a".repeat(64), json!("not-a-digest")),
+        ("100-43", "b".repeat(64), json!(null)),
+    ] {
+        write(
+            &format!("work-{key}"),
+            "toimija",
+            "work.started",
+            None,
+            key,
+            json!({"session": key}),
+        );
+        write(
+            &id,
+            "sykli",
+            "check.finished",
+            Some(&format!("work-{key}")),
+            key,
+            json!({"run": run, "outcome": "passed"}),
+        );
+        world.git_at(
+            &widget,
+            "10:05:00",
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "Work without a digest run.",
+                "-m",
+                "Agent-Session: claude in-repo",
+            ],
+        );
+        let commit = world.git(&widget, &["rev-parse", "HEAD"]);
+        let out = world
+            .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+            .env("TOIMIJA_SESSION", key)
+            .env("TOIMIJA_WORK_STARTED_ID", format!("work-{key}"))
+            .env("TOIMIJA_REPO_ROOT", &widget)
+            .env_remove("VESSA_CHECK_RUN")
+            .args(["hook", "post-commit"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        // The failed automatic link is said, not silent.
+        assert!(
+            stderr(&out).contains("no unique check for this work"),
+            "{}",
+            stderr(&out)
+        );
+        let event = dir.join(format!("claude-in-repo-{commit}.json"));
+        let value: Value = serde_json::from_slice(&std::fs::read(&event).unwrap()).unwrap();
+        // The trace is left unlinked and says so; no malformed run is copied.
+        assert!(value["causation_id"].is_null(), "{value}");
+        assert_eq!(value["correlation_keys"], json!(["in-repo"]));
+        assert_eq!(value["data"]["link_missing"], true);
+        assert!(value["data"].get("run").is_none(), "{value}");
+        assert!(value["data"].get("operation").is_none(), "{value}");
+    }
+}
+
 #[test]
 fn install_refuses_either_conflict_without_adding_the_other_hook() {
     let world = World::new("install");

@@ -2048,6 +2048,138 @@ fn a_trace_links_to_its_work_automatically_without_a_pinned_run() {
     }
 }
 
+/// A check whose run is not a digest id is not linked automatically: the
+/// hook says so and marks the trace `link_missing`, and the digest reports
+/// the incomplete trace instead of showing a link — hook and digest never
+/// disagree. Before, the hook linked silently and copied the malformed run,
+/// which the digest then refused.
+#[cfg(unix)]
+#[test]
+fn a_check_without_a_digest_run_is_not_linked_and_the_gap_is_said() {
+    let bin = programs(None);
+    for (name, run) in [
+        ("malformed", serde_json::json!("not-a-digest")),
+        ("null", serde_json::json!(null)),
+    ] {
+        let state = temp(&format!("state-{name}"));
+        let given = temp(&format!("given-{name}"));
+        let main = temp(&format!("main-{name}"));
+        for dir in [&state, &given, &main] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        git_init(&main);
+        commit_base(&main);
+        let work = temp(&format!("auto-link-bad-run-{name}"));
+        git_in(
+            &main,
+            &["worktree", "add", "--detach", work.to_str().unwrap()],
+        );
+        session_in(&given, "native", &work);
+
+        // One concluded check for the operation, and its work start; the
+        // check's run is not a digest id.
+        let dir = main.join(".git/false/occurrences");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write =
+            |id: &str, source: &str, kind: &str, parent: Option<&str>, data: serde_json::Value| {
+                let event = serde_json::json!({
+                    "id": id, "source": source, "type": kind, "severity": "info",
+                    "schema_id": format!("sdlc.{kind}"), "schema_version": "1",
+                    "timestamp": "2026-01-01T00:00:00Z", "correlation_keys": ["100-42"],
+                    "causation_id": parent, "data": data
+                });
+                std::fs::write(dir.join(format!("{id}.json")), event.to_string()).unwrap();
+            };
+        write(
+            "work-100-42",
+            "toimija",
+            "work.started",
+            None,
+            serde_json::json!({"session":"100-42"}),
+        );
+        write(
+            &"a".repeat(64),
+            "sykli",
+            "check.finished",
+            Some("work-100-42"),
+            serde_json::json!({"run":run, "outcome":"passed"}),
+        );
+
+        git_in(
+            &work,
+            &[
+                "-c",
+                "user.name=Demo",
+                "-c",
+                "user.email=demo@example.org",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Not linked.",
+                "-m",
+                "Agent-Session: claude native",
+            ],
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_vessa"))
+            .current_dir(&work)
+            .env("TOIMIJA_SESSION", "100-42")
+            .env("TOIMIJA_WORK_STARTED_ID", "work-100-42")
+            .env("TOIMIJA_REPO_ROOT", &work)
+            .env_remove("VESSA_CHECK_RUN")
+            .args(["hook", "post-commit"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The hook says the link is missing, and marks the trace so.
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no unique check for this work"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let traced = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .find(|name| name.to_string_lossy().starts_with("claude-native-"))
+            .expect("the hook wrote one trace");
+        let event: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(traced)).unwrap()).unwrap();
+        assert!(event["causation_id"].is_null(), "{event}");
+        assert_eq!(event["data"]["link_missing"], true);
+        assert!(event["data"].get("run").is_none(), "{event}");
+
+        // The digest agrees: no linked trace is shown, and the gap is said.
+        let collect = vessa_with(&bin, &["collect"], &state, given.to_str().unwrap());
+        assert_eq!(
+            collect.status.code(),
+            Some(4),
+            "{}",
+            String::from_utf8_lossy(&collect.stderr)
+        );
+        let out = vessa_with(
+            &bin,
+            &["digest", "--no-collect", "--json"],
+            &state,
+            given.to_str().unwrap(),
+        );
+        assert_eq!(out.status.code(), Some(4));
+        let snapshot: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let repo = &snapshot["repos"][0];
+        assert_eq!(repo["traces"].as_array().map_or(0, Vec::len), 0);
+        assert!(repo["trace_warning"].is_string());
+
+        for path in [main, work, given, state] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(bin).unwrap();
+}
+
 /// The work is one row per clone: sessions in three worktrees of one
 /// clone are one repository, named by its main worktree, judged once.
 /// Before, each worktree was a row of its own, each with the same proof.

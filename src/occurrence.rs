@@ -131,6 +131,11 @@ fn check_for<'a>(events: &'a [Occurrence], key: &str, run: &str) -> Option<&'a O
 /// The one `check.finished` this operation caused, when there is exactly one:
 /// the check a trace links to when no run is pinned. None for none, or for
 /// several (a retried work): the evidence must be unique, never guessed.
+/// The chosen check must hold a digest run id, exactly as `check_for`
+/// requires of a pinned run: a check whose run is malformed or absent can be
+/// linked by no path — the digest refuses the trace it would produce — so
+/// the automatic path must not link to it either, and says the link is
+/// missing instead.
 fn unique_check_for<'a>(events: &'a [Occurrence], key: &str) -> Option<&'a Occurrence> {
     let ns = "sdlc.v1";
     if !operation_id(key)
@@ -157,7 +162,16 @@ fn unique_check_for<'a>(events: &'a [Occurrence], key: &str) -> Option<&'a Occur
             )
     });
     let check = matching.next()?;
-    matching.next().is_none().then_some(check)
+    // Several concluded checks: a retried work, ambiguous, never guessed.
+    if matching.next().is_some() {
+        return None;
+    }
+    // The run a trace would copy must be a digest id, as the explicit pin
+    // requires in `check_for`: a malformed or absent run links by no path.
+    check.data["run"]
+        .as_str()
+        .is_some_and(digest_id)
+        .then_some(check)
 }
 
 pub(crate) struct Link {
@@ -182,8 +196,10 @@ pub(crate) fn handshake() -> Option<(String, PathBuf)> {
 impl Link {
     /// Select the check to link this commit's trace to, when there is one.
     /// `VESSA_CHECK_RUN` pins the run; without it, the unique check for this
-    /// work is used. None when the launch handshake is absent, the repository
-    /// does not match it, the store is partial, or no unique check exists.
+    /// work is used, and only one holding a digest run id qualifies (see
+    /// [`unique_check_for`]). None when the launch handshake is absent, the
+    /// repository does not match it, the store is partial, or no unique
+    /// check exists.
     pub(crate) fn selected(common: &Path, root: &Path) -> Option<Self> {
         let (operation, launch) = handshake()?;
         if std::fs::canonicalize(launch).ok()? != root.canonicalize().ok()? {
@@ -445,6 +461,41 @@ mod tests {
         );
         other.data = serde_json::json!({"run":"3".repeat(64), "outcome":"passed"});
         assert!(unique_check_for(&[start, other], "100-42").is_none());
+    }
+
+    #[test]
+    fn a_unique_check_without_a_digest_run_is_not_linked() {
+        let mut start = occ("work-100-42", "100-42", None, "work.started");
+        start.data = serde_json::json!({"session":"100-42"});
+        let check = |id: &str, data: serde_json::Value| {
+            let mut check = occ(id, "100-42", Some("work-100-42"), "check.finished");
+            check.data = data;
+            check
+        };
+        // A malformed run: the explicit pin refuses it, and so must the
+        // automatic path — before, it linked to it and copied the run.
+        let malformed = check(
+            &"a".repeat(64),
+            serde_json::json!({"run":"not-a-digest", "outcome":"passed"}),
+        );
+        let events = [start.clone(), malformed.clone()];
+        assert!(unique_check_for(&events, "100-42").is_none());
+        assert!(check_for(&events, "100-42", "not-a-digest").is_none());
+        // A null or absent run is no digest id either.
+        for data in [
+            serde_json::json!({"run":null, "outcome":"passed"}),
+            serde_json::json!({"outcome":"passed"}),
+        ] {
+            let check = check(&"a".repeat(64), data);
+            assert!(unique_check_for(&[start.clone(), check], "100-42").is_none());
+        }
+        // Ambiguity is still counted over every concluded check: a malformed
+        // one beside a valid one leaves the evidence ambiguous, never guessed.
+        let valid = check(
+            &"b".repeat(64),
+            serde_json::json!({"run":"1".repeat(64), "outcome":"passed"}),
+        );
+        assert!(unique_check_for(&[start, malformed, valid], "100-42").is_none());
     }
 
     #[test]
