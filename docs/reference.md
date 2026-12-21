@@ -23,13 +23,19 @@ establish that relationship. Vessa does not compute token totals.
 
 ## Inputs and selection
 
-Without `--input`, vessa reads the default folders of the agents:
+Without `--input`, vessa reads the default folders of the agents, from the
+built-in `harness.v1` profiles:
 
 - `~/.claude/projects` (Claude Code)
 - `~/.codex/sessions` (Codex)
 - `~/.pi/agent/sessions` (pi)
 - `$XDG_DATA_HOME/opencode/opencode.db`, else
   `~/.local/share/opencode/opencode.db` (opencode)
+
+More harnesses join by a profile: a `~/.config/toimija/harnesses/*.yaml`
+(global) or a repository's `.toimija/harnesses/*.yaml` names a harness's
+transcript format and where its sessions live, and vessa reads those too. A
+format vessa ships no importer for is untraced, never guessed.
 
 A default folder that does not exist means that agent is not installed. That
 is not a gap. With `--agent`, a missing folder for the agent asked for is a
@@ -580,6 +586,11 @@ uses them. Run it again to add a missing hook without replacing an existing
 Vessa hook. If either hook is custom or edited, or `core.hooksPath` sends
 git elsewhere, it refuses without changing either hook.
 
+The installed hooks call the installing binary by its own absolute path, so
+a different or stale `vessa` earlier on `PATH` at commit time never answers.
+Running `vessa hook install` again upgrades a hook it wrote before this
+change (the bare-`vessa` form) in place, and reports it as `updated`.
+
 To keep your own hooks, call `vessa hook prepare-commit-msg "$@" || true`
 from `prepare-commit-msg` and `vessa hook post-commit || true` from
 `post-commit`. The first adds pointers to the message. Only the second
@@ -588,18 +599,23 @@ rejected commit leaves no trace. A trace alone does not prove a check ran.
 
 ### Link a check to the commit
 
-Inside a Toimija launch, choose the exact run at commit time. Use the
-`run` ID from the Sykli receipt, not a commit or the receipt digest:
+Inside a Toimija launch, the handshake (the launch's session, work and
+repository) links the commit's trace to the work's check automatically: the
+one concluded check for that work, never the latest. `VESSA_CHECK_RUN` pins
+the run when the work has more than one (or you want one in particular); use
+the `run` ID from the Sykli receipt, not a commit or the receipt digest:
 
 ```sh
 VESSA_CHECK_RUN="$run_id" git commit -m "Fix the widget"
 ```
 
-Without that variable the hook writes session pointers only. With it,
-the hook requires one matching concluded check and its work start from
-this launch and checkout. It never picks the latest check. A missing or
-ambiguous selection warns and leaves the trace unlinked. The hook never
-changes the commit's trailers to include the check.
+Without that variable the hook still links when exactly one check concluded
+for this launch's work, and only when that check's `run` is a digest ID like
+the pinned one: a concluded check whose run is malformed or absent is left
+unlinked rather than linked to a run no digest could read back. With it, the
+hook requires that run's concluded check and its work start from this launch
+and checkout. A missing or ambiguous selection warns and leaves the trace
+unlinked. The hook never changes the commit's trailers to include the check.
 
 The three tools retain up to 200 raw events together per clone. For
 each clone in the snapshot, `vessa collect` follows each linked trace
