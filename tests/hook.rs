@@ -512,6 +512,44 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
 }
 
 #[test]
+fn a_requested_check_without_a_match_marks_the_trace_unlinked() {
+    let world = World::new("missing-check");
+    let widget = world.clone("widget");
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Trace",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("TOIMIJA_SESSION", "100-42")
+        .env("TOIMIJA_WORK_STARTED_ID", "work-100-42")
+        .env("TOIMIJA_REPO_ROOT", &widget)
+        .env("VESSA_CHECK_RUN", "1".repeat(64))
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let path = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-native-{head}.json"));
+    let event: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(event["causation_id"].is_null());
+    assert_eq!(
+        event["data"],
+        json!({"agent":"claude", "session":"native", "commit":head, "link_missing":true})
+    );
+}
+
+#[test]
 fn post_commit_reports_malformed_trailers_but_not_absent_ones() {
     let world = World::new("post-missing");
     let widget = world.clone("widget");

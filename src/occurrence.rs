@@ -13,6 +13,10 @@
 mod protocol;
 mod sdlc;
 pub(crate) mod store;
+#[cfg(test)]
+#[rustfmt::skip]
+#[path = "../vendor/sdlc.v1/vectors.rs"]
+mod vectors;
 
 use protocol::{Chain, Occurrence, Outcome, Product, Relation, Severity};
 use serde::{Deserialize, Serialize};
@@ -574,5 +578,65 @@ mod tests {
         }
         let cycle = occ("start", "op", Some("trace"), "work.started");
         assert!(stack("op", "trace", &[cycle, check, trace]).is_none());
+    }
+
+    /// The canonical payload contract accepts the actual data every
+    /// producer path in this tool emits for `session.traced`: the bare
+    /// trace, the trace with a selected check linked, and the trace whose
+    /// link was requested but not found.
+    #[test]
+    fn session_traced_payloads_satisfy_the_canonical_contract() {
+        // Bare trace: no launch handshake or explicit check requested.
+        let bare = session_traced("claude", "native", "deadbeef").unwrap();
+        vectors::check_payload("session.traced", &bare.data).unwrap();
+
+        // Linked trace: Link::attach adds operation and run.
+        let mut linked = session_traced("claude", "native", "deadbeef").unwrap();
+        let link = Link {
+            operation: "100-42".into(),
+            check: "a".repeat(64),
+            run: "1".repeat(64),
+        };
+        link.attach(&mut linked);
+        vectors::check_payload("session.traced", &linked.data).unwrap();
+        assert_eq!(linked.data["operation"], "100-42");
+        assert_eq!(linked.data["run"], "1".repeat(64));
+
+        // Link requested but not found: link_missing is set instead.
+        let mut unlinked = session_traced("claude", "native", "deadbeef").unwrap();
+        unlinked.data["link_missing"] = true.into();
+        vectors::check_payload("session.traced", &unlinked.data).unwrap();
+        assert_eq!(unlinked.data["link_missing"], true);
+    }
+
+    /// Every canonical chain case for vessa, run against the real `stack`:
+    /// deserialize each event into the production `Occurrence` type, stack
+    /// them, and assert success exactly when the case says it is valid.
+    #[test]
+    fn canonical_chain_cases_match_the_real_stack() {
+        let cases = vectors::chain_cases("vessa").unwrap();
+        assert_eq!(cases.len(), 6, "expected all six vessa chain cases");
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            let key = case["key"].as_str().unwrap();
+            let trace_id = case["trace_id"].as_str().unwrap();
+            let expected_valid = case["valid"].as_bool().unwrap();
+            let events: Vec<Occurrence> = case["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    serde_json::from_value(event.clone())
+                        .unwrap_or_else(|e| panic!("{name}: invalid event: {e}"))
+                })
+                .collect();
+            let result = stack(key, trace_id, &events);
+            assert_eq!(
+                result.is_some(),
+                expected_valid,
+                "{name}: stack returned {}, expected valid={expected_valid}",
+                result.is_some()
+            );
+        }
     }
 }

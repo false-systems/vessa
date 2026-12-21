@@ -11,9 +11,9 @@ repository = "https://github.com/false-systems/vessa"
 readme = "README.md"
 keywords = ["agents", "trace", "git", "transcripts", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-# The package is the source, the README and the licence: no tests, fixtures,
-# CI files or agent guides.
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
+# The dictionary and vector sources are compiled by src/occurrence. Omit
+# contract documentation, pins, integration tests, CI files and agent guides.
+include = ["src/**", "vendor/sdlc.v1/*.json", "vendor/sdlc.v1/vectors.rs", "Cargo.toml", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1"

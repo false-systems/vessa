@@ -5,6 +5,7 @@
       "name": "fmt",
       "run": "cargo fmt --check",
       "inputs": [
+        ".gitattributes",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         ".gitignore",
@@ -27,6 +28,11 @@
         "install.sh",
         "installer/test.sh",
         "rust-toolchain.toml",
+        "scripts/sdlc-vendor/.gitignore",
+        "scripts/sdlc-vendor/Cargo.lock",
+        "scripts/sdlc-vendor/Cargo.toml",
+        "scripts/sdlc-vendor/src/main.rs",
+        "scripts/vendor-sdlc-contract.sh",
         "src/digest.rs",
         "src/harness.rs",
         "src/harnesses/claude.yaml",
@@ -42,7 +48,6 @@
         "src/occurrence.rs",
         "src/occurrence/protocol.rs",
         "src/occurrence/sdlc.rs",
-        "src/occurrence/sdlc.v1.json",
         "src/occurrence/store.rs",
         "src/opencode.rs",
         "src/render.rs",
@@ -54,7 +59,12 @@
         "tests/instructions.rs",
         "tests/line.rs",
         "tests/support/mod.rs",
-        "tests/team.rs"
+        "tests/team.rs",
+        "vendor/sdlc.v1.contract",
+        "vendor/sdlc.v1/sdlc.v1.json",
+        "vendor/sdlc.v1/sdlc.v1.md",
+        "vendor/sdlc.v1/sdlc.v1.vectors.json",
+        "vendor/sdlc.v1/vectors.rs"
       ],
       "env": {
         "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target",
@@ -68,6 +78,7 @@
         "fmt"
       ],
       "inputs": [
+        ".gitattributes",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         ".gitignore",
@@ -90,6 +101,11 @@
         "install.sh",
         "installer/test.sh",
         "rust-toolchain.toml",
+        "scripts/sdlc-vendor/.gitignore",
+        "scripts/sdlc-vendor/Cargo.lock",
+        "scripts/sdlc-vendor/Cargo.toml",
+        "scripts/sdlc-vendor/src/main.rs",
+        "scripts/vendor-sdlc-contract.sh",
         "src/digest.rs",
         "src/harness.rs",
         "src/harnesses/claude.yaml",
@@ -105,7 +121,6 @@
         "src/occurrence.rs",
         "src/occurrence/protocol.rs",
         "src/occurrence/sdlc.rs",
-        "src/occurrence/sdlc.v1.json",
         "src/occurrence/store.rs",
         "src/opencode.rs",
         "src/render.rs",
@@ -117,7 +132,12 @@
         "tests/instructions.rs",
         "tests/line.rs",
         "tests/support/mod.rs",
-        "tests/team.rs"
+        "tests/team.rs",
+        "vendor/sdlc.v1.contract",
+        "vendor/sdlc.v1/sdlc.v1.json",
+        "vendor/sdlc.v1/sdlc.v1.md",
+        "vendor/sdlc.v1/sdlc.v1.vectors.json",
+        "vendor/sdlc.v1/vectors.rs"
       ],
       "env": {
         "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target",
@@ -126,11 +146,12 @@
     },
     {
       "name": "test",
-      "run": "cargo test --workspace --locked",
+      "run": "sh scripts/vendor-sdlc-contract.sh --check && cargo test --locked --manifest-path scripts/sdlc-vendor/Cargo.toml && cargo test --workspace --locked",
       "after": [
         "fmt"
       ],
       "inputs": [
+        ".gitattributes",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         ".gitignore",
@@ -154,6 +175,11 @@
         "install.sh",
         "installer/test.sh",
         "rust-toolchain.toml",
+        "scripts/sdlc-vendor/.gitignore",
+        "scripts/sdlc-vendor/Cargo.lock",
+        "scripts/sdlc-vendor/Cargo.toml",
+        "scripts/sdlc-vendor/src/main.rs",
+        "scripts/vendor-sdlc-contract.sh",
         "src/digest.rs",
         "src/harness.rs",
         "src/harnesses/claude.yaml",
@@ -169,7 +195,6 @@
         "src/occurrence.rs",
         "src/occurrence/protocol.rs",
         "src/occurrence/sdlc.rs",
-        "src/occurrence/sdlc.v1.json",
         "src/occurrence/store.rs",
         "src/opencode.rs",
         "src/render.rs",
@@ -181,7 +206,12 @@
         "tests/instructions.rs",
         "tests/line.rs",
         "tests/support/mod.rs",
-        "tests/team.rs"
+        "tests/team.rs",
+        "vendor/sdlc.v1.contract",
+        "vendor/sdlc.v1/sdlc.v1.json",
+        "vendor/sdlc.v1/sdlc.v1.md",
+        "vendor/sdlc.v1/sdlc.v1.vectors.json",
+        "vendor/sdlc.v1/vectors.rs"
       ],
       "env": {
         "CARGO_TARGET_DIR": "${worktree_cache}/cargo-target",
