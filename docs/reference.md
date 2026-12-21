@@ -23,13 +23,19 @@ establish that relationship. Vessa does not compute token totals.
 
 ## Inputs and selection
 
-Without `--input`, vessa reads the default folders of the agents:
+Without `--input`, vessa reads the default folders of the agents, from the
+built-in `harness.v1` profiles:
 
 - `~/.claude/projects` (Claude Code)
 - `~/.codex/sessions` (Codex)
 - `~/.pi/agent/sessions` (pi)
 - `$XDG_DATA_HOME/opencode/opencode.db`, else
   `~/.local/share/opencode/opencode.db` (opencode)
+
+More harnesses join by a profile: a `~/.config/toimija/harnesses/*.yaml`
+(global) or a repository's `.toimija/harnesses/*.yaml` names a harness's
+transcript format and where its sessions live, and vessa reads those too. A
+format vessa ships no importer for is untraced, never guessed.
 
 A default folder that does not exist means that agent is not installed. That
 is not a gap. With `--agent`, a missing folder for the agent asked for is a

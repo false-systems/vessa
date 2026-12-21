@@ -9,3 +9,6 @@ launch:
 trace:
   formats:
     - codex-jsonl
+  # Where its sessions live, relative to $HOME.
+  paths:
+    - .codex/sessions

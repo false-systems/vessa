@@ -286,6 +286,90 @@ fn an_agent_that_is_not_installed_is_no_gap() {
     assert_eq!(out.status.code(), Some(0));
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_repository_profile_is_found_from_a_subdirectory() {
+    let root = temp("repo-profile");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".toimija/harnesses")).unwrap();
+    std::fs::write(
+        root.join(".toimija/harnesses/custom.yaml"),
+        "schema: harness.v1\nname: custom\ntrace:\n  formats:\n    - claude-jsonl\n  paths:\n    - custom-sessions\n",
+    )
+    .unwrap();
+    let home = temp("repo-profile-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |dir: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_vessa"))
+            .current_dir(dir)
+            .env("HOME", &home)
+            .args(["sessions", "--agent", "custom", "--json"])
+            .output()
+            .unwrap()
+    };
+    // From the root and from a subdirectory alike, the profile is found, so
+    // `custom` is a traced harness: "not installed", never "unsupported".
+    for dir in [root.as_path(), root.join("src").as_path()] {
+        let out = run(dir);
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{dir:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("unsupported agent custom"),
+            "{dir:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_harness_with_several_formats_reads_each_not_just_the_first() {
+    let home = temp("multi-format-home");
+    let sessions = home.join("custom-sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("one.jsonl"),
+        include_str!("../examples/claude.jsonl"),
+    )
+    .unwrap();
+    let config = home.join(".config/toimija/harnesses");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("custom.yaml"),
+        "schema: harness.v1\nname: custom\ntrace:\n  formats:\n    - opencode-store\n    - claude-jsonl\n  paths:\n    - custom-sessions\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vessa"))
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The JSONL format is read even though the store was declared first.
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["agent"] == "claude"),
+        "the claude-jsonl session was not read: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_session_says_how_it_was_started_and_is_dated_past_untimed_header_records() {
     // Current Claude Code transcripts open with records that carry the
