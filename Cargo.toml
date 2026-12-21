@@ -13,7 +13,7 @@ keywords = ["agents", "trace", "git", "transcripts", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 # The package is the source, the README and the licence: no tests, fixtures,
 # CI files or agent guides.
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**", "vendor/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1"
