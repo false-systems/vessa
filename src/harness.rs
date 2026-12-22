@@ -100,6 +100,7 @@ const BUILTIN: &[(&str, &str)] = &[
     ("gemini", include_str!("harnesses/gemini.yaml")),
     ("pi", include_str!("harnesses/pi.yaml")),
     ("opencode", include_str!("harnesses/opencode.yaml")),
+    ("vibe", include_str!("harnesses/vibe.yaml")),
 ];
 
 impl Harnesses {
@@ -321,7 +322,13 @@ mod tests {
         assert!(harnesses.traced("opencode"));
         // gemini has a profile but no trace facet: untraced.
         assert!(!harnesses.traced("gemini"));
+        // vibe declares `vibe-journal`, which no importer ships: untraced,
+        // never guessed — but the declaration is there to read.
         assert!(!harnesses.traced("vibe"));
+        assert_eq!(
+            harnesses.formats("vibe"),
+            Some(&["vibe-journal".to_string()][..])
+        );
     }
 
     #[test]
@@ -329,8 +336,9 @@ mod tests {
         let harnesses = Harnesses::builtin();
         let names: Vec<&str> = harnesses.traces().iter().map(|(name, _)| *name).collect();
         // The former try order: claude, codex, pi, then opencode (gemini has
-        // no trace facet).
-        assert_eq!(names, ["claude", "codex", "pi", "opencode"]);
+        // no trace facet); vibe declares a format no importer ships, so it
+        // is listed last and traced nowhere.
+        assert_eq!(names, ["claude", "codex", "pi", "opencode", "vibe"]);
     }
 
     #[test]
