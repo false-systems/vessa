@@ -290,7 +290,6 @@ fn an_agent_that_is_not_installed_is_no_gap() {
 #[test]
 fn a_repository_profile_is_found_from_a_subdirectory() {
     let root = temp("repo-profile");
-    std::fs::create_dir_all(root.join(".git")).unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::create_dir_all(root.join(".toimija/harnesses")).unwrap();
     std::fs::write(
@@ -309,6 +308,11 @@ fn a_repository_profile_is_found_from_a_subdirectory() {
             .output()
             .unwrap()
     };
+    // A profile directory alone does not make this a checkout.
+    let outside = run(&root);
+    assert_eq!(outside.status.code(), Some(1), "{outside:?}");
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("unsupported agent custom"));
+    std::fs::create_dir(root.join(".git")).unwrap();
     // From the root and from a subdirectory alike, the profile is found, so
     // `custom` is a traced harness: "not installed", never "unsupported".
     for dir in [root.as_path(), root.join("src").as_path()] {
