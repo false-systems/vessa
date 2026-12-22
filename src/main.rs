@@ -455,23 +455,23 @@ fn inputs(cli: &Cli) -> Result<(Vec<PathBuf>, Vec<String>)> {
 /// The harnesses vessa resolves against: built-in, then the global `toimija`
 /// harnesses, then the repository's `.toimija/harnesses/`.
 fn harnesses() -> Result<harness::Harnesses> {
-    harness::Harnesses::load(repo_root().as_deref()).map_err(anyhow::Error::msg)
+    harness::Harnesses::load(repo_root()?.as_deref()).map_err(anyhow::Error::msg)
 }
 
-/// The repository root `.toimija/harnesses/` is found under: the nearest
-/// ancestor directory (including the current one) that holds a
-/// `.toimija/harnesses/`, walked up without a git call — `vessa line` reads
-/// no git, and this path serves every command. None when the walk reaches the
-/// filesystem root without finding one.
-fn repo_root() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    let mut dir = cwd.as_path();
-    loop {
-        if dir.join(".toimija/harnesses").is_dir() {
-            return Some(dir.to_path_buf());
+/// Stop at the nearest checkout, even one without profiles. A linked worktree
+/// has a .git file instead of a directory. `vessa line` runs no git commands.
+fn repo_root() -> Result<Option<PathBuf>> {
+    let cwd = std::env::current_dir().context("cannot locate the current directory")?;
+    for dir in cwd.ancestors() {
+        let git = dir.join(".git");
+        if git
+            .try_exists()
+            .with_context(|| format!("cannot inspect {}", git.display()))?
+        {
+            return Ok(Some(dir.to_path_buf()));
         }
-        dir = dir.parent()?;
     }
+    Ok(None)
 }
 
 fn supported(agent: &str) -> Result<()> {

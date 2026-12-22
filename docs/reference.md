@@ -36,6 +36,9 @@ More harnesses join by a profile: a `~/.config/toimija/harnesses/*.yaml`
 (global) or a repository's `.toimija/harnesses/*.yaml` names a harness's
 transcript format and where its sessions live, and vessa reads those too. A
 format vessa ships no importer for is untraced, never guessed.
+Use the program name without a path. Vessa looks for repository profiles
+at the nearest checkout root, including linked worktrees. It does not
+inherit profiles from a surrounding checkout.
 
 A default folder that does not exist means that agent is not installed. That
 is not a gap. With `--agent`, a missing folder for the agent asked for is a

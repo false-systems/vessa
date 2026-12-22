@@ -303,10 +303,16 @@ fn a_repository_profile_is_found_from_a_subdirectory() {
         Command::new(env!("CARGO_BIN_EXE_vessa"))
             .current_dir(dir)
             .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
             .args(["sessions", "--agent", "custom", "--json"])
             .output()
             .unwrap()
     };
+    // A profile directory alone does not make this a checkout.
+    let outside = run(&root);
+    assert_eq!(outside.status.code(), Some(1), "{outside:?}");
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("unsupported agent custom"));
+    std::fs::create_dir(root.join(".git")).unwrap();
     // From the root and from a subdirectory alike, the profile is found, so
     // `custom` is a traced harness: "not installed", never "unsupported".
     for dir in [root.as_path(), root.join("src").as_path()] {
@@ -322,6 +328,19 @@ fn a_repository_profile_is_found_from_a_subdirectory() {
             "{dir:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    // Neither a nested clone nor a linked worktree inherits the outer profile.
+    for nested in ["clone", "worktree"] {
+        let dir = root.join(nested);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        if nested == "clone" {
+            std::fs::create_dir(dir.join(".git")).unwrap();
+        } else {
+            std::fs::write(dir.join(".git"), "gitdir: ../.git/worktrees/nested\n").unwrap();
+        }
+        let out = run(&dir.join("src"));
+        assert_eq!(out.status.code(), Some(1), "{nested}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported agent custom"));
     }
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&home).unwrap();
