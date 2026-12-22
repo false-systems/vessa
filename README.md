@@ -69,6 +69,7 @@ proof that a check passed. [How to select a run](docs/reference.md#link-a-check-
 | Local session IDs and their relationships | `vessa sessions --headers` |
 | Activity, checks, open work and gaps | `vessa digest` |
 | Only the last saved snapshot, without collecting | `vessa digest --no-collect` |
+| [Local Leon dashboard](docs/reference.md#the-cockpit) for this checkout | `vessa cockpit --output leon.html` |
 
 ## With a team
 

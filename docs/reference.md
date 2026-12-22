@@ -14,6 +14,7 @@ A report on stdout can still carry warnings. A partial report is not complete.
 | `hook install` | Set up commit pointers and local trace events. Refuses to replace another hook. |
 | `line` | Today's session activity at shell startup. |
 | `collect`, `digest` | Gather or read recent work and missing evidence. |
+| `cockpit` | Write a private, offline HTML snapshot of the local workflow. |
 | `share`, `team` | Append or read session metadata via dedicated Git refs. |
 
 Use `vessa COMMAND --help` for options. A full listing reports source warnings
@@ -165,6 +166,36 @@ To show it as a terminal opens, add to `~/.zshrc`:
 ```sh
 command -v vessa >/dev/null && vessa line
 ```
+
+## The cockpit
+
+```sh
+vessa cockpit --output leon.html
+vessa cockpit . ../another-checkout --output next.html
+```
+
+Open the new file in a browser. Expand a row for details or filter activity
+by tool. There are no scripts, external assets, server or automatic updates.
+Run again with a fresh filename to refresh. Without `--output` HTML goes to
+stdout. The global input, session, agent and JSON options do not apply.
+
+The first worktree named per Git clone (default: here) sets the current
+branch. Vessa asks `toimija sessions --json` for sessions and overlap
+notices, and `sykli status --json` for current and ahead branches against
+the last fetched base. It does not fetch. Failures, review and approval
+requests appear above branch details. Pending proposals come from
+`ohjaa review --list --json` **across the machine**, not just these clones.
+Nothing is reviewed, approved or run on your behalf.
+
+Activity is a separate history of retained Leon events, not a count of
+all work. Each clone's Git common directory and Ohjaa's configuration
+directory keep up to 200 events each. Only recorded, unambiguous links
+connect commits to checks; a linked run is not proof of the commit.
+An acceptance event describes the past, not the current proposal queue.
+Missing commands, incomplete reports, unreadable events or broken links
+leave visible warnings and exit 4. The page may contain local names, IDs
+and diagnostic paths. Keep it private. Vessa reads no conversations,
+starts no collection and includes no proposal bodies or agent arguments.
 
 ## The digest
 

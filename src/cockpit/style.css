@@ -1,0 +1,78 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: dark;
+  --bg: #0c1118; --panel: #121b26; --line: #273443; --muted: #a4b3c5;
+  --blue: #96caff; --gold: #f3c27b; --text: #eef4fa; --hover: #1b2939;
+  --mono: "SFMono-Regular", Menlo, Consolas, monospace;
+}
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 "Avenir Next", "Segoe UI", sans-serif; overflow-wrap: anywhere }
+main, nav { width: min(94%, 1180px); margin: auto }
+header { border-bottom: 1px solid var(--line) }
+nav, strong, .top, h2, summary { display: flex; align-items: center; gap: 12px }
+nav { min-height: 72px; gap: clamp(8px, 2vw, 28px); font-size: 14px }
+strong { font-size: 23px; letter-spacing: -.05em; margin-right: 3% }
+strong i { width: 21px; height: 24px; border: solid var(--blue); border-width: 0 0 6px 6px; transform: skew(-12deg) }
+strong i::before { content: ""; display: block; width: 6px; height: 12px; background: #81debf; margin-left: 4px }
+nav span, time, em, small, p, footer, a, .muted { color: var(--muted) }
+nav span, b { margin-left: auto }
+a { padding: 12px 0; text-decoration: none }
+a:hover { color: var(--blue); text-decoration: underline }
+.top, h2 { justify-content: space-between }
+.top { margin: 38px 0 26px; flex-wrap: wrap }
+small, b, time, code, h3 { font: 13px/1.5 var(--mono) }
+small { font-size: 11px; text-transform: uppercase; letter-spacing: .12em }
+.top small, code, .blue { color: var(--blue) }
+h1 { margin: 5px 0 0; font-size: clamp(28px, 4vw, 42px); line-height: 1.15; letter-spacing: -.045em; font-weight: 600 }
+h2 { margin: 0; padding: 19px 22px; font-size: 19px; letter-spacing: -.02em }
+h3 { margin: 0; padding: 8px 22px; color: var(--blue); background: #101721; border-top: 1px solid var(--line) }
+.columns { display: grid; grid-template-columns: minmax(0, 1.13fr) minmax(0, 1fr); gap: 22px; align-items: start }
+section, .warning { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; margin-bottom: 22px; overflow: hidden }
+.warning { border-color: #675237; color: var(--gold); background: #221f1c }
+ul { padding: 0 30px 0 42px; max-height: 260px; overflow: auto; color: var(--text); font-size: 14px }
+li { margin-bottom: 7px }
+section details { border-top: 1px solid var(--line) }
+summary { padding: 13px 22px; cursor: pointer; min-height: 50px; list-style: none; font-weight: 500 }
+summary::-webkit-details-marker { display: none }
+summary::after { content: ""; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; width: 6px; height: 6px; transform: rotate(-45deg); flex: none }
+details[open] summary::after { transform: rotate(45deg) }
+summary:hover, section details[open] { background: var(--hover) }
+summary span { flex: 1 }
+summary small { margin-left: 6px }
+summary i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none }
+em { display: block; font-size: 13px; font-style: normal; font-weight: 400; margin-top: 3px }
+p, footer { padding: 0 22px 18px; font-size: 14px; margin: 0 }
+#work > p { padding-top: 12px }
+.red { color: #ff9a97 }
+.gold { color: var(--gold) }
+.mint { color: #81debf }
+.lilac { color: #c8a9ff }
+.rows { max-height: 345px; overflow: auto }
+.feed { max-height: 76vh; overflow: auto; margin-top: 14px }
+.feed details { color: var(--text) }
+.feed time { font-size: 14px; color: var(--text); min-width: 70px }
+.feed time em { font-size: 11px }
+fieldset { margin: 0; border: none; min-width: 0; padding: 0 }
+fieldset input, legend { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+label { display: inline-block; cursor: pointer; color: var(--muted); border-radius: 8px; font-size: 14px; line-height: 44px; padding: 0 11px }
+label:first-of-type { margin-left: 12px }
+label:hover { background: var(--hover) }
+input:checked + label { background: #243f5b; color: #c5e1ff }
+:focus-visible, input:focus-visible + label { outline: 2px solid var(--blue); outline-offset: -2px }
+#toimija:checked ~ .feed details:not(.lilac),
+#ohjaa:checked ~ .feed details:not(.gold),
+#vessa:checked ~ .feed details:not(.mint),
+#sykli:checked ~ .feed details:not(.blue) { display: none }
+footer { text-align: center; padding-bottom: 40px }
+@media (max-width: 850px) {
+  .columns { display: block }
+  nav span { display: none }
+  nav { justify-content: space-between }
+  .top { margin: 24px 0 18px }
+}
+@media (max-width: 520px) {
+  strong { margin: 0; font-size: 20px; gap: 7px }
+  summary, h2, h3, p { padding-inline: 14px }
+  summary { gap: 9px }
+  label { padding: 0 7px; font-size: 13px }
+  label:first-of-type { margin-left: 5px }
+}

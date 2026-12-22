@@ -10,6 +10,7 @@
 //! The emission is local-only — a file under the git dir, no server, no
 //! network, no new route out. The protocol is vendored at v0.2.1.
 
+pub(crate) mod activity;
 mod protocol;
 mod sdlc;
 pub(crate) mod store;

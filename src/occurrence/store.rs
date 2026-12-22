@@ -33,6 +33,23 @@ pub(super) fn read(common: &Path) -> (Vec<Occurrence>, bool) {
         Ok(dir) => dir,
         Err(e) => return (Vec::new(), e.kind() != io::ErrorKind::NotFound),
     };
+    read_records(&dir, Occurrence::valid)
+}
+
+// Ohjaa's machine-wide history is never admitted to a clone or pruned by us.
+pub(super) fn knowledge(home: &Path) -> (Vec<Occurrence>, bool) {
+    let dir = home.join("occurrences");
+    for path in [home, &dir] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (vec![], false),
+            _ => return (vec![], true),
+        }
+    }
+    read_records(&dir, |e| e.source == "ohjaa" && e.valid_envelope())
+}
+
+fn read_records(dir: &Path, valid: fn(&Occurrence) -> bool) -> (Vec<Occurrence>, bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return (Vec::new(), true);
     };
@@ -56,7 +73,7 @@ pub(super) fn read(common: &Path) -> (Vec<Occurrence>, bool) {
                 return None;
             }
             let event: Occurrence = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-            (event.valid() && path.file_stem()?.to_str()? == event.id).then_some(event)
+            (valid(&event) && path.file_stem()?.to_str()? == event.id).then_some(event)
         })();
         match record {
             Some(event) => records.push(event),

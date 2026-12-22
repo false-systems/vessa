@@ -1,3 +1,4 @@
+mod cockpit;
 mod digest;
 mod harness;
 mod hook;
@@ -41,6 +42,19 @@ struct Cli {
 
 #[derive(Subcommand, Clone)]
 enum Cmd {
+    /// Write a local HTML snapshot of sessions, checks, decisions and Leon events.
+    #[command(
+        override_usage = "vessa cockpit [--output FILE] [REPO]...",
+        after_help = "HTML only. Global transcript selectors and --json do not apply. Exit 4: partial coverage."
+    )]
+    Cockpit {
+        /// Git worktrees to inspect (default: current directory).
+        #[arg(value_name = "REPO")]
+        repos: Vec<PathBuf>,
+        /// Create a new file instead of writing HTML to stdout.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
     /// List native sessions and source coverage.
     Sessions {
         /// Each session's header alone (identity, lineage, start, folder,
@@ -192,6 +206,13 @@ enum HookCmd {
 }
 
 fn run(cli: Cli) -> Result<i32> {
+    if let Cmd::Cockpit { repos, output } = cli.command {
+        if cli.json || !cli.input.is_empty() || cli.agent.is_some() || cli.session.is_some() {
+            usage(clap::Error::raw(clap::error::ErrorKind::ArgumentConflict,
+                "cockpit takes repository paths and --output, not --json, --input, --session or --agent\n"));
+        }
+        return cockpit::run(repos, output);
+    }
     if let Cmd::Line { always } = cli.command {
         // A line reads the agents' own folders unless told otherwise, and
         // never fails a terminal: its errors are said, and it exits 0.
