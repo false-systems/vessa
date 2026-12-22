@@ -21,8 +21,11 @@ pub(crate) fn knowledge(home: &Path) -> (Vec<Event>, bool) {
 
 fn activity((records, mut partial): (Vec<Occurrence>, bool), place: &str) -> (Vec<Event>, bool) {
     let mut events = Vec::new();
+    // Missing files can mask a duplicate run. Only a complete store read
+    // can establish uniqueness, independently of any one trace's validity.
+    let evidence = if partial { &[][..] } else { &records[..] };
     for record in &records {
-        match summarize(record, &records, place, &mut partial) {
+        match summarize(record, evidence, place, &mut partial) {
             Some(event) => events.push(event),
             None => partial = true,
         }

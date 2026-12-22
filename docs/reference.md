@@ -170,11 +170,12 @@ command -v vessa >/dev/null && vessa line
 ## The cockpit
 
 ```sh
-vessa cockpit --output leon.html
-vessa cockpit . ../another-checkout --output next.html
+vessa cockpit --output "$HOME/leon.html"
+vessa cockpit . ../another-checkout --output "$HOME/next.html"
 ```
 
-Open the new file in a browser. Expand a row for details or filter activity
+Keep the file outside version control. Open it in a browser.
+Expand a row for details or filter activity
 by tool. There are no scripts, external assets, server or automatic updates.
 Run again with a fresh filename to refresh. Without `--output` HTML goes to
 stdout. The global input, session, agent and JSON options do not apply.
@@ -190,7 +191,8 @@ Nothing is reviewed, approved or run on your behalf.
 Activity is a separate history of retained Leon events, not a count of
 all work. Each clone's Git common directory and Ohjaa's configuration
 directory keep up to 200 events each. Only recorded, unambiguous links
-connect commits to checks; a linked run is not proof of the commit.
+connect commits to checks. A partial store read withholds these links
+without hiding the commits. A linked run is not proof of the commit.
 An acceptance event describes the past, not the current proposal queue.
 Missing commands, incomplete reports, unreadable events or broken links
 leave visible warnings and exit 4. The page may contain local names, IDs

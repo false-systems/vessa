@@ -128,6 +128,11 @@ fn history_separates_stores_and_never_guesses_a_trace() {
     let page = snapshot();
     assert!(page.contains("Knowledge accepted") && page.contains("original"));
     assert!(!page.contains("secret-body") && !page.contains("wrong-store"));
+    // An unreadable record could conceal a second check of this run.
+    assert!(page.contains("Session one · Check link unavailable"));
+    assert!(!page.contains("Session one · failed · Run"));
+    fs::rename(events.join("accepted-1.json"), dir.join("rejected.json")).unwrap();
+    let page = snapshot();
     assert_eq!(page.matches("Session one · failed · Run").count(), 1);
     assert!(!page.contains("Checks failed"));
     check["id"] = "d".repeat(64).into();
