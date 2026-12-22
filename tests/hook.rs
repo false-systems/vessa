@@ -1431,6 +1431,7 @@ fn a_check_without_a_digest_run_is_left_unlinked_and_said() {
         let out = world
             .command(env!("CARGO_BIN_EXE_vessa"), &widget)
             .env("TOIMIJA_SESSION", key)
+            .env("TOIMIJA_WORK_ID", "wid.not-an-id")
             .env("TOIMIJA_WORK_STARTED_ID", format!("work-{key}"))
             .env("TOIMIJA_REPO_ROOT", &widget)
             .env_remove("VESSA_CHECK_RUN")
