@@ -36,7 +36,7 @@ enum EnrichmentState {
 #[serde(deny_unknown_fields)]
 pub struct Occurrence<D = serde_json::Value> {
     pub id: String,
-    timestamp: String,
+    pub(super) timestamp: String,
     pub source: String,
     #[serde(rename = "type")]
     pub occurrence_type: String,
@@ -81,11 +81,14 @@ impl Occurrence {
 
 impl<D> Occurrence<D> {
     pub fn valid(&self) -> bool {
+        self.source != "ohjaa" && self.valid_envelope()
+    }
+
+    pub(super) fn valid_envelope(&self) -> bool {
         !self.id.trim().is_empty()
             && rfc3339(&self.timestamp).is_some()
             && self.schema_id == format!("sdlc.{}", self.occurrence_type)
             && self.schema_version == "1"
-            && self.source != "ohjaa"
             && super::sdlc::recognizes(&self.source, &self.occurrence_type)
     }
 }
