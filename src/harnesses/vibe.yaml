@@ -1,0 +1,19 @@
+# Built-in harness.v1 profile. Shape: false-brain agent-tooling/contracts/harness.v1.md.
+# Vessa reads the trace facet only; other facets are other tools' data.
+schema: harness.v1
+name: vibe
+display: Mistral Vibe
+launch:
+  # `vibe [OPTIONS] [INITIAL_PROMPT]`: the initial prompt is the final
+  # positional argument of an interactive session (Mistral Vibe 3.2.7).
+  prompt: positional
+  # A nested launch is headless: `vibe -p` sends the prompt, prints the
+  # response and exits.
+  headless:
+    - -p
+trace:
+  # No importer ships for `vibe-journal` yet: vibe is declared, and
+  # untraced, never guessed. When an importer of this name ships, tracing
+  # begins from this declaration alone.
+  formats:
+    - vibe-journal
