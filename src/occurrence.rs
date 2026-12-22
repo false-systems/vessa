@@ -72,6 +72,20 @@ fn digest_id(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn valid_work_id(id: &str) -> bool {
+    id.strip_prefix("wid.").is_some_and(|s| {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+pub(crate) fn work_id() -> Option<String> {
+    std::env::var("TOIMIJA_WORK_ID")
+        .ok()
+        .filter(|id| valid_work_id(id))
+}
+
 fn operation_id(key: &str) -> bool {
     key.split_once('-').is_some_and(|(time, pid)| {
         [time, pid]

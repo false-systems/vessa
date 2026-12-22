@@ -36,6 +36,10 @@ impl World {
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for name in [
+            "TOIMIJA_WORK_ID",
+            "TOIMIJA_SESSION",
+            "TOIMIJA_WORK_STARTED_ID",
+            "TOIMIJA_REPO_ROOT",
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
@@ -488,7 +492,12 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
         ],
     );
     let head = world.git(&widget, &["rev-parse", "HEAD"]);
-    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("TOIMIJA_WORK_ID", "wid.0123456789abcdef0123456789abcdef")
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let path = widget
         .join(".git/false/occurrences")
@@ -504,7 +513,7 @@ fn a_traced_commit_emits_a_session_traced_occurrence() {
     assert!(occurrence["causation_id"].is_null(), "{occurrence}");
     assert_eq!(
         occurrence["correlation_keys"],
-        serde_json::json!(["in-repo"])
+        serde_json::json!(["in-repo", "wid.0123456789abcdef0123456789abcdef"])
     );
     assert_eq!(occurrence["data"]["agent"], "claude");
     assert_eq!(occurrence["data"]["session"], "in-repo");

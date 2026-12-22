@@ -188,6 +188,11 @@ requests appear above branch details. Pending proposals come from
 `ohjaa review --list --json` **across the machine**, not just these clones.
 Nothing is reviewed, approved or run on your behalf.
 
+The post-commit hook appends a valid `TOIMIJA_WORK_ID` (`wid.` plus 32
+lowercase hex digits) to the local trace's correlation keys, including
+workspace launches. This labels the commit, not the authorship of every
+session. It never selects a check, goes in a trailer or changes a share.
+
 Activity is a separate history of retained Leon events, not a count of
 all work. Each clone's Git common directory and Ohjaa's configuration
 directory keep up to 200 events each. Only recorded, unambiguous links
