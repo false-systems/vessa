@@ -336,6 +336,7 @@ pub fn post_commit() -> Result<i32> {
             }
         );
     }
+    let work = crate::occurrence::work_id();
     for (agent, session) in sessions {
         if Instant::now() >= deadline {
             eprintln!("vessa: post-commit timed out; some occurrences were not written");
@@ -347,6 +348,10 @@ pub fn post_commit() -> Result<i32> {
                 link.attach(&mut event);
             } else if expected {
                 event.data["link_missing"] = true.into();
+            }
+            // Shared work is context for this commit, never a check selection.
+            if let Some(id) = &work {
+                event.correlation_keys.push(id.clone());
             }
             crate::occurrence::store::save(&common, &event)
         }) {
