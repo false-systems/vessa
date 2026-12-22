@@ -1,19 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" fill="none" role="img" aria-labelledby="t d">
-<title id="t">vessa</title>
-<desc id="d">A ledger of six ruled lines with readings of different lengths. One reading is highlighted and the last one is dashed, meaning it could not be read in full.</desc>
-<rect width="1200" height="360" fill="#f1ebdc"/>
-<g stroke="#171715" stroke-width="2">
-<path d="M40 40H56M48 32V48M1144 320H1160M1152 312V328"/>
-<path d="M64 286H560" stroke="#b9b3a5"/>
-<path d="M700 70H1120M700 110H1120M700 150H1120M700 190H1120M700 230H1120M700 270H1120" stroke="#b9b3a5"/>
-<path d="M700 70H1010" stroke-width="10"/>
-<path d="M700 110H880" stroke-width="10"/>
-<path d="M700 150H1090" stroke-width="10" stroke="#c75b36"/>
-<path d="M700 190H790" stroke-width="10"/>
-<path d="M700 230H940" stroke-width="10" stroke="#66766d"/>
-<path d="M700 270H760" stroke-width="10" stroke-dasharray="6 8"/>
-</g>
-<text x="64" y="188" font-family="Geist, 'Helvetica Neue', Arial, sans-serif" font-size="132" font-weight="600" letter-spacing="-7" fill="#171715">vessa</text>
-<text x="66" y="254" font-family="'Geist Mono', ui-monospace, Menlo, monospace" font-size="24" fill="#57594f">SESSION TRACES AND TEAM ACTIVITY.</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 260" role="img" aria-labelledby="title desc" fill="none">
+  <title id="title">vessa · From commit to session</title>
+  <desc id="desc">One highlighted Git commit points to two sessions. The sessions remain on your machine.</desc>
+  <rect width="960" height="260" fill="#f1ebdc"/>
+  <path d="M44 65H436M462 20V240M508 30h18m-9-9v18M911 130h18m-9-9v18" stroke="#b9b3a5" stroke-width="1.5"/>
+  <g fill="#171715" font-family="Geist, Helvetica Neue, Arial, sans-serif">
+    <text x="44" y="46" font-family="Geist Mono, Menlo, monospace" font-size="18" letter-spacing="2">FALSE SYSTEMS</text>
+    <text x="38" y="161" font-size="114" font-weight="700" letter-spacing="-6">vessa</text>
+    <text x="44" y="225" font-size="26" letter-spacing="-.5">From commit to session</text>
+  </g>
+  <g stroke="#171715" stroke-width="3.5">
+    <path d="M560 30V230M560 130H702C758 130 736 66 787 66H907M702 130C758 130 736 194 787 194H907"/>
+    <circle cx="560" cy="55" r="12" fill="#f1ebdc"/>
+    <circle cx="560" cy="205" r="12" fill="#f1ebdc"/>
+    <circle cx="560" cy="130" r="43" fill="#c75b36" stroke="none"/>
+    <circle cx="560" cy="130" r="24"/>
+    <path d="M793 31H916V101H793ZM793 159H916V229H793Z" fill="#171715"/>
+  </g>
+  <path d="M816 46V86M830 46V86M844 46V86M858 46V86M872 46V86M886 46V86M816 174V214M830 174V214M844 174V214M858 174V214" stroke="#d4aa4e" stroke-width="7"/>
+  <circle cx="695" cy="130" r="11" fill="#171715"/>
+  <circle cx="695" cy="130" r="31" stroke="#66766d" stroke-width="2" stroke-dasharray="4 5"/>
 </svg>
