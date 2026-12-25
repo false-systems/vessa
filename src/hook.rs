@@ -8,7 +8,14 @@
 //! session id, how many messages people typed in it since, and when it was
 //! active. Only pointers go into a commit, never words, paths or names: the
 //! words stay on this machine, where `vessa messages --commit` lists them.
-//! The second emits one `session.traced` occurrence per trailer the commit
+//!
+//! A commit made inside a toimija session (`TOIMIJA_SESSION`) is that
+//! operation's work, not the active window's: when the operation's marker
+//! names an agent vessa does not trace, no pointer is added for the active
+//! sessions rather than a false one, and when the marker cannot be resolved
+//! the window is not guessed at. An operation whose agent vessa does trace
+//! keeps the window rule, and an environment that names no valid operation
+//! changes nothing. The second emits one `session.traced` occurrence per trailer the commit
 //! carries, once the commit exists.
 //!
 //! The hooks never stop or hold up a commit: on any error, or past
@@ -475,6 +482,79 @@ fn scissors(line: &str) -> bool {
     line.starts_with('#') && line.trim_start_matches('#').trim() == SCISSORS
 }
 
+/// The agent a named toimija operation's marker records as committing.
+/// `TOIMIJA_SESSION` holds the operation id (`<unix-secs>-<pid>`, the shape
+/// that can never name a path, so it is safe to put in one), and the marker
+/// is toimija's record of the session: `.toimija/sessions/<id>/session.json`
+/// under the launch repository (`TOIMIJA_REPO_ROOT`) or, for a session
+/// launched outside any repository, the state dir (`TOIMIJA_STATE_DIR`).
+/// None when no root is named, the marker cannot be read or parsed, it names
+/// a different id, or it records no agent.
+fn committing_operation(id: &str) -> Option<String> {
+    let root = ["TOIMIJA_REPO_ROOT", "TOIMIJA_STATE_DIR"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|path| !path.as_os_str().is_empty())?;
+    let path = root
+        .join(".toimija")
+        .join("sessions")
+        .join(id)
+        .join("session.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let marker: SessionMarker = serde_json::from_str(&raw).ok()?;
+    if marker.id != id {
+        return None;
+    }
+    let program = crate::harness::basename(marker.agent.first()?);
+    if program.is_empty() {
+        return None;
+    }
+    Some(program.to_owned())
+}
+
+/// The parts of toimija's session marker this hook reads. Unknown fields are
+/// ignored, so a marker from any toimija version parses.
+#[derive(serde::Deserialize)]
+struct SessionMarker {
+    id: String,
+    #[serde(default)]
+    agent: Vec<String>,
+}
+
+/// Whether vessa traces the program: its profile, built-in or discovered,
+/// declares a trace facet naming a format vessa ships an importer for. A
+/// profile set that cannot be loaded reads as untraced, the direction that
+/// adds no false pointer.
+fn traced(program: &str) -> bool {
+    crate::harness::Harnesses::load(None).is_ok_and(|harnesses| harnesses.traced(program))
+}
+
+/// Why the active-session window must not attribute this commit, when it
+/// must not. A commit made inside a named toimija operation is that
+/// operation's work: when the operation's agent is one vessa does not
+/// trace, no traced session made the commit and the window would name
+/// sessions that did not (a vibe commit was pointed at a concurrently
+/// active claude session); when the operation cannot be resolved, the
+/// window would be a guess. An operation whose agent vessa traces keeps the
+/// window rule, and an environment that names no valid operation — or none
+/// at all — changes nothing.
+fn withheld_window_note() -> Option<String> {
+    let id = std::env::var("TOIMIJA_SESSION").ok()?;
+    if !crate::occurrence::operation_id(&id) {
+        return None;
+    }
+    match committing_operation(&id) {
+        Some(agent) if traced(&agent) => None,
+        Some(agent) => Some(format!(
+            "no Agent-Session pointers added for the active sessions: the commit was made inside toimija session {id} by {agent}, which vessa does not trace; the active sessions did not necessarily make it"
+        )),
+        None => Some(format!(
+            "no Agent-Session pointers added for the active sessions: the environment names toimija session {id} but its marker cannot be resolved; window attribution would be a guess"
+        )),
+    }
+}
+
 /// The pointers a commit's message `file` lacks.
 fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     let message = std::fs::read(file)
@@ -552,6 +632,18 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
                 }
             }
         }
+    }
+    // The window must not attribute a commit made inside a named operation
+    // whose agent vessa does not trace, or cannot be resolved. The squashed
+    // commits' own pointers are history and stay; only the window's are
+    // withheld, and reading the window's sources is skipped entirely.
+    if let Some(note) = withheld_window_note() {
+        if let Some((message, added)) = with_trailers(&message, &values) {
+            found.message = Some(message);
+            found.added = added;
+        }
+        found.notes.push(note);
+        return Ok(found);
     }
     let mut here = Here::clone()?;
     let sources = import::written_since(paths, since);

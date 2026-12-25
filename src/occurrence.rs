@@ -86,7 +86,7 @@ pub(crate) fn work_id() -> Option<String> {
         .filter(|id| valid_work_id(id))
 }
 
-fn operation_id(key: &str) -> bool {
+pub(crate) fn operation_id(key: &str) -> bool {
     key.split_once('-').is_some_and(|(time, pid)| {
         [time, pid]
             .iter()

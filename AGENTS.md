@@ -15,7 +15,11 @@ The commit hook (`vessa hook prepare-commit-msg`) writes pointers only: one
 `Agent-Session` trailer per session of the clone, placed by `share`'s rule,
 active since the commit's parent, holding the agent, the agent's own
 session id, how many messages people typed then (by `messages`' rules) and
-when, to the minute. Never message text, a path, a user or machine name. It
+when, to the minute. A commit made inside a named toimija session
+(`TOIMIJA_SESSION`) whose marker names an agent vessa does not trace gets no
+trailer for the active sessions rather than a false one; an unresolvable
+marker withholds them too, and an operation whose agent vessa traces keeps
+the rule. Never message text, a path, a user or machine name. It
 never stops a commit: on any error it adds nothing, says so on stderr and
 exits 0. `messages --commit` lists the words, on this machine only.
 

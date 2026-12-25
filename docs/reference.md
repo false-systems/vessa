@@ -699,6 +699,20 @@ how many on stderr.
 
 ### Which sessions
 
+A commit made inside a toimija session is that operation's work, not the
+window's. When `TOIMIJA_SESSION` names a valid operation id
+(`<unix-secs>-<pid>`, a shape that can never name a path), the hook reads
+the operation's marker — `.toimija/sessions/<id>/session.json` under the
+launch repository `TOIMIJA_REPO_ROOT` names, or the state dir
+`TOIMIJA_STATE_DIR` names for a session launched outside any repository —
+and asks which agent is committing. When that agent is one vessa does not
+trace, no traced session made the commit, so no trailer is added for the
+active sessions rather than a false one, and stderr says why; a marker that
+cannot be resolved withholds the window too, a guess not being a pointer. An
+operation whose agent vessa does trace keeps the rule below, and an
+environment that names no valid operation changes nothing. A squash's own
+trailers are history and stay either way.
+
 A session belongs to the clone by the rule `share` uses (see [Which
 sessions are shared](#which-sessions-are-shared)): a folder it or a subagent
 recorded is inside one of the clone's worktrees, or a structured tool call
