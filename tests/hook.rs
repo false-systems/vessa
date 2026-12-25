@@ -40,6 +40,7 @@ impl World {
             "TOIMIJA_SESSION",
             "TOIMIJA_WORK_STARTED_ID",
             "TOIMIJA_REPO_ROOT",
+            "TOIMIJA_STATE_DIR",
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
@@ -115,6 +116,19 @@ impl World {
         message: &str,
         source: &[&str],
     ) -> (String, Output) {
+        self.prepare_env(dir, folder, message, source, &[])
+    }
+
+    /// `prepare` with environment pairs set for the run, as a commit made
+    /// inside a named toimija operation has them.
+    fn prepare_env(
+        &self,
+        dir: &Path,
+        folder: &Path,
+        message: &str,
+        source: &[&str],
+        env: &[(&str, &str)],
+    ) -> (String, Output) {
         let file = self.root.join("COMMIT_EDITMSG");
         std::fs::write(&file, message).unwrap();
         let mut args = vec![
@@ -125,8 +139,25 @@ impl World {
             text(&file),
         ];
         args.extend(source);
-        let out = self.vessa(dir, &args);
+        let mut command = self.command(env!("CARGO_BIN_EXE_vessa"), dir);
+        command.args(&args);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let out = command.output().unwrap();
         (std::fs::read_to_string(&file).unwrap(), out)
+    }
+
+    /// A toimija session marker under `state`, as toimija writes it:
+    /// `.toimija/sessions/<id>/session.json`, recording the agent's argv.
+    fn marker(&self, state: &Path, id: &str, argv: &[&str]) {
+        let dir = state.join(".toimija/sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("session.json"),
+            json!({"id": id, "agent": argv}).to_string(),
+        )
+        .unwrap();
     }
 }
 
@@ -414,6 +445,231 @@ fn a_commit_points_to_each_session_of_this_clone_active_since_its_parent() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(again, message);
     assert!(!stderr(&out).contains("points to"), "{}", stderr(&out));
+}
+
+#[test]
+fn an_untraced_committer_adds_no_pointer_when_the_operation_is_named() {
+    let world = World::new("untraced-committer");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // Non-vacuous: with no operation named, the window names the foreign
+    // session, which is the attribution this test then prevents.
+    let (message, out) = world.prepare(&widget, &folder, "Fix the widget.\n", &["message"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+
+    // The commit is made inside a toimija operation whose agent vessa does
+    // not trace: no pointer, rather than the foreign session's. The marker
+    // records a full argv, matched by the program's basename.
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["/usr/local/bin/vibe", "--resume"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(message, "Fix the widget.\n");
+    assert!(
+        stderr(&out).contains("toimija session 100-42 by vibe, which vessa does not trace"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_traced_committer_keeps_the_window_pointers() {
+    let world = World::new("traced-committer");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // A commit inside an operation whose agent vessa traces, as one launched
+    // by `toimija run` is, keeps the window rule: this changes nothing for
+    // the sessions vessa reads.
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["claude"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+}
+
+#[test]
+fn an_unresolvable_operation_adds_no_pointer_rather_than_a_guess() {
+    let world = World::new("unresolvable-operation");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // The environment names an operation, but no marker of it exists: the
+    // window would be a guess, so no pointer is added.
+    let state = world.root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(message, "Fix the widget.\n");
+    assert!(
+        stderr(&out).contains("toimija session 100-42 but its marker cannot be resolved"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn an_invalid_operation_id_changes_nothing() {
+    let world = World::new("invalid-operation");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // The id shape `<unix-secs>-<pid>` can never name a path; an env value
+    // of another shape is not an operation, and the window rule is unchanged.
+    let state = world.root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-../etc"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+}
+
+#[test]
+fn a_repository_profile_that_adds_tracing_keeps_the_window_pointers() {
+    let world = World::new("repo-profile-adds-tracing");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // A repository profile in .toimija/harnesses declares an agent vessa has
+    // no built-in for, tracing a format vessa ships an importer for: the
+    // operation's agent is traced here, so the window rule is kept.
+    let harnesses = widget.join(".toimija/harnesses");
+    std::fs::create_dir_all(&harnesses).unwrap();
+    std::fs::write(
+        harnesses.join("mytool.yaml"),
+        "schema: harness.v1\nname: mytool\ntrace:\n  formats:\n    - claude-jsonl\n",
+    )
+    .unwrap();
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["mytool"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+}
+
+#[test]
+fn a_repository_profile_that_removes_tracing_withholds_the_window() {
+    let world = World::new("repo-profile-removes-tracing");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // The repository overrides the built-in claude profile by name,
+    // declaring a format vessa ships no importer for: claude is untraced
+    // here, so the window is withheld rather than falsely attributed.
+    let harnesses = widget.join(".toimija/harnesses");
+    std::fs::create_dir_all(&harnesses).unwrap();
+    std::fs::write(
+        harnesses.join("claude.yaml"),
+        "schema: harness.v1\nname: claude\ntrace:\n  formats:\n    - no-such-format\n",
+    )
+    .unwrap();
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["claude"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(message, "Fix the widget.\n");
+    assert!(
+        stderr(&out).contains("toimija session 100-42 by claude, which vessa does not trace"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -1139,6 +1395,26 @@ fn a_squash_carries_the_pointers_of_the_commits_it_squashes() {
             format!("Agent-Session: {pointed}").as_str(),
             "Agent-Session: claude now (1 message, 2026-10-01 10:40 UTC)"
         ]
+    );
+    // With the window withheld — the commit is made inside an operation
+    // whose agent vessa does not trace — the squashed commits' own pointers
+    // are history and stay; only the window's are withheld.
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["vibe"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Squash the side branch.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        [format!("Agent-Session: {pointed}").as_str()]
     );
 }
 
