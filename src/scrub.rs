@@ -3,10 +3,10 @@
 //! What people paste to agents, and what tools print back, includes
 //! credentials, and Vessa is the one reader of agent conversations: what it
 //! prints is what every agent that reads them through it sees. So a token
-//! that looks like a secret becomes `[redacted]` before it is printed. The
-//! original is never printed, logged or kept; only how many were redacted,
-//! by rule, is said. `vessa messages --raw` alone prints the words as
-//! written.
+//! that looks like a secret becomes `[redacted]` before it is printed as
+//! terminal text. Data-only JSON records preserve their evidence for machine
+//! consumers and are not terminal-safe text; `vessa messages --raw` is the
+//! explicit raw text mode.
 //!
 //! The rules: known key prefixes, JWTs, PEM private key blocks, an id and
 //! a secret joined by a dot, a long token mixing capitals, lower case and
@@ -119,6 +119,28 @@ impl Redactions {
     }
 }
 
+/// Scrub a whole untrusted string, then make it visible and safe for one
+/// terminal rendering. No character is silently filtered out or joined to its
+/// neighbor; [`crate::render::escape`] preserves the distinction between the
+/// original bytes and their visible escapes.
+pub fn for_terminal(text: &str) -> String {
+    let mut found = Redactions::default();
+    crate::render::escape(&found.text(text))
+}
+
+/// A cwd's final component for terminal display. Secret redaction judges the
+/// whole path before the cut, so cutting cannot expose a fragment of a secret.
+/// The cut uses the redacted data's own path semantics; escaping afterwards
+/// cannot mistake an escape's backslash for a Windows path separator and drop
+/// the rest. The retained component is visibly escaped, never filtered.
+pub fn file_name_for_terminal(text: &str) -> String {
+    let scrubbed = Redactions::default().text(text);
+    match std::path::Path::new(&scrubbed).file_name() {
+        Some(name) => crate::render::escape(&name.to_string_lossy()),
+        None => crate::render::escape(&scrubbed),
+    }
+}
+
 /// The end of a text, as a message carries the reply it follows.
 #[derive(Debug, Default)]
 pub struct Tail {
@@ -184,8 +206,8 @@ pub fn report(report: &mut Report) -> Redactions {
 /// `text` with each secret-looking token replaced by `[redacted]`, and
 /// where each marker stands in what is returned, with its rule. The rules
 /// judge the text as a terminal shows it: without the control and
-/// bidirectional formatting characters [`crate::render::for_terminal`]
-/// drops, line breaks aside. So a key split by one is judged whole, and
+/// bidirectional formatting characters [`crate::render::shown`] does not
+/// allow, line breaks aside. So a key split by one is judged whole, and
 /// what hides inside it is replaced with it.
 fn marked(text: &str) -> (String, Vec<(usize, &'static str)>) {
     let hidden = |c: char| c != '\n' && !crate::render::shown(c);

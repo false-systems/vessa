@@ -251,7 +251,8 @@ fn of_the_day(
             .cloned()
             .collect()
     };
-    let day = crate::import::read_for_day(paths, began);
+    let mut day = crate::import::read_for_day(paths, began);
+    crate::quarantine_unsafe_sessions(&mut day.report);
     let sessions = pick(&day.report.sessions);
     // Headers alone tell an older transcript's sessions, at little cost.
     let resumed = || {
@@ -265,7 +266,8 @@ fn of_the_day(
             .any(|s| ours.contains(&(s.agent.as_str(), s.id.as_str())))
     };
     if !sessions.is_empty() && !day.older.is_empty() && resumed() {
-        let report = crate::import::read(paths)?;
+        let mut report = crate::import::read(paths)?;
+        crate::quarantine_unsafe_sessions(&mut report);
         return Ok((pick(&report.sessions), report.warnings));
     }
     Ok((sessions, day.report.warnings))

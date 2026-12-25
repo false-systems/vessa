@@ -324,10 +324,30 @@ fn slow_git(seconds: f64) -> PathBuf {
 }
 
 /// Wait until no collect holds the lock in `state`, so a test does not
-/// remove a folder a collect still writes in.
+/// remove a folder a collect still writes in. Under D-18 the rendezvous file
+/// may remain after its owner exits, so presence is not ownership: probe the
+/// native lock on an open descriptor instead.
+#[cfg(unix)]
 fn until_no_collect(state: &std::path::Path) {
+    let path = state.join("vessa/collect.lock");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
-    while state.join("vessa/collect.lock").exists() && std::time::Instant::now() < deadline {
+    loop {
+        match std::fs::File::options().read(true).write(true).open(&path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => return,
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(error)) => {
+                    panic!("cannot probe {}: {error}", path.display())
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("cannot open {}: {error}", path.display()),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a collect still holds {}",
+            path.display()
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
@@ -379,9 +399,10 @@ fn the_json_says_a_collect_is_still_running_and_how_old_the_snapshot_is() {
     }
 }
 
-/// A collect the digest started that ends without a snapshot (here a lock
-/// left by a collect that died minutes ago) is not one still running: the
+/// A collect the digest started that ends without a snapshot (here a live
+/// OS-lock holder makes the refresh end busy) is not one still running: the
 /// digest stops waiting, says so, and its JSON says nothing is pending.
+#[cfg(unix)]
 #[test]
 fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
     let state = temp("state");
@@ -390,7 +411,16 @@ fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
     std::fs::create_dir_all(&given).unwrap();
     transcript(&given, "fresh", 0, 10, 10);
     an_hour_old_snapshot(&state);
-    std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
+    // Hold the native lock, rather than merely creating an unlocked file:
+    // under D-18 the latter is a dead holder and is recoverable immediately.
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("vessa/collect.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
     let started = std::time::Instant::now();
     let out = vessa(&["digest", "--json"], &state, given.to_str().unwrap());
     // A refresh that failed is a gap, whatever the old snapshot holds.
@@ -416,6 +446,7 @@ fn a_collect_that_ended_without_a_snapshot_is_not_pending() {
     );
     assert!(said.contains("not all read: no fresh snapshot"), "{said}");
     assert!(!said.contains("goes on in the background"), "{said}");
+    drop(held);
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -514,16 +545,28 @@ fn nothing_collected_yet_is_said_and_nothing_is_invented() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
-fn one_collect_at_a_time_and_a_dead_lock_is_taken_over() {
+fn one_collect_at_a_time_and_a_dead_holders_lock_is_recovered() {
     let state = temp("state");
     let given = temp("given");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&given).unwrap();
     transcript(&given, "fresh", 0, 10, 10);
     std::fs::create_dir_all(state.join("vessa")).unwrap();
-    // A lock held now: said, and no snapshot is written over it.
-    std::fs::write(state.join("vessa/collect.lock"), b"").unwrap();
+    let stale = state.join("vessa/collect.lock");
+    // A real descriptor holds the OS lock now.  Age its mtime deliberately:
+    // D-18 forbids using that age to take a live holder's lock over.
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&stale)
+        .unwrap();
+    held.try_lock().unwrap();
+    held.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60))
+        .unwrap();
     let out = vessa(&["collect"], &state, given.to_str().unwrap());
     assert_eq!(out.status.code(), Some(75));
     assert!(
@@ -534,22 +577,21 @@ fn one_collect_at_a_time_and_a_dead_lock_is_taken_over() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!state.join("vessa/collected.json").exists());
-    // A lock whose holder died hours ago is taken over: the collect runs.
-    let stale = state.join("vessa/collect.lock");
-    let old = chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0).unwrap();
-    std::fs::write(&stale, b"").unwrap();
-    let stamp = old.format("%Y%m%d%H%M.%S").to_string();
-    std::process::Command::new("touch")
-        .arg("-t")
-        .arg(&stamp)
-        .arg(&stale)
-        .status()
-        .unwrap();
+    // Closing the descriptor is the same lock-release event as process
+    // death. The remaining unlocked file is recovered, not trusted as a
+    // live owner. It may remain as a rendezvous: ownership is the OS lock,
+    // and no owner unlinks a path that a successor may have replaced.
+    drop(held);
     let out = vessa(&["collect"], &state, given.to_str().unwrap());
     assert_eq!(out.status.code(), Some(0));
     assert!(state.join("vessa/collected.json").exists());
-    // And the lock is gone: the collect released it.
-    assert!(!stale.exists());
+    let recovered = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&stale)
+        .unwrap();
+    recovered.try_lock().unwrap();
+    drop(recovered);
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
 }
@@ -2955,4 +2997,689 @@ fn fewer_listed_than_counted_is_said() {
     for dir in [state, given, repo, bin] {
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// WP-00 finding V2, ratified D-16 behavior.
+///
+/// A path the command line controls must not reach the terminal raw. Three
+/// vectors retain the original attack: an ESC-and-newline path, a newline
+/// alone (no controls, so only the forged-line check can catch it), and a
+/// newline followed by an indented marker, which a plain `starts_with` line
+/// check would miss. The exit code stays 4: a missing input is still a gap,
+/// said on either stream, never silenced or guessed away. A safe rendering
+/// may keep marker text inline inside the one original warning line, but
+/// never as its own line, indented or not.
+#[test]
+fn a_missing_input_path_cannot_inject_terminal_controls_or_warning_lines() {
+    // Every violation found, across all three vectors, so one run shows them
+    // all.
+    let mut violations: Vec<String> = Vec::new();
+    for (name, evil, visible) in [
+        (
+            "esc-and-newline",
+            format!(
+                "{}\u{1b}[31mRED\u{1b}[0m\nFORGED-LINE-MARKER forged warning",
+                temp("v2-missing-esc").display()
+            ),
+            "\\u{1b}[31mRED\\u{1b}[0m\\nFORGED-LINE-MARKER forged warning",
+        ),
+        (
+            "newline-only",
+            format!(
+                "{}\nFORGED-LINE-MARKER forged warning",
+                temp("v2-missing-plain").display()
+            ),
+            "\\nFORGED-LINE-MARKER forged warning",
+        ),
+        (
+            "indented-continuation",
+            format!(
+                "{}\n   FORGED-LINE-MARKER forged warning",
+                temp("v2-missing-indented").display()
+            ),
+            "\\n   FORGED-LINE-MARKER forged warning",
+        ),
+    ] {
+        let state = temp("v2-state");
+        std::fs::create_dir_all(&state).unwrap();
+        let out = vessa(&["collect"], &state, &evil);
+        let out_text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err_text = String::from_utf8_lossy(&out.stderr).into_owned();
+        // A missing input is still a gap: exit 4, and said on some stream.
+        if out.status.code() != Some(4) {
+            violations.push(format!("{name}: exit {:?}, want 4", out.status.code()));
+        }
+        let combined = format!("{out_text}{err_text}");
+        if !combined.contains("No such file or directory") {
+            violations.push(format!(
+                "{name}: the unreadable input must still be said, never silenced: {err_text:?}"
+            ));
+        }
+        if !combined.contains(visible) {
+            violations.push(format!(
+                "{name}: the diagnostic was not visibly preserved: {combined:?}"
+            ));
+        }
+        for (stream, text) in [("stdout", &out_text), ("stderr", &err_text)] {
+            // No raw terminal controls: newlines only as line terminators.
+            if text.chars().any(|c| c.is_control() && c != '\n') {
+                violations.push(format!(
+                    "{name}: raw control character on {stream}: {text:?}"
+                ));
+            }
+            // No attacker-created warning line: the marker must not open any
+            // line, even after leading whitespace. Inline inside the one
+            // original warning line is a safe rendering and allowed.
+            if text
+                .lines()
+                .any(|line| line.trim_start().starts_with("FORGED-LINE-MARKER"))
+            {
+                violations.push(format!(
+                    "{name}: the path forged a warning line on {stream}: {text:?}"
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(state);
+    }
+    assert!(
+        violations.is_empty(),
+        "V2: input path reached the terminal raw:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// The hostile cwd and warning vectors stay intact. Terminal text visibly
+/// escapes them and redacts the synthetic key on both streams. Digest JSON is
+/// instead a data-only machine contract: parsing it returns the exact original
+/// evidence, and its raw stdout is explicitly not terminal-safe text.
+#[test]
+fn digest_text_escapes_hostile_cwd_and_warnings_while_json_preserves_data() {
+    let state = temp("v2-json-state");
+    let given = temp("v2-json-given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let key = ["gh", "p_", "Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5"].concat();
+    let cwd = format!("/work/safe\u{202e}\n   FORGED-CWD {key}");
+    let warning = format!("source\u{1b}[31m\n\tFORGED-WARNING {key}");
+    let at = now().to_rfc3339();
+    let snapshot = serde_json::json!({
+        "schema": "vessa-collected.v3",
+        "at": at,
+        "sessions": [{
+            "agent": "claude", "id": "safe", "started_at": at, "last_at": at,
+            "subagents": 0, "cwd": cwd, "limitations": 0,
+        }],
+        "unplaced": 0,
+        "warnings": [warning],
+    });
+    let path = state.join("vessa/collected.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    for json in [false, true] {
+        let mut args = vec!["digest", "--no-collect", "--since", "24h"];
+        if json {
+            args.push("--json");
+        }
+        let out = vessa(&args, &state, given.to_str().unwrap());
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let mut terminal_streams = vec![("stderr", &stderr)];
+        if !json {
+            terminal_streams.push(("stdout", &stdout));
+        }
+        for (stream, text) in terminal_streams {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{202e}' | '\u{2066}')),
+                "raw terminal character on {stream}: {text:?}"
+            );
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("FORGED-")),
+                "attacker-created line on {stream}: {text:?}"
+            );
+            assert!(
+                !text.contains(&key),
+                "secret-looking cwd on {stream}: {text:?}"
+            );
+        }
+        if json {
+            let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(record["sessions"][0]["cwd"].as_str().unwrap(), cwd);
+            assert_eq!(record["warnings"][0].as_str().unwrap(), warning);
+            assert!(stdout.contains(&key), "raw JSON data was rewritten");
+        } else {
+            assert!(stdout.contains("not all read:"), "{stdout:?}");
+            assert!(stdout.contains("1 source warning"), "{stdout:?}");
+            assert!(stdout.contains("[redacted]"), "{stdout:?}");
+            assert!(stdout.contains("\\u{202e}"), "{stdout:?}");
+            assert!(stdout.contains("\\n   FORGED-CWD"), "{stdout:?}");
+        }
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// Legitimate evidence is data first. Digest JSON round-trips exact ids, cwd
+/// and warnings for its declared Toimija consumer; terminal text instead uses
+/// visible, reversible escapes and preserves ordinary Unicode. No real
+/// transcript, credential, Git, GitHub or sykli program is involved.
+#[test]
+fn legitimate_multiline_tab_and_unicode_survive_text_and_json_projections() {
+    let state = temp("fidelity-state");
+    let given = temp("fidelity-given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let at = now().to_rfc3339();
+    let ordinary = "a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
+    let parent = "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e";
+    let agent = "9f86d081884c7d659a2feaa0c55ad015";
+    let compound = format!("{parent}/{agent}");
+    let cwd = "/work/legit\nmultiline\tcwd-δ🙂";
+    let warning = "legit warning\nnext\tδ🙂";
+    let session = |id: &str, cwd: &str| {
+        serde_json::json!({
+            "agent": "claude", "id": id, "started_at": at, "last_at": at,
+            "subagents": 0, "cwd": cwd, "limitations": 0,
+        })
+    };
+    let snapshot = serde_json::json!({
+        "schema": "vessa-collected.v3",
+        "at": at,
+        "sessions": [session(ordinary, cwd), session(&compound, "/work/unicode-δ🙂")],
+        "unplaced": 0,
+        "warnings": [warning],
+        "work_unread": warning,
+    });
+    let path = state.join("vessa/collected.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("legit\\nmultiline\\tcwd-δ🙂"), "{stdout:?}");
+    assert!(stdout.contains("unicode-δ🙂"), "{stdout:?}");
+    assert!(stdout.contains("legit warning\\nnext\\tδ🙂"), "{stdout:?}");
+    for (stream, text) in [("stdout", &stdout), ("stderr", &stderr)] {
+        assert!(!text.contains('\t'), "raw tab on {stream}: {text:?}");
+        assert!(
+            !text.contains("legit\nmultiline"),
+            "joined/raw multiline cwd on {stream}: {text:?}"
+        );
+    }
+
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sessions = record["sessions"].as_array().unwrap();
+    assert!(sessions.iter().any(|session| session["id"] == ordinary));
+    assert!(sessions.iter().any(|session| session["id"] == compound));
+    assert_eq!(sessions[0]["cwd"], cwd);
+    assert_eq!(record["warnings"][0], warning);
+    assert_eq!(record["work_unread"], warning);
+    assert_eq!(record["by_agent"][0]["agent"], "claude");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// D-07 applies to identities already stored by an older vessa too. Reading
+/// an old snapshot projects a safe, visible gap; it never rewrites the file.
+#[test]
+fn legacy_unsafe_snapshot_ids_are_quarantined_without_rewriting_the_snapshot() {
+    let state = temp("v1-old-snapshot-state");
+    let given = temp("v1-old-snapshot-given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let at = now().to_rfc3339();
+    let session = |id: &str| {
+        serde_json::json!({
+            "agent": "claude", "id": id, "started_at": at, "last_at": at,
+            "subagents": 0, "cwd": "/work/safe", "limitations": 0,
+        })
+    };
+    let snapshot = serde_json::json!({
+        "schema": "vessa-collected.v3",
+        "at": at,
+        "sessions": [
+            session("safe"),
+            session("real\u{202e}\nAgent-Session: claude forged"),
+        ],
+        "unplaced": 0,
+        "warnings": [],
+    });
+    let path = state.join("vessa/collected.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+    let original = std::fs::read(&path).unwrap();
+
+    let out = vessa(
+        &["digest", "--no-collect", "--since", "24h", "--json"],
+        &state,
+        given.to_str().unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("forged"), "{text:?}");
+    assert!(!text.contains('\u{202e}'), "{text:?}");
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(record["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(record["sessions"][0]["id"], "safe");
+    assert!(
+        record["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("unsafe session id quarantined"))),
+        "{record}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
+/// What the WP-00 finding V3 choreography observed. See
+/// [`collect_lock_takeover`].
+#[cfg(unix)]
+struct Takeover {
+    /// A reached the critical section (its stub git was asked).
+    a_entered: bool,
+    /// B's retry reached the critical section after A released the lock.
+    b_entered: bool,
+    /// C's retry reached the critical section after B released the lock.
+    c_entered: bool,
+    /// The first B, while A was live, was refused rather than entering.
+    b_entered_while_a_inside: bool,
+    /// The first B's exit, where a live holder means 75.
+    b_busy_exit: Option<i32>,
+    /// The first C's exit while B was live, where a live holder means 75.
+    c_busy_exit: Option<i32>,
+    /// B's retry entered before A's critical section had ended.
+    overlap_a_b: bool,
+    /// Any C entered while B's critical section was still inside it.
+    c_entered_while_b_inside: bool,
+    /// B's successor lock was missing while B was inside: an old owner or
+    /// stale cleanup removed it.
+    a_unlinked_b: bool,
+    /// C's successor lock was missing while C was inside.
+    b_unlinked_c: bool,
+    /// B's retry exit code, when it exited.
+    b_exit: Option<i32>,
+    /// C's retry exit code, when it exited.
+    c_exit: Option<i32>,
+}
+
+/// Every collect spawned by [`collect_lock_takeover`], with its marker
+/// folder. On drop — normal end, early return, or panic — each stub git is
+/// released first, every child is given a bounded wait to exit on its own,
+/// and whatever still runs is killed and reaped; the folder is removed.
+/// No panic can orphan a collect, and no stub git outlives its release.
+#[cfg(unix)]
+struct Collects {
+    root: PathBuf,
+    children: Vec<std::process::Child>,
+}
+
+#[cfg(unix)]
+impl Drop for Collects {
+    fn drop(&mut self) {
+        // Release every stub git first: a collect waiting on its stub can
+        // then finish on its own, and a released stub exits within one sleep
+        // interval even if its collect is killed afterwards.
+        for who in ["a", "b", "b-retry", "c", "c-retry"] {
+            let _ = std::fs::write(self.root.join(format!("go-{who}")), b"");
+        }
+        // Bounded wait for natural exits; only then kill and reap.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let running = self
+                .children
+                .iter_mut()
+                .any(|child| !matches!(child.try_wait(), Ok(Some(_))));
+            if !running || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Wait until `marker` exists or `child` exits, whichever comes first,
+/// bounded: whether the marker was seen.
+#[cfg(unix)]
+fn wait_marker(marker: &std::path::Path, child: &mut std::process::Child) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if marker.exists() {
+            return true;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Wait for `child` to exit, bounded; its code, or none if it had to be
+/// killed.
+#[cfg(unix)]
+fn wait_exit(child: &mut std::process::Child) -> Option<i32> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.code();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Wait for either a critical-section marker or a bounded child exit.  This
+/// lets a busy attempt fail quickly while still detecting an illegal entry
+/// without waiting for the longer marker timeout.
+#[cfg(unix)]
+fn wait_outcome(marker: &std::path::Path, child: &mut std::process::Child) -> (bool, Option<i32>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if marker.exists() {
+            return (true, None);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return (false, status.code());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return (false, None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// WP-00 finding V3's scenario, deterministic and bounded under D-18: A
+/// holds the OS-backed collect lock inside the critical section and its
+/// mtime is aged. B's first attempt must get busy rather than overlap; after
+/// A exits, B's retry recovers the dead holder. C's first attempt must get
+/// busy while B is live, and C's retry recovers after B exits. The old
+/// adversarial mtime and successor-cleanup vectors remain, but an illegal
+/// live-takeover is now a failed precondition, never a required setup.
+///
+/// Each collect is a real `vessa collect` process whose whole PATH is a stub
+/// `git` that marks its entry into the critical section, waits for a
+/// release file, and marks its leave — so "inside" is observed through the
+/// stub, never through a real wait. The stub also stops waiting when this
+/// test harness dies (its numeric PID is embedded in the script, see
+/// below), and never waits past a bounded number of intervals, so it cannot
+/// outlive the harness. Every wait is bounded, and the [`Collects`] guard
+/// releases and reaps every child on any exit path.
+#[cfg(unix)]
+fn collect_lock_takeover(name: &str) -> Takeover {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = temp(name);
+    let mut collects = Collects {
+        root: root.clone(),
+        children: Vec::new(),
+    };
+    let state = root.join("state");
+    let given = root.join("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    // One session whose folder exists: each collect asks git of it, once.
+    session_in(&given, "s", &given);
+    let lock = state.join("vessa/collect.lock");
+    let marker = |kind: &str, who: &str| root.join(format!("{kind}-{who}"));
+
+    // A git stub per collect, on a PATH of its own: it marks its entry into
+    // the critical section, waits for its release file (bounded, and only
+    // while this test harness lives), marks its leave, and answers that the
+    // folder is in no repository. Absolute paths only: the stub's folder is
+    // the whole PATH.
+    //
+    // The wait loop's liveness check is `kill -0 <pid>` with the harness's
+    // numeric PID embedded as a literal, not `$PPID`: `$PPID` is a bash/ksh
+    // extension that POSIX sh such as dash may leave unset, and an unset
+    // `$PPID` would make the loop never run, collapsing the scenario into a
+    // vacuous pass or a wrong-precondition failure. `kill -0 <pid>` is
+    // POSIX. The harness's PID rather than the collect's: the [`Collects`]
+    // guard already writes every release file before reaping a collect, so
+    // collect death is covered by the release files; the death nothing else
+    // covers is the harness's own, and then no stub may keep waiting. If
+    // the PID were ever recycled within the wait window, the iteration
+    // bound still ends the wait.
+    let harness = std::process::id();
+    // The test runner selects the stub's actual interpreter, rather than
+    // merely setting an environment variable while a fixed `#!/bin/sh`
+    // shebang continues to choose the shell. The default is POSIX sh.
+    let shell = std::env::var("VESSA_TEST_LOCK_SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    assert!(
+        shell.starts_with('/') && !shell.contains(['\n', '\r']),
+        "invalid test shell {shell:?}"
+    );
+    let stub = |who: &str| -> PathBuf {
+        let bin = root.join(format!("bin-{who}"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "#!{shell}\necho x > '{}'\nn=0\nwhile [ ! -f '{}' ] && [ $n -lt 6000 ] && kill -0 {} 2>/dev/null; do /bin/sleep 0.02; n=$((n+1)); done\necho x > '{}'\necho 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128\n",
+            marker("entered", who).display(),
+            marker("go", who).display(),
+            harness,
+            marker("left", who).display()
+        );
+        let git = bin.join("git");
+        std::fs::write(&git, script).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    };
+    // `vessa collect` as a person's shell runs it, with only the stub on
+    // PATH, spawning rather than waiting; the child joins the guard.
+    let spawn = |who: &str, collects: &mut Collects| -> usize {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vessa"));
+        command
+            .args(["collect", "--input"])
+            .arg(&given)
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", stub(who))
+            .env_remove("HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for marker in [
+            "TOIMIJA_SESSION",
+            "TOIMIJA_RUN",
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CODEX_CI",
+            "CODEX_SANDBOX",
+            "CODEX_SANDBOX_NETWORK_DISABLED",
+            "CODEX_MANAGED_BY_NPM",
+            "PI_SESSION_ID",
+            "PI_CODING_AGENT",
+            "OPENCODE",
+            "OPENCODE_SESSION_ID",
+            "AI_AGENT",
+        ] {
+            command.env_remove(marker);
+        }
+        collects.children.push(command.spawn().unwrap());
+        collects.children.len() - 1
+    };
+
+    // A takes the lock and blocks inside the critical section.
+    let a = spawn("a", &mut collects);
+    let a_entered = wait_marker(&marker("entered", "a"), &mut collects.children[a]);
+    // Preserve the old adversarial mtime vector: eleven minutes old.  It
+    // must not make a live A's lock available to B.
+    if lock.exists() {
+        let file = std::fs::File::options().write(true).open(&lock).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+    }
+
+    // B's first attempt is while A is still inside.  It must be busy (75),
+    // never an A/B overlap.  If a broken implementation enters, release it
+    // so the guard and the rest of the scenario remain bounded.
+    let b = spawn("b", &mut collects);
+    let (b_early, b_busy_exit) = wait_outcome(&marker("entered", "b"), &mut collects.children[b]);
+    let b_entered_while_a_inside = b_early && !marker("left", "a").exists();
+    if b_early {
+        std::fs::write(marker("go", "b"), b"").unwrap();
+        let _ = wait_exit(&mut collects.children[b]);
+    }
+
+    // A exits.  Only now may B's retry acquire the released OS lock.
+    std::fs::write(marker("go", "a"), b"").unwrap();
+    let _a_exit = wait_exit(&mut collects.children[a]);
+    let b_retry = spawn("b-retry", &mut collects);
+    let b_entered = wait_marker(
+        &marker("entered", "b-retry"),
+        &mut collects.children[b_retry],
+    );
+    let overlap_a_b = b_entered && !marker("left", "a").exists();
+    // The successor's path must still name a lock while B is inside.
+    let a_unlinked_b = b_entered && !lock.exists();
+
+    // C's first attempt is while B is inside: busy, never an overlap.
+    let c = spawn("c", &mut collects);
+    let (c_early, c_busy_exit) = wait_outcome(&marker("entered", "c"), &mut collects.children[c]);
+    let mut c_entered_while_b_inside = c_early && !marker("left", "b-retry").exists();
+    if c_early {
+        std::fs::write(marker("go", "c"), b"").unwrap();
+        let _ = wait_exit(&mut collects.children[c]);
+    }
+
+    // B exits; C's retry is the dead-holder recovery case.  No collector
+    // may be inside at the same time as its predecessor.
+    std::fs::write(marker("go", "b-retry"), b"").unwrap();
+    let b_exit = wait_exit(&mut collects.children[b_retry]);
+    let c_retry = spawn("c-retry", &mut collects);
+    let c_entered = wait_marker(
+        &marker("entered", "c-retry"),
+        &mut collects.children[c_retry],
+    );
+    c_entered_while_b_inside |= c_entered && !marker("left", "b-retry").exists();
+    let b_unlinked_c = c_entered && !lock.exists();
+    std::fs::write(marker("go", "c-retry"), b"").unwrap();
+    let c_exit = wait_exit(&mut collects.children[c_retry]);
+
+    Takeover {
+        a_entered,
+        b_entered,
+        c_entered,
+        b_entered_while_a_inside,
+        b_busy_exit,
+        c_busy_exit,
+        overlap_a_b,
+        c_entered_while_b_inside,
+        a_unlinked_b,
+        b_unlinked_c,
+        b_exit,
+        c_exit,
+    }
+}
+
+/// WP-00 finding V3, desired D-18 behavior: an old owner must not unlink a
+/// successor's lock.  The aged-mtime vector is retained, but B and C enter
+/// only after their predecessor has exited; a missing successor path while
+/// that successor is inside is a failure, not a required overlap.
+#[cfg(unix)]
+#[test]
+fn an_old_owner_must_not_unlink_a_successors_collect_lock() {
+    let seen = collect_lock_takeover("v3-unlink");
+    assert!(
+        seen.a_entered && seen.b_entered && seen.c_entered,
+        "V3 scenario: A, B's recovery retry and C's recovery retry must all enter; \
+         a_entered={} b_entered={} c_entered={}",
+        seen.a_entered,
+        seen.b_entered,
+        seen.c_entered
+    );
+    assert_eq!(seen.b_busy_exit, Some(75), "live A must refuse B");
+    assert_eq!(seen.c_busy_exit, Some(75), "live B must refuse C");
+    assert!(
+        !seen.a_unlinked_b && !seen.b_unlinked_c,
+        "V3: an old owner unlinked its successor's lock: \
+         a_unlinked_b={} b_unlinked_c={}",
+        seen.a_unlinked_b,
+        seen.b_unlinked_c
+    );
+    assert_eq!(
+        seen.b_exit,
+        Some(0),
+        "B's recovery collect: {:?}",
+        seen.b_exit
+    );
+    assert_eq!(
+        seen.c_exit,
+        Some(0),
+        "C's recovery collect: {:?}",
+        seen.c_exit
+    );
+}
+
+/// WP-00 finding V3, desired D-18 behavior: a new collect must not enter
+/// while the lock's holder is still inside.  The first B and C attempts are
+/// the adversarial live-holder vectors; their retries prove dead-holder
+/// recovery and make any A/B or B/C overlap visible.
+#[cfg(unix)]
+#[test]
+fn a_new_collect_must_not_enter_while_the_lock_holder_is_still_inside() {
+    let seen = collect_lock_takeover("v3-overlap");
+    assert!(
+        seen.a_entered && seen.b_entered && seen.c_entered,
+        "V3 scenario: recovery retries must enter after their predecessors exit; \
+         a_entered={} b_entered={} c_entered={}",
+        seen.a_entered,
+        seen.b_entered,
+        seen.c_entered
+    );
+    assert_eq!(seen.b_busy_exit, Some(75), "live A must refuse B");
+    assert_eq!(seen.c_busy_exit, Some(75), "live B must refuse C");
+    assert!(
+        !seen.b_entered_while_a_inside && !seen.overlap_a_b,
+        "V3: B overlapped A: early={} overlap={}",
+        seen.b_entered_while_a_inside,
+        seen.overlap_a_b
+    );
+    assert!(
+        !seen.c_entered_while_b_inside,
+        "V3: C entered the critical section while B, the lock's holder, was still inside it (C exit {:?})",
+        seen.c_exit
+    );
 }

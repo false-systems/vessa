@@ -147,8 +147,15 @@ fn text_for_a_terminal_carries_no_bidi_or_control_characters() {
     let path = transcript("bidi.jsonl", &[row]);
     let out = cli(&["messages", "--input", path.to_str().unwrap()]);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains(" · /demo/widget[2J · "), "{text:?}");
-    assert!(text.contains("\n  Fix the parser now.\n"), "{text:?}");
+    // The characters are visibly escaped, not silently stripped or joined.
+    assert!(
+        text.contains(" · /demo/\\u{2066}widget\\u{1b}[2J · "),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("\n  Fix the \\u{202e}parser\\u{202c} now.\n"),
+        "{text:?}"
+    );
     for c in bidi.iter().chain(&['\u{202C}', '\u{1b}']) {
         assert!(!text.contains(*c), "{c:?} in {text:?}");
     }
@@ -182,6 +189,54 @@ fn text_for_a_terminal_carries_no_bidi_or_control_characters() {
             assert!(!stderr.contains(*c), "{command}: {c:?} in {stderr:?}");
         }
     }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Main text output visibly escapes metadata without dropping legitimate
+/// multiline/tab/Unicode data. Message bodies keep their context-appropriate
+/// line structure, and both JSON contracts round-trip the exact evidence.
+#[test]
+fn legitimate_multiline_tab_and_unicode_cwd_and_message_text_are_not_lossy() {
+    let cwd = "/work/legit\nmultiline\tcwd-δ🙂";
+    let words = "first line\nsecond\tδ🙂";
+    let mut row = claude_user("fidelity", 0, words.into());
+    row["cwd"] = cwd.into();
+    let path = transcript("legitimate-fidelity.jsonl", &[row]);
+    let input = path.to_str().unwrap();
+
+    for command in ["sessions", "messages"] {
+        let out = cli(&[command, "--input", input]);
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("/work/legit\\nmultiline\\tcwd-δ🙂"),
+            "{command}: {stdout:?}"
+        );
+        assert!(!stdout.contains('\t'), "{command}: {stdout:?}");
+        if command == "messages" {
+            assert!(
+                stdout.contains("  first line\n  second\\tδ🙂\n"),
+                "{stdout:?}"
+            );
+        }
+    }
+
+    let out = cli(&["sessions", "--json", "--input", input]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["sessions"][0]["cwd"], cwd);
+    let (listed, code) = messages(&["--input", input]);
+    assert_eq!(code, Some(0), "{listed}");
+    assert_eq!(listed["messages"][0]["cwd"], cwd);
+    assert_eq!(texts(&listed), [words]);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -2943,4 +2998,110 @@ fn an_error_vessa_prints_carries_no_secret() {
         stderr.contains(&format!("native session {key} not found")),
         "{stderr}"
     );
+}
+
+/// WP-00 finding V1 companion pin, for the ratified D-07 id grammar: legitimate
+/// session ids — an ordinary one, and a Claude Code subagent's compound
+/// `<session>/<agentId>` that vessa itself writes — must keep flowing
+/// through the listings as they are, unredacted and unrejected, so a future
+/// grammar does not refuse them. Synthetic fixtures only; both id shapes
+/// are ones vessa currently accepts and writes.
+#[test]
+fn legitimate_ordinary_and_compound_session_ids_are_listed_as_they_are() {
+    let dir = temp("v1-legitimate-ids");
+    std::fs::create_dir_all(&dir).unwrap();
+    // An ordinary session id, UUID-shaped as Claude Code writes them.
+    let ordinary = "a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
+    // A Claude Code subagent: its session's id and its own agentId; vessa
+    // names the subagent `<session>/<agentId>`.
+    let session = "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e";
+    let agent = "9f86d081884c7d659a2feaa0c55ad015";
+    let compound = format!("{session}/{agent}");
+    let reply = |uuid: &str, sid: &str, extra: Value| {
+        let mut row = serde_json::json!({"type":"assistant","uuid":uuid,"requestId":format!("req-{uuid}"),
+            "sessionId":sid,"cwd":"/demo/widget","timestamp":"2026-09-30T09:00:30Z",
+            "message":{"id":format!("msg-{uuid}"),"role":"assistant","model":"demo-model",
+                "content":[{"type":"text","text":"Done."}],
+                "usage":{"input_tokens":1,"output_tokens":1}}});
+        if let Value::Object(extra) = extra {
+            row.as_object_mut().unwrap().extend(extra);
+        }
+        row
+    };
+    write_lines(
+        &dir.join("ordinary.jsonl"),
+        &[
+            serde_json::json!({"type":"user","uuid":"u1","sessionId":ordinary,"cwd":"/demo/widget",
+                "entrypoint":"cli","isSidechain":false,"timestamp":"2026-09-30T09:00:00Z",
+                "message":{"role":"user","content":"Run the checks."}}),
+            reply("a1", ordinary, Value::Null),
+        ],
+    );
+    let subagents = dir.join(session).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    write_lines(
+        &subagents.join(format!("agent-{agent}.jsonl")),
+        &[
+            serde_json::json!({"type":"user","uuid":"u2","sessionId":session,"agentId":agent,
+                "isSidechain":true,"isMeta":true,"cwd":"/demo/widget","entrypoint":"cli",
+                "timestamp":"2026-09-30T09:01:00Z","origin":{"kind":"human"},
+                "message":{"role":"user","content":"Count the tests."}}),
+            reply(
+                "a2",
+                session,
+                serde_json::json!({"agentId":agent,"isSidechain":true}),
+            ),
+        ],
+    );
+    write_lines(
+        &dir.join(format!("{session}.jsonl")),
+        &[
+            serde_json::json!({"type":"user","uuid":"u3","sessionId":session,"cwd":"/demo/widget",
+                "entrypoint":"cli","isSidechain":false,"timestamp":"2026-09-30T09:02:00Z",
+                "message":{"role":"user","content":"Delegate it."}}),
+            reply("a3", session, Value::Null),
+        ],
+    );
+    // The sessions listing holds both ids as they are.
+    let out = cli(&["sessions", "--input", dir.to_str().unwrap(), "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&ordinary), "{ids:?}");
+    assert!(ids.contains(&compound.as_str()), "{ids:?}");
+    assert!(listed["warnings"].as_array().unwrap().is_empty());
+    // What a person typed carries the same ids, the subagent's compound
+    // with its session as parent.
+    let (v, code) = messages(&["--input", dir.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{v}");
+    let by_text = |text: &str| {
+        v["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["text"] == text)
+            .unwrap_or_else(|| panic!("no message {text:?} in {v}"))
+    };
+    assert_eq!(by_text("Run the checks.")["session"], ordinary);
+    assert_eq!(by_text("Delegate it.")["session"], session);
+    let sent = by_text("Count the tests.");
+    assert_eq!(sent["session"], compound.as_str());
+    assert_eq!(sent["parent"], session);
+    // Nothing secret-looking in these ids was scrubbed out of the listings.
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&cli(&["messages", "--input", dir.to_str().unwrap()]).stdout)
+    );
+    assert!(!printed.contains("[redacted]"), "{printed}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

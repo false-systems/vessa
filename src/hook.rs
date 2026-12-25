@@ -290,19 +290,21 @@ pub fn post_commit() -> Result<i32> {
         Ok(String::from_utf8(out.stdout)?)
     };
     // Read the ID and trailers from the same commit, in one Git invocation.
-    // Keep the key so even a trailer with an empty value is visible.
-    let format = format!("--format=%H%n%(trailers:key={KEY},unfold,key_value_separator=%x3a)");
+    // Keep the key so even a trailer with an empty value is visible. Do not
+    // ask Git to unfold continuations: two untrusted fragments must never be
+    // flattened into one valid-looking identity.
+    let format = format!("--format=%H%n%(trailers:key={KEY},key_value_separator=%x3a)");
     let message = git(&["show", "-s", &format, "HEAD", "--"])?;
-    let mut lines = message.lines();
-    let head = lines.next().context("git named no commit")?;
-    let mut sessions = lines
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            let session = line
-                .split_once(':')
-                .and_then(|(_, value)| session_of(value));
+    let (head, raw) = message
+        .split_once('\n')
+        .context("git named no commit and trailer output")?;
+    let values = trailer_values(raw);
+    let mut sessions = values
+        .iter()
+        .filter_map(|value| {
+            let session = session_of(value);
             if session.is_none() {
-                eprintln!("vessa: skipping malformed {KEY} trailer");
+                eprintln!("vessa: skipping invalid or malformed {KEY} trailer");
             }
             session
         })
@@ -391,7 +393,7 @@ fn replace(file: &Path, text: &str) -> std::io::Result<()> {
 /// What the hook says on stderr of what it read, as every command says it:
 /// scrubbed of secret-looking tokens, and safe for a terminal.
 fn shown(text: &str) -> String {
-    crate::render::for_terminal(&crate::scrub::Redactions::default().text(text))
+    crate::scrub::for_terminal(text)
 }
 
 /// A session the hook points to: the one a trailer names.
@@ -403,6 +405,8 @@ struct Pointed<'a> {
     span: Option<Span>,
     /// Placed in this clone, by any of them.
     placed: bool,
+    /// Every native id in the family passed the raw versioned grammar.
+    safe: bool,
     /// Read only through subagents: its own transcript was not found.
     alone: bool,
 }
@@ -632,13 +636,23 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
             .filter_map(|line| line.strip_prefix("commit "))
             .filter(|sha| sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
             .collect();
+        let mut withheld = 0;
         for value in trailers_of(&squashed)? {
             if let Some(session) = session_of(&value) {
                 named.insert(session);
                 if !values.contains(&value) {
                     values.push(value);
                 }
+            } else {
+                withheld += 1;
             }
+        }
+        if withheld > 0 {
+            found.notes.push(format!(
+                "{} of the squashed commits {} an unsafe or malformed {KEY} trailer, left out without changing history",
+                many(withheld, "agent session"),
+                if withheld == 1 { "has" } else { "have" },
+            ));
         }
     }
     // The window must not attribute a commit made inside a named operation
@@ -665,6 +679,9 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     let mut chosen: Vec<Pointed> = Vec::new();
     for family in model::families(&active.sessions) {
         let agent = family.main.agent.clone();
+        let safe = std::iter::once(family.main)
+            .chain(family.subagents.iter().copied())
+            .all(team::writable_id);
         let id = family
             .main
             .subagent_of()
@@ -679,12 +696,14 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
                     members: Vec::new(),
                     span: None,
                     placed: false,
+                    safe,
                     alone: false,
                 });
                 chosen.len() - 1
             }
         };
         let pointed = &mut chosen[i];
+        pointed.safe &= safe;
         // Those of it active since: a session read only to place its
         // subagents was not, and says nothing of this window.
         for s in std::iter::once(family.main).chain(family.subagents.iter().copied()) {
@@ -759,10 +778,19 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
         id,
         members,
         mut span,
+        safe,
         alone,
         ..
     } in chosen
     {
+        // Quarantine the whole family before any of its ids or words can be
+        // formatted.  In particular, never repair a hostile id into a
+        // plausible pointer and never emit a pointer for a safe root when
+        // one of its subagents has an unsafe id.
+        if !safe || !team::plain_id(&id) {
+            withheld += 1;
+            continue;
+        }
         // A session read only by its subagents: what was typed in it is
         // unknown.
         let (mut messages, mut partial) = (0, alone);
@@ -787,10 +815,6 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
         if named.contains(&(agent.clone(), id.clone())) {
             continue;
         }
-        if !team::plain_id(&id) {
-            withheld += 1;
-            continue;
-        }
         values.push(format!(
             "{agent} {id} ({}{}, {})",
             if partial { "at least " } else { "" },
@@ -801,7 +825,7 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     }
     if withheld > 0 {
         found.notes.push(format!(
-            "{} of this clone {} an id that reads as a secret or a path, so no pointer is added for {}",
+            "{} of this clone {} an unsafe session id, so no pointer is added for {}",
             many(withheld, "agent session"),
             if withheld == 1 { "has" } else { "have" },
             if withheld == 1 { "it" } else { "them" },
@@ -822,8 +846,10 @@ fn named_in(message: &str) -> BTreeSet<(String, String)> {
         .lines()
         .take_while(|line| !scissors(line))
         .filter(|line| !line.starts_with('#'))
+        // An indented line is a continuation, not a new identity to trim
+        // into a pointer.
+        .filter(|line| !line.starts_with([' ', '\t']))
         .filter_map(|line| {
-            let line = line.trim();
             let (key, value) = line.split_once(':')?;
             key.trim().eq_ignore_ascii_case(KEY).then_some(value)
         })
@@ -834,11 +860,87 @@ fn named_in(message: &str) -> BTreeSet<(String, String)> {
 /// The line `git commit -v` puts above the diff, after its comment sign.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
 
-/// The agent and session id an `Agent-Session` value names: its first two
-/// words.
+/// The agent and session id an `Agent-Session` value names.  This is a
+/// parser, not a whitespace flattener: the raw value must contain exactly
+/// one safe agent/id pair, followed by nothing or by the pointer metadata
+/// vessa writes.  Legacy values with unsafe ids or attacker-added words are
+/// quarantined and reported by the caller instead of becoming occurrences.
 pub fn session_of(value: &str) -> Option<(String, String)> {
-    let mut words = value.split_whitespace();
-    Some((words.next()?.to_owned(), words.next()?.to_owned()))
+    // git's value-only format may leave the one space after the colon.  Do
+    // not trim arbitrary whitespace: tabs, newlines and repeated spaces are
+    // part of the untrusted input, not formatting to repair.
+    let value = value.strip_prefix(' ').unwrap_or(value);
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| !crate::render::shown(c) || (c.is_whitespace() && c != ' '))
+    {
+        return None;
+    }
+    let (head, metadata) = value
+        .split_once(" (")
+        .map_or((value, None), |(head, metadata)| (head, Some(metadata)));
+    let (agent, id) = head.split_once(' ')?;
+    if agent.is_empty()
+        || id.is_empty()
+        || id.contains(' ')
+        || !team::plain_id(agent)
+        || !team::plain_id(id)
+        || metadata.is_some_and(|metadata| !pointer_metadata(metadata))
+    {
+        return None;
+    }
+    Some((agent.to_owned(), id.to_owned()))
+}
+
+/// The metadata after the opening ` (` of a pointer.  Bare `agent id`
+/// trailers remain readable for compatibility; when metadata is present it
+/// must be the count and UTC span vessa actually writes (or the older count
+/// alone), never arbitrary attacker words unfolded into the value.
+fn pointer_metadata(metadata: &str) -> bool {
+    let Some(metadata) = metadata.strip_suffix(')') else {
+        return false;
+    };
+    let (count, span) = metadata
+        .split_once(", ")
+        .map_or((metadata, None), |(count, span)| (count, Some(span)));
+    if !pointer_count(count) {
+        return false;
+    }
+    span.is_none_or(pointer_span)
+}
+
+/// One UTC instant or the two forms of span `when` writes.  A range has one
+/// date on the left and either a time or a second date on the right, so parse
+/// its parts rather than asking one `NaiveDateTime` format to hold two times.
+fn pointer_span(span: &str) -> bool {
+    let Some((first, last)) = span.split_once('–') else {
+        return chrono::NaiveDateTime::parse_from_str(span, "%Y-%m-%d %H:%M UTC").is_ok();
+    };
+    let Ok(first) = chrono::NaiveDateTime::parse_from_str(first, "%Y-%m-%d %H:%M") else {
+        return false;
+    };
+    let last = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M UTC")
+        .ok()
+        .or_else(|| {
+            let time = chrono::NaiveTime::parse_from_str(last, "%H:%M UTC").ok()?;
+            Some(first.date().and_time(time))
+        });
+    last.is_some_and(|last| first <= last)
+}
+
+fn pointer_count(count: &str) -> bool {
+    let count = count.strip_prefix("at least ").unwrap_or(count);
+    let Some((number, noun)) = count.split_once(' ') else {
+        return false;
+    };
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && match (number, noun) {
+            ("1", "message") => true,
+            (_, "messages") => number != "1",
+            _ => false,
+        }
 }
 
 /// When a session was active, to the minute, in UTC: `2026-11-12
@@ -886,21 +988,64 @@ fn newest(commits: &[String]) -> Result<Option<DateTime<FixedOffset>>> {
     Ok(newest)
 }
 
+/// Git output whose trailer values must remain raw.  `team::run` trims its
+/// stdout for ordinary command answers; that is not safe for an untrusted
+/// identity, where trimming could manufacture a valid-looking value.
+fn raw_git(args: &[&str]) -> Result<String> {
+    let out = team::output(args, None, &[])?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args[0],
+            shown(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+/// Raw values from Git's key-filtered trailer output. A continuation stays
+/// attached to its value with its original newline and indentation, so
+/// [`session_of`] rejects the whole value rather than accepting a flattened
+/// fragment. Blank lines separate Git's commit output and end a continuation.
+/// Splitting only on `\n` preserves a raw `\r` for validation to reject.
+fn trailer_values(raw: &str) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in raw.split_terminator('\n') {
+        if line.is_empty() {
+            current = None;
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(index) = current {
+                let value = &mut values[index];
+                value.push('\n');
+                value.push_str(line);
+                continue;
+            }
+        }
+        let value = line
+            .strip_prefix(KEY)
+            .and_then(|line| line.strip_prefix(':'))
+            // Unexpected or orphan-continuation output is retained as an
+            // invalid value, never trimmed into an identity or silenced.
+            .unwrap_or(line);
+        values.push(value.to_owned());
+        current = Some(values.len() - 1);
+    }
+    values
+}
+
 /// The values of the `Agent-Session` trailers of `commits`, as git reads
-/// them.
+/// them, without unfolding their continuations.
 fn trailers_of(commits: &[&str]) -> Result<Vec<String>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    let format = format!("--format=%(trailers:key={KEY},valueonly,unfold)");
+    let format = format!("--format=%(trailers:key={KEY},key_value_separator=%x3a)");
     let mut args = vec!["show", "-s", &format, "--end-of-options"];
     args.extend(commits);
-    Ok(team::run(&args)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
+    Ok(trailer_values(&raw_git(&args)?))
 }
 
 /// A commit, as `vessa messages --commit` reads it.
@@ -913,16 +1058,19 @@ pub struct Commit {
     pub after: DateTime<FixedOffset>,
     pub until: DateTime<FixedOffset>,
     /// Its `Agent-Session` trailers, each with the session it names, if it
-    /// names one.
+    /// names one. An invalid value is terminal-scrubbed for the visible gap;
+    /// it is never repaired into an identity.
     pub trailers: Vec<(String, Option<(String, String)>)>,
 }
 
 /// The commit `rev` names, with its pointers.
 pub fn commit(rev: &str) -> Result<Commit> {
-    let format = format!("--format=%H%n%ct%n%P%n%(trailers:key={KEY},valueonly,unfold)");
+    let format = format!("--format=%H%n%ct%n%P%n%(trailers:key={KEY},key_value_separator=%x3a)");
     let commit = format!("{rev}^{{commit}}");
-    let said = team::run(&["show", "-s", &format, "--end-of-options", &commit])?;
-    let mut lines = said.lines();
+    let said = raw_git(&["show", "-s", &format, "--end-of-options", &commit])?;
+    // Keep the fourth part whole: it is raw trailer output, not a sequence
+    // of lines to trim or unfold into identities.
+    let mut lines = said.splitn(4, '\n');
     let id = lines.next().context("git named no commit")?.to_owned();
     let until = lines
         .next()
@@ -940,10 +1088,19 @@ pub fn commit(rev: &str) -> Result<Commit> {
         Some(at) => at,
         None => until - chrono::TimeDelta::seconds(RECENT),
     };
-    let trailers = lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|value| (value.to_owned(), session_of(value)))
+    let trailers = trailer_values(lines.next().unwrap_or_default())
+        .into_iter()
+        .map(|value| {
+            let session = session_of(&value);
+            let shown = if session.is_some() {
+                value
+            } else {
+                // The gap may quote the value only as clean inline text;
+                // controls, continuations and bidi never reach either stream.
+                crate::scrub::for_terminal(&value)
+            };
+            (shown, session)
+        })
         .collect();
     Ok(Commit {
         id,

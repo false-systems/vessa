@@ -9,6 +9,7 @@ mod occurrence;
 mod opencode;
 mod render;
 mod scrub;
+mod session_id;
 mod team;
 
 use anyhow::{ensure, Context, Result};
@@ -36,6 +37,10 @@ struct Cli {
     /// The agent's own session ID, not a linked record's ID.
     #[arg(long, global = true)]
     session: Option<String>,
+    /// Machine-readable JSON on stdout. Data-only, not terminal-safe text:
+    /// values can hold raw control characters and secret-looking text, so
+    /// parse it and apply your own terminal boundary before displaying a
+    /// value; never print it straight to a terminal.
     #[arg(long, global = true)]
     json: bool,
 }
@@ -165,7 +170,11 @@ enum Cmd {
     },
     /// What the team shared in this repository: each person's sessions, the
     /// latest record of each from their shares' history, with a team total.
-    /// Reads only what was shared. With --json: vessa-team.v2.
+    /// Reads only what was shared. With --json: vessa-team.v2. Team JSON
+    /// visibly redacts secret-looking values a shared record carries, but
+    /// bytes no rule redacts go to the JSON encoder as they are, so its
+    /// stdout is data-only all the same: parse it, never print it straight
+    /// to a terminal.
     Team {
         /// The remote to fetch shares from.
         #[arg(long, default_value = "origin")]
@@ -303,6 +312,7 @@ fn run(cli: Cli) -> Result<i32> {
         import::read(&paths)?
     };
     report.warnings.extend(not_installed);
+    quarantine_unsafe_sessions(&mut report);
     if let Some(agent) = cli.agent {
         supported(&agent)?;
         report.sessions.retain(|s| s.agent == agent);
@@ -344,7 +354,7 @@ fn run(cli: Cli) -> Result<i32> {
     // Scrub imported fields before rendering them as text or JSON.
     let found = scrub::report(&mut report);
     // Imported names are untrusted terminal content, on stderr too.
-    use render::for_terminal as clean;
+    use render::escape as clean;
     for warning in &report.warnings {
         eprintln!("vessa: {}", clean(warning));
     }
@@ -403,6 +413,33 @@ fn run(cli: Cli) -> Result<i32> {
         return Ok(4);
     }
     Ok(0)
+}
+
+/// Keep unsafe native identities out of every local listing.  The complete
+/// family is quarantined, not just the offending member, and the warning
+/// contains no attacker-controlled id or words.
+pub(crate) fn quarantine_unsafe_sessions(report: &mut model::Report) {
+    let mut quarantined = std::collections::HashSet::new();
+    let mut families_withheld = 0;
+    for family in model::families(&report.sessions) {
+        let members = || std::iter::once(family.main).chain(family.subagents.iter().copied());
+        if members().all(team::writable_id) {
+            continue;
+        }
+        families_withheld += 1;
+        for session in members() {
+            quarantined.insert((session.agent.clone(), session.id.clone()));
+        }
+    }
+    report
+        .sessions
+        .retain(|session| !quarantined.contains(&(session.agent.clone(), session.id.clone())));
+    if families_withheld > 0 {
+        report.warnings.push(format!(
+            "{} with an unsafe session id quarantined; no identity was formatted",
+            render::many(families_withheld, "session family"),
+        ));
+    }
 }
 
 /// The paths given with `--input`, else the agents' own session folders,
@@ -636,7 +673,7 @@ fn plain(
         notes.push_str(" · after a failed reply");
     }
     // Imported text is untrusted terminal content, where it was said too.
-    use render::for_terminal as clean;
+    use render::escape as clean;
     writeln!(
         out,
         "{} {} · {} · {} · {}:{}{notes}",
@@ -793,7 +830,7 @@ fn messages(cli: &Cli, from: Option<&str>, raw: bool, commit: Option<&str>) -> R
         listing.warnings.extend(not_installed);
         if let Some(commit) = about(&mut listing, found.as_mut()) {
             for s in commit["sessions"].as_array().into_iter().flatten() {
-                let text = |key: &str| render::for_terminal(s[key].as_str().unwrap_or_default());
+                let text = |key: &str| render::escape(s[key].as_str().unwrap_or_default());
                 writeln!(
                     out,
                     "{} {}: {} · committed as: {}",
@@ -851,7 +888,7 @@ fn messages(cli: &Cli, from: Option<&str>, raw: bool, commit: Option<&str>) -> R
     };
     drop(out);
     let c = &listing.coverage;
-    use render::for_terminal as clean;
+    use render::escape as clean;
     for warning in listing.warnings.iter().chain(&c.gaps) {
         eprintln!("vessa: {}", clean(warning));
     }
@@ -950,7 +987,7 @@ fn main() {
             } else {
                 scrub::Redactions::default().text(&error)
             };
-            diagnostic(1, "vessa", Some(&render::for_terminal(&error)));
+            diagnostic(1, "vessa", Some(&render::escape(&error)));
             std::process::exit(1)
         }
     }
