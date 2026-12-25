@@ -591,6 +591,88 @@ fn an_invalid_operation_id_changes_nothing() {
 }
 
 #[test]
+fn a_repository_profile_that_adds_tracing_keeps_the_window_pointers() {
+    let world = World::new("repo-profile-adds-tracing");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // A repository profile in .toimija/harnesses declares an agent vessa has
+    // no built-in for, tracing a format vessa ships an importer for: the
+    // operation's agent is traced here, so the window rule is kept.
+    let harnesses = widget.join(".toimija/harnesses");
+    std::fs::create_dir_all(&harnesses).unwrap();
+    std::fs::write(
+        harnesses.join("mytool.yaml"),
+        "schema: harness.v1\nname: mytool\ntrace:\n  formats:\n    - claude-jsonl\n",
+    )
+    .unwrap();
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["mytool"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+}
+
+#[test]
+fn a_repository_profile_that_removes_tracing_withholds_the_window() {
+    let world = World::new("repo-profile-removes-tracing");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // The repository overrides the built-in claude profile by name,
+    // declaring a format vessa ships no importer for: claude is untraced
+    // here, so the window is withheld rather than falsely attributed.
+    let harnesses = widget.join(".toimija/harnesses");
+    std::fs::create_dir_all(&harnesses).unwrap();
+    std::fs::write(
+        harnesses.join("claude.yaml"),
+        "schema: harness.v1\nname: claude\ntrace:\n  formats:\n    - no-such-format\n",
+    )
+    .unwrap();
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["claude"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(message, "Fix the widget.\n");
+    assert!(
+        stderr(&out).contains("toimija session 100-42 by claude, which vessa does not trace"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn retention_keeps_other_files_and_evicts_the_oldest_raw_event() {
     let world = World::new("retention");
     let repo = world.clone("widget");

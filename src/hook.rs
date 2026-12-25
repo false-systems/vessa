@@ -522,12 +522,20 @@ struct SessionMarker {
     agent: Vec<String>,
 }
 
-/// Whether vessa traces the program: its profile, built-in or discovered,
-/// declares a trace facet naming a format vessa ships an importer for. A
-/// profile set that cannot be loaded reads as untraced, the direction that
-/// adds no false pointer.
+/// Whether vessa traces the program here: its profile — built-in, global or
+/// repository-local — declares a trace facet naming a format vessa ships an
+/// importer for. The repository root is resolved exactly as the other
+/// commands resolve it, so a repository profile in `.toimija/harnesses`
+/// that adds tracing for an agent, or overrides a built-in by name to
+/// remove it, is honored. Any failure to resolve the root or load the
+/// profiles reads as untraced, the direction that adds no false pointer.
 fn traced(program: &str) -> bool {
-    crate::harness::Harnesses::load(None).is_ok_and(|harnesses| harnesses.traced(program))
+    let root = match crate::repo_root() {
+        Ok(root) => root,
+        Err(_) => return false,
+    };
+    crate::harness::Harnesses::load(root.as_deref())
+        .is_ok_and(|harnesses| harnesses.traced(program))
 }
 
 /// Why the active-session window must not attribute this commit, when it
