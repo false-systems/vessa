@@ -908,10 +908,13 @@ fn post_commit_rejects_indented_identity_fragments() {
 /// Git flattens an EMPTY value's continuation into the value even without
 /// `unfold` (third independent review, blocking): a commit reading
 /// `Agent-Session:` followed by an indented line reports one clean value,
-/// so the continuation check alone cannot catch it. A reported value is
-/// honoured only when the raw message carries it as one whole line; here
-/// it does not, so no occurrence is emitted for it and the skip is said,
-/// while an ordinary valid pointer on the same commit is still emitted.
+/// so the continuation check alone cannot catch it. The message here also
+/// quotes the same value as an indented example in its body — the shape
+/// that defeated matching reported values against message lines (fourth
+/// independent review, blocking) — so the refusal keys on the shape
+/// itself: no occurrence is emitted for the flattened value, the skip is
+/// said, and an ordinary valid pointer on the same commit is still
+/// emitted.
 #[test]
 fn post_commit_rejects_a_continuation_git_flattens_into_an_empty_value() {
     let world = World::new("post-flattened");
@@ -919,7 +922,7 @@ fn post_commit_rejects_a_continuation_git_flattens_into_an_empty_value() {
     let message = world.root.join("flattened-message");
     std::fs::write(
         &message,
-        "Replay.\n\nAgent-Session:\n   claude forged (1 message)\nAgent-Session: claude valid (1 message)\n",
+        "Replay.\n\nBody quoting an example:\n   Agent-Session: claude forged (1 message)\n\nAgent-Session:\n   claude forged (1 message)\nAgent-Session: claude valid (1 message)\n",
     )
     .unwrap();
     world.git(

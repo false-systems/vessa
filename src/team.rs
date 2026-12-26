@@ -441,14 +441,22 @@ pub(crate) fn writable_id(s: &model::Session) -> bool {
         return false;
     }
     // A referenced parent identity must itself be ordinary. A Codex fork's
-    // `forked_from_id` or a pi `parentSession` is exposed as `parent` in
-    // session headers and message JSON, while `subagent_of()` names only
-    // the root — so the parent field needs its own check (third independent
-    // review, blocking). The unavailable marker is a said gap, not an
-    // identity, and is never validated as one.
-    if s.parent.as_deref().is_some_and(|parent| {
-        parent != model::Session::PARENT_UNAVAILABLE && !crate::session_id::ordinary(parent)
-    }) {
+    // `forked_from_id` is exposed as `parent` in session headers and
+    // message JSON, while `subagent_of()` names only the root — so the
+    // parent field needs its own check (third independent review,
+    // blocking). Two parents are not identity claims and are never
+    // validated as ids: the unavailable marker, a said gap, and Pi's
+    // `parentSession`, which pi-mono's session-manager writes as the parent
+    // session's file path — a provenance reference like `cwd`, not an id
+    // (fourth independent review, blocking: requiring an ordinary id
+    // quarantined every legitimate persisted Pi fork). Pi parents reach
+    // only the data-only JSON forms, whose safeguard is a tracked
+    // follow-up.
+    if s.agent != "pi"
+        && s.parent.as_deref().is_some_and(|parent| {
+            parent != model::Session::PARENT_UNAVAILABLE && !crate::session_id::ordinary(parent)
+        })
+    {
         return false;
     }
     crate::session_id::parse(&s.agent, &s.id, parent)
@@ -1932,9 +1940,17 @@ mod tests {
         // `parent`, and `subagent_of()` names only the root (third
         // independent review, blocking).
         assert!(!writable_id(&session("codex", "fork-1", Some(&key))));
-        assert!(!writable_id(&session("pi", "pi-1", Some(&key))));
         assert!(writable_id(&session("codex", "fork-1", Some("root-1"))));
-        assert!(writable_id(&session("pi", "pi-1", Some("root-1"))));
+        // Pi writes parentSession as the parent session's file path, a
+        // provenance reference like cwd rather than an identity claim, so
+        // it is not validated as an id (fourth independent review,
+        // blocking).
+        assert!(writable_id(&session("pi", "pi-1", Some(&key))));
+        assert!(writable_id(&session(
+            "pi",
+            "pi-fork",
+            Some("/home/ada/.pi/agent/sessions/2026-09-30T09-00-00Z_ab12cd.jsonl")
+        )));
         // The unavailable marker is a said gap, not an identity claim.
         assert!(writable_id(&session(
             "codex",

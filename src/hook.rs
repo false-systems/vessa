@@ -296,7 +296,8 @@ pub fn post_commit() -> Result<i32> {
     // behind a NUL — a commit message cannot contain one — because Git
     // flattens an empty value's continuation into the value even without
     // `unfold`, and only the message itself shows whether a value was
-    // written as one line (third independent review, blocking).
+    // written as one trailer line (third and fourth independent reviews,
+    // blocking).
     let format = format!("--format=%H%n%B%x00%(trailers:key={KEY},key_value_separator=%x3a)");
     let message = git(&["show", "-s", &format, "HEAD", "--"])?;
     let (head_and_message, raw) = message
@@ -312,7 +313,7 @@ pub fn post_commit() -> Result<i32> {
             let session = session_of(value);
             if session.is_some() && !written_as_one_line(written, value) {
                 // Well-formed, but Git flattened a continuation into it: the
-                // message does not carry it as one line.
+                // message does not carry it as one trailer line.
                 eprintln!(
                     "vessa: skipping a {KEY} trailer value the commit message does not carry as one line"
                 );
@@ -1062,25 +1063,33 @@ fn trailer_values(raw: &str) -> Vec<String> {
     values
 }
 
-/// Whether the raw commit message carries `value` as one whole `Agent-Session`
-/// trailer line. Git's %(trailers) formatter flattens an empty value's
-/// continuation into the value even without `unfold` — a commit reading
-/// `Agent-Session:` followed by an indented line reports one clean value —
-/// so a reported value is honoured only when the message itself wrote it as
-/// a single line (third independent review, blocking). Git trims the
-/// value's surrounding whitespace, so the raw line's remainder is trimmed
-/// the same way before the comparison.
+/// Whether the raw commit message carries `value` as one whole
+/// `Agent-Session` trailer line of its trailer block — the lines after the
+/// last blank line, where Git itself reads trailers. Git's %(trailers)
+/// formatter flattens an empty value's continuation into the value even
+/// without `unfold`, so a reported value is honoured only when the message
+/// itself wrote it as a single trailer line at the column: an indented
+/// example quoting the value, in the body or in the block, is a
+/// continuation and never matches (third and fourth independent reviews,
+/// blocking). Git trims the value's surrounding whitespace, so the raw
+/// line's remainder is trimmed the same way before the comparison.
 fn written_as_one_line(message: &str, value: &str) -> bool {
-    message.lines().any(|line| {
-        line.find(':').is_some_and(|colon| {
-            line[..colon].trim().eq_ignore_ascii_case(KEY) && line[colon + 1..].trim() == value
-        })
+    let lines: Vec<&str> = message.lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|line| line.trim().is_empty())
+        .map_or(0, |i| i + 1);
+    lines[start..].iter().any(|line| {
+        !line.starts_with([' ', '\t'])
+            && line.find(':').is_some_and(|colon| {
+                line[..colon].eq_ignore_ascii_case(KEY) && line[colon + 1..].trim() == value
+            })
     })
 }
 
 /// The values of the `Agent-Session` trailers of `commits`, as git reads
 /// them, each with whether its commit's raw message carries it as one whole
-/// line — the formatter's word alone cannot vouch for a value (see
+/// trailer line — the formatter's word alone cannot vouch for a value (see
 /// [`written_as_one_line`]).
 fn trailers_of(commits: &[&str]) -> Result<Vec<(String, bool)>> {
     if commits.is_empty() {
@@ -1159,8 +1168,8 @@ pub fn commit(rev: &str) -> Result<Commit> {
         .map(|value| {
             let session = session_of(&value);
             // A well-formed value Git flattened from a continuation names no
-            // session: the message does not carry it as one line (see
-            // [`written_as_one_line`]).
+            // session: the message does not carry it as one trailer line
+            // (see [`written_as_one_line`]).
             let session = if session.is_some() && !written_as_one_line(written, &value) {
                 None
             } else {

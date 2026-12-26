@@ -974,6 +974,39 @@ fn a_codex_fork_with_an_unsafe_parent_is_withheld_and_quarantined() {
     assert!(!said.contains(&key), "{said}");
 }
 
+/// Pi writes `parentSession` as the parent session's file path (pi-mono's
+/// session-manager), a provenance reference like `cwd` rather than an
+/// identity claim, so a pi fork with a path parent is listed and shared
+/// like any ordinary session (fourth independent review, blocking:
+/// requiring an ordinary id quarantined every legitimate persisted Pi
+/// fork).
+#[test]
+fn a_pi_fork_with_a_path_parent_is_listed_and_shared() {
+    let world = World::new("pi-path-parent");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "pi-fork.jsonl",
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session","version":3,"id":"pi-fork",
+                    "parentSession":"/home/ada/.pi/agent/sessions/2026-09-30T09-00-00Z_ab12cd.jsonl",
+                    "timestamp":"2026-09-30T12:00:00Z","cwd":text(&alice)}),
+                json!({"type":"message","id":"m1","timestamp":"2026-09-30T12:01:00Z",
+                    "message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
+            ),
+        )],
+    );
+    let out = world.vessa(&alice, &["sessions", "--input", text(&folder)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(printed.contains("pi-fork"), "{printed:?}");
+    let out = world.share(&alice, &folder, &["--json", "--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(ids(&record(&out)), ["pi-fork"].map(String::from).into());
+}
+
 /// A Codex session that recorded `cwd`, made `calls` (response items), and
 /// counted `tokens` input tokens.
 fn codex_calls(id: &str, cwd: &Path, calls: &[Value], tokens: u64) -> String {

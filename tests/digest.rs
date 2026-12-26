@@ -3805,9 +3805,17 @@ fn a_killed_holders_lock_is_recovered_by_the_os() {
         "the successor never entered: the dead holder's lock was not recovered"
     );
     std::fs::write(marker("go", "b"), b"").unwrap();
-    let _ = wait_exit(&mut collects.children[b]);
+    let code = wait_exit(&mut collects.children[b]);
     assert!(
         marker("left", "b").exists(),
         "the successor never finished its critical section"
+    );
+    // The successor must actually finish the collect, not merely enter and
+    // trip its stub's marker: its exit status and the snapshot it publishes
+    // are checked (fourth independent review, look).
+    assert_eq!(code, Some(0), "the successor collect failed");
+    assert!(
+        state.join("vessa/collected.json").exists(),
+        "the successor published no snapshot"
     );
 }
