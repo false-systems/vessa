@@ -486,7 +486,17 @@ gap (exit 4, `not all read: no fresh snapshot`); one still running is
 not, and the snapshot's own gaps decide the exit. The cursor
 (`vessa/digest.json`, `vessa-digest-cursor.v1`) moves only when a person
 at a terminal catches up — `--since` answers a question, and an agent's
-shell moves nothing. Exit codes: 0 all read; 4 partial — what collect
+shell moves nothing — and only after the digest reached the terminal: a
+render that fails is said and leaves the cursor where it was, never a
+panic. Both the snapshot and the cursor are published atomically
+(WP-07B, LOCK-004): the bytes go to a freshly created temporary beside
+the target — `create_new`, so a pre-planted symlink or file at that name
+is refused, never followed — synced, then renamed over the target, so a
+reader sees the old or the new complete file, never a mixture, and
+concurrent writers never share a temporary name. A temporary left by a
+writer that did not finish is inert (readers ignore it, new writers
+refuse it); it is said on stderr and left in place, removed by hand once
+its writer has exited — vessa says, never guesses. Exit codes: 0 all read; 4 partial — what collect
 counts as partial, with the sessions read only in part taken from the
 digest's window — a refresh that failed, or nothing collected yet. `not all read:` says each gap
 and where to look: `vessa sessions` for the sessions, the work section for
