@@ -1569,10 +1569,38 @@ fn a_v2_partial_proof_names_its_reason_or_the_ratified_unknown() {
     let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(repo["reason"], "only the fmt task proved", "{repo}");
+    // A gap that affects only history never suppresses the ratified text
+    // and never stands in as the reason the current proof is partial: it
+    // is appended after it (first independent review, blocking).
+    let commit = v2_commit(
+        "partial",
+        serde_json::json!([v2_gap(
+            "unreadable_journal",
+            false,
+            "an old journal cannot be read"
+        )]),
+    );
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "partial", "{repo}");
+    assert!(repo["warning"].is_null(), "{repo}");
+    assert_eq!(
+        repo["reason"],
+        "partial proof; reason unknown; run run-1 record rcpt-0001.json: an old journal cannot be read",
+        "{repo}"
+    );
+    assert!(
+        said.contains(
+            "973f6a7 partial (sykli: partial proof; reason unknown; run run-1 record rcpt-0001.json: an old journal cannot be read)"
+        ),
+        "{said}"
+    );
 }
 
-/// A v2 `unknown` verdict carries a warning or a reason, as the table
-/// maps it; an answer that says unknown without saying why fails closed.
+/// A v2 `unknown` verdict is never quiet: a current-affecting gap is the
+/// warning, and an answer that says unknown without one — which no
+/// ratified producer emits — fails closed with vessa's own word for it,
+/// while everything readable stays visible beside it.
 #[cfg(unix)]
 #[test]
 fn a_v2_unknown_verdict_without_a_reason_fails_closed() {
@@ -1598,6 +1626,35 @@ fn a_v2_unknown_verdict_without_a_reason_fails_closed() {
             .as_str()
             .is_some_and(|why| why.contains("says the proof is unknown without saying why")),
         "{repo}"
+    );
+    // Unknown with only historical gaps: they do not explain why the
+    // current proof is unknown, so the warning stands, exit 4, and they
+    // stay visible beside it (first independent review, look).
+    let commit = v2_commit(
+        "unknown",
+        serde_json::json!([v2_gap(
+            "unreadable_journal",
+            false,
+            "an old journal cannot be read"
+        )]),
+    );
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert_eq!(
+        repo["warning"], "sykli says the proof is unknown without saying why",
+        "{repo}"
+    );
+    assert_eq!(
+        repo["reason"], "run run-1 record rcpt-0001.json: an old journal cannot be read",
+        "{repo}"
+    );
+    assert_eq!(repo["evidence_gaps"].as_array().unwrap().len(), 1, "{repo}");
+    assert!(
+        said.contains(
+            "973f6a7 unknown (sykli: run run-1 record rcpt-0001.json: an old journal cannot be read)  not judged (sykli says the proof is unknown without saying why)"
+        ),
+        "{said}"
     );
 }
 

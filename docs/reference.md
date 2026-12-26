@@ -243,6 +243,7 @@ document carries no timestamps or ordering, so vessa applies only what it
 carries and claims nothing stronger (the ratified old-producer
 limitation). A `partial` proof names its reason from explicit coverage or
 gap data, or says `partial proof; reason unknown`, never an invented
+reason, and a gap that affects only history never stands in as that
 reason; `stale` is recognized for legacy and future documents, which no
 current producer emits. A verdict outside the table is one vessa cannot
 read, and unknown tokens never become proof.
@@ -253,8 +254,10 @@ whatever the verdict says and is the gap (`not judged (why)`, exit 4),
 while sykli's readable words stay beside it; gaps that affect only history
 stay visible beside a readable proof as its reason and do not make the
 digest partial (exit 0 when nothing current-affecting exists). An
-`unknown` verdict carries a warning or a reason as the table maps it; one
-that says unknown without saying why is a gap. The v2 `tree` and
+`unknown` verdict is never quiet: a current-affecting gap is its warning,
+and an answer that says unknown without one — which no ratified producer
+emits — carries vessa's own word for it; both exit 4, with everything
+readable kept visible beside them. The v2 `tree` and
 `contract.hash` are deliberately not verified: no claim is made about
 either, and adding verification is a separate later decision. vessa also looks for a `sykli.rs` at the tip (one
 `git ls-tree`): a tip with both contracts is gated by `sykli.rs`, so a

@@ -1193,18 +1193,26 @@ fn judge_v2(read: &serde_json::Value, state: &mut RepoState) -> Result<(), Strin
     for gap in gaps {
         structured.push(read_gap(gap)?);
     }
-    // What is said beside the proof: sykli's conflict word, and the gaps
-    // that affect only history — visible, and not a partial digest.
+    // What is said beside the proof, in order: sykli's conflict word (the
+    // one explicit datum a document carries about its own verdict), then
+    // the ratified partial text when nothing explains the partial proof,
+    // then the gaps that affect only history — visible, and not a partial
+    // digest. A gap that affects only history is never a reason the
+    // CURRENT proof is partial or unknown: it is appended after the
+    // verdict's own words, never instead of them (first independent
+    // review, blocking).
+    let conflict = read["conflict"].as_str();
     let mut reason: Vec<String> = Vec::new();
-    if let Some(conflict) = read["conflict"].as_str() {
+    if let Some(conflict) = conflict {
         reason.push(conflict.to_owned());
     }
     let mut current: Vec<String> = Vec::new();
+    let mut historical: Vec<String> = Vec::new();
     for gap in &structured {
         if gap.affects_current {
             current.push(gap_line(gap));
         } else {
-            reason.push(gap_line(gap));
+            historical.push(gap_line(gap));
         }
     }
     // A current-affecting gap forces `unknown` whatever the verdict says;
@@ -1215,22 +1223,28 @@ fn judge_v2(read: &serde_json::Value, state: &mut RepoState) -> Result<(), Strin
     } else {
         "unknown".to_owned()
     };
-    if verdict == "unknown" && current.is_empty() && reason.is_empty() {
-        // The table maps `unknown` to a proof with a warning or a reason;
-        // an answer that says unknown without saying why cannot be mapped
-        // and fails closed.
-        return Err("sykli's answer says the proof is unknown without saying why".to_owned());
-    }
-    if proof == "partial" && reason.is_empty() {
-        // A partial reason comes from explicit coverage or gap data; with
-        // none in the document, the ratified text is said, never an
-        // invented reason.
+    if proof == "partial" && conflict.is_none() {
+        // A partial reason comes from explicit coverage or gap data; the
+        // conflict word is the only such data the document carries about
+        // its own verdict, so without it the ratified text is said,
+        // never an invented reason — and never suppressed by a gap that
+        // affects only history.
         reason.push("partial proof; reason unknown".to_owned());
     }
+    reason.extend(historical);
     state.proof = proof;
-    if !current.is_empty() {
-        state.warning = Some(current.join("; "));
-    }
+    // An `unknown` proof is never quiet: a current-affecting gap is the
+    // warning, and an answer that says unknown without one — which no
+    // ratified producer emits — fails closed with vessa's own word for
+    // it, while everything readable stays visible beside it (first
+    // independent review, look).
+    state.warning = if !current.is_empty() {
+        Some(current.join("; "))
+    } else if verdict == "unknown" {
+        Some("sykli says the proof is unknown without saying why".to_owned())
+    } else {
+        None
+    };
     if !reason.is_empty() {
         state.reason = Some(reason.join("; "));
     }
@@ -2396,17 +2410,70 @@ mod tests {
         let mut state = fresh_state();
         judge_v2(&document, &mut state).unwrap();
         assert_eq!(state.reason.as_deref(), Some("only the fmt task proved"));
+        // A gap that affects only history never suppresses the ratified
+        // text and never stands in as the reason: it is appended after
+        // it (first independent review, blocking).
+        let mut state = fresh_state();
+        judge_v2(
+            &v2(
+                "partial",
+                serde_json::json!([gap(
+                    "unreadable_journal",
+                    false,
+                    "an old journal cannot be read"
+                )]),
+            ),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.proof, "partial");
+        assert!(state.warning.is_none());
+        assert_eq!(
+            state.reason.as_deref(),
+            Some(
+                "partial proof; reason unknown; run run-1 record rcpt-0001.json: an old journal cannot be read"
+            )
+        );
     }
 
-    /// `unknown` without a warning or a reason cannot be mapped.
+    /// `unknown` is never quiet: without a current-affecting gap to
+    /// explain it, vessa's own word for it is the warning, and everything
+    /// readable stays visible beside it.
     #[test]
-    fn judge_v2_unknown_without_a_why_fails_closed() {
+    fn judge_v2_unknown_without_a_current_cause_is_a_warning() {
+        // Unknown with nothing said why.
         let mut state = fresh_state();
-        let why = judge_v2(&v2("unknown", serde_json::json!([])), &mut state).unwrap_err();
-        assert!(
-            why.contains("says the proof is unknown without saying why"),
-            "{why}"
+        judge_v2(&v2("unknown", serde_json::json!([])), &mut state).unwrap();
+        assert_eq!(state.proof, "unknown");
+        assert_eq!(
+            state.warning.as_deref(),
+            Some("sykli says the proof is unknown without saying why")
         );
+        // Unknown with only historical gaps: they do not explain the
+        // current unknown, so the warning stands and they stay visible.
+        let mut state = fresh_state();
+        judge_v2(
+            &v2(
+                "unknown",
+                serde_json::json!([gap(
+                    "unreadable_journal",
+                    false,
+                    "an old journal cannot be read"
+                )]),
+            ),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.proof, "unknown");
+        assert_eq!(
+            state.warning.as_deref(),
+            Some("sykli says the proof is unknown without saying why")
+        );
+        assert_eq!(
+            state.reason.as_deref(),
+            Some("run run-1 record rcpt-0001.json: an old journal cannot be read")
+        );
+        assert_eq!(state.evidence_gaps.len(), 1);
         // Unknown with a current gap maps: the gap is the warning.
         let mut state = fresh_state();
         judge_v2(
