@@ -289,20 +289,25 @@ pub fn post_commit() -> Result<i32> {
         }
         Ok(String::from_utf8(out.stdout)?)
     };
-    // Read the ID and trailers from the same commit, in one Git invocation.
-    // Keep the key so even a trailer with an empty value is visible.
-    let format = format!("--format=%H%n%(trailers:key={KEY},unfold,key_value_separator=%x3a)");
-    let message = git(&["show", "-s", &format, "HEAD", "--"])?;
-    let mut lines = message.lines();
-    let head = lines.next().context("git named no commit")?;
-    let mut sessions = lines
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            let session = line
-                .split_once(':')
-                .and_then(|(_, value)| session_of(value));
+    // Read the ID and the raw message from the same commit, in one Git
+    // invocation, and parse the trailers from the message itself. Git's
+    // %(trailers) formatter flattens an empty value's continuation into
+    // the value even without `unfold`, and matching its reported values
+    // back against message lines let one trailer's opening line validate
+    // another's flattened value (third, fourth and fifth independent
+    // reviews, blocking). One representation, read positionally, has no
+    // such seam; a multi-line or malformed value is skipped and said.
+    let message = git(&["show", "-s", "--format=%H%n%B", "HEAD", "--"])?;
+    let (head, written) = message
+        .split_once('\n')
+        .context("git named no commit and message")?;
+    let values = agent_session_trailers(written);
+    let mut sessions = values
+        .iter()
+        .filter_map(|(value, whole)| {
+            let session = if *whole { session_of(value) } else { None };
             if session.is_none() {
-                eprintln!("vessa: skipping malformed {KEY} trailer");
+                eprintln!("vessa: skipping invalid or malformed {KEY} trailer");
             }
             session
         })
@@ -391,7 +396,7 @@ fn replace(file: &Path, text: &str) -> std::io::Result<()> {
 /// What the hook says on stderr of what it read, as every command says it:
 /// scrubbed of secret-looking tokens, and safe for a terminal.
 fn shown(text: &str) -> String {
-    crate::render::for_terminal(&crate::scrub::Redactions::default().text(text))
+    crate::scrub::for_terminal(text)
 }
 
 /// A session the hook points to: the one a trailer names.
@@ -403,6 +408,8 @@ struct Pointed<'a> {
     span: Option<Span>,
     /// Placed in this clone, by any of them.
     placed: bool,
+    /// Every native id in the family passed the raw versioned grammar.
+    safe: bool,
     /// Read only through subagents: its own transcript was not found.
     alone: bool,
 }
@@ -632,13 +639,24 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
             .filter_map(|line| line.strip_prefix("commit "))
             .filter(|sha| sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
             .collect();
-        for value in trailers_of(&squashed)? {
-            if let Some(session) = session_of(&value) {
+        let mut withheld = 0;
+        for (value, whole) in trailers_of(&squashed)? {
+            let session = if whole { session_of(&value) } else { None };
+            if let Some(session) = session {
                 named.insert(session);
                 if !values.contains(&value) {
                     values.push(value);
                 }
+            } else {
+                withheld += 1;
             }
+        }
+        if withheld > 0 {
+            found.notes.push(format!(
+                "{} of the squashed commits {} an unsafe or malformed {KEY} trailer, left out without changing history",
+                many(withheld, "agent session"),
+                if withheld == 1 { "has" } else { "have" },
+            ));
         }
     }
     // The window must not attribute a commit made inside a named operation
@@ -665,6 +683,9 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     let mut chosen: Vec<Pointed> = Vec::new();
     for family in model::families(&active.sessions) {
         let agent = family.main.agent.clone();
+        let safe = std::iter::once(family.main)
+            .chain(family.subagents.iter().copied())
+            .all(team::writable_id);
         let id = family
             .main
             .subagent_of()
@@ -679,12 +700,14 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
                     members: Vec::new(),
                     span: None,
                     placed: false,
+                    safe,
                     alone: false,
                 });
                 chosen.len() - 1
             }
         };
         let pointed = &mut chosen[i];
+        pointed.safe &= safe;
         // Those of it active since: a session read only to place its
         // subagents was not, and says nothing of this window.
         for s in std::iter::once(family.main).chain(family.subagents.iter().copied()) {
@@ -759,10 +782,19 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
         id,
         members,
         mut span,
+        safe,
         alone,
         ..
     } in chosen
     {
+        // Quarantine the whole family before any of its ids or words can be
+        // formatted.  In particular, never repair a hostile id into a
+        // plausible pointer and never emit a pointer for a safe root when
+        // one of its subagents has an unsafe id.
+        if !safe || !team::plain_id(&id) {
+            withheld += 1;
+            continue;
+        }
         // A session read only by its subagents: what was typed in it is
         // unknown.
         let (mut messages, mut partial) = (0, alone);
@@ -787,10 +819,6 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
         if named.contains(&(agent.clone(), id.clone())) {
             continue;
         }
-        if !team::plain_id(&id) {
-            withheld += 1;
-            continue;
-        }
         values.push(format!(
             "{agent} {id} ({}{}, {})",
             if partial { "at least " } else { "" },
@@ -801,7 +829,7 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
     }
     if withheld > 0 {
         found.notes.push(format!(
-            "{} of this clone {} an id that reads as a secret or a path, so no pointer is added for {}",
+            "{} of this clone {} an unsafe session id, so no pointer is added for {}",
             many(withheld, "agent session"),
             if withheld == 1 { "has" } else { "have" },
             if withheld == 1 { "it" } else { "them" },
@@ -822,8 +850,10 @@ fn named_in(message: &str) -> BTreeSet<(String, String)> {
         .lines()
         .take_while(|line| !scissors(line))
         .filter(|line| !line.starts_with('#'))
+        // An indented line is a continuation, not a new identity to trim
+        // into a pointer.
+        .filter(|line| !line.starts_with([' ', '\t']))
         .filter_map(|line| {
-            let line = line.trim();
             let (key, value) = line.split_once(':')?;
             key.trim().eq_ignore_ascii_case(KEY).then_some(value)
         })
@@ -834,11 +864,87 @@ fn named_in(message: &str) -> BTreeSet<(String, String)> {
 /// The line `git commit -v` puts above the diff, after its comment sign.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
 
-/// The agent and session id an `Agent-Session` value names: its first two
-/// words.
+/// The agent and session id an `Agent-Session` value names.  This is a
+/// parser, not a whitespace flattener: the raw value must contain exactly
+/// one safe agent/id pair, followed by nothing or by the pointer metadata
+/// vessa writes.  Legacy values with unsafe ids or attacker-added words are
+/// quarantined and reported by the caller instead of becoming occurrences.
 pub fn session_of(value: &str) -> Option<(String, String)> {
-    let mut words = value.split_whitespace();
-    Some((words.next()?.to_owned(), words.next()?.to_owned()))
+    // git's value-only format may leave the one space after the colon.  Do
+    // not trim arbitrary whitespace: tabs, newlines and repeated spaces are
+    // part of the untrusted input, not formatting to repair.
+    let value = value.strip_prefix(' ').unwrap_or(value);
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| !crate::render::shown(c) || (c.is_whitespace() && c != ' '))
+    {
+        return None;
+    }
+    let (head, metadata) = value
+        .split_once(" (")
+        .map_or((value, None), |(head, metadata)| (head, Some(metadata)));
+    let (agent, id) = head.split_once(' ')?;
+    if agent.is_empty()
+        || id.is_empty()
+        || id.contains(' ')
+        || !team::plain_id(agent)
+        || !team::plain_id(id)
+        || metadata.is_some_and(|metadata| !pointer_metadata(metadata))
+    {
+        return None;
+    }
+    Some((agent.to_owned(), id.to_owned()))
+}
+
+/// The metadata after the opening ` (` of a pointer.  Bare `agent id`
+/// trailers remain readable for compatibility; when metadata is present it
+/// must be the count and UTC span vessa actually writes (or the older count
+/// alone), never arbitrary attacker words unfolded into the value.
+fn pointer_metadata(metadata: &str) -> bool {
+    let Some(metadata) = metadata.strip_suffix(')') else {
+        return false;
+    };
+    let (count, span) = metadata
+        .split_once(", ")
+        .map_or((metadata, None), |(count, span)| (count, Some(span)));
+    if !pointer_count(count) {
+        return false;
+    }
+    span.is_none_or(pointer_span)
+}
+
+/// One UTC instant or the two forms of span `when` writes.  A range has one
+/// date on the left and either a time or a second date on the right, so parse
+/// its parts rather than asking one `NaiveDateTime` format to hold two times.
+fn pointer_span(span: &str) -> bool {
+    let Some((first, last)) = span.split_once('–') else {
+        return chrono::NaiveDateTime::parse_from_str(span, "%Y-%m-%d %H:%M UTC").is_ok();
+    };
+    let Ok(first) = chrono::NaiveDateTime::parse_from_str(first, "%Y-%m-%d %H:%M") else {
+        return false;
+    };
+    let last = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M UTC")
+        .ok()
+        .or_else(|| {
+            let time = chrono::NaiveTime::parse_from_str(last, "%H:%M UTC").ok()?;
+            Some(first.date().and_time(time))
+        });
+    last.is_some_and(|last| first <= last)
+}
+
+fn pointer_count(count: &str) -> bool {
+    let count = count.strip_prefix("at least ").unwrap_or(count);
+    let Some((number, noun)) = count.split_once(' ') else {
+        return false;
+    };
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && match (number, noun) {
+            ("1", "message") => true,
+            (_, "messages") => number != "1",
+            _ => false,
+        }
 }
 
 /// When a session was active, to the minute, in UTC: `2026-11-12
@@ -886,21 +992,157 @@ fn newest(commits: &[String]) -> Result<Option<DateTime<FixedOffset>>> {
     Ok(newest)
 }
 
-/// The values of the `Agent-Session` trailers of `commits`, as git reads
-/// them.
-fn trailers_of(commits: &[&str]) -> Result<Vec<String>> {
+/// Git output whose trailer values must remain raw.  `team::run` trims its
+/// stdout for ordinary command answers; that is not safe for an untrusted
+/// identity, where trimming could manufacture a valid-looking value.
+fn raw_git(args: &[&str]) -> Result<String> {
+    let out = team::output(args, None, &[])?;
+    if !out.status.success() {
+        bail!(
+            "git {}: {}",
+            args[0],
+            shown(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+/// The `Agent-Session` trailers of a raw commit message, parsed from the
+/// message itself rather than from Git's %(trailers) formatter. Git
+/// flattens an empty value's continuation into the value even without
+/// `unfold`, and matching its reported values back against message lines
+/// let one trailer's opening line validate another's flattened value
+/// (third, fourth and fifth independent reviews, blocking). One
+/// representation, read positionally, has no such seam.
+///
+/// The block read is a strict subset of the one Git recognizes (eighth
+/// independent review, blocking): Git reads a trailer block only at the
+/// end of the message, after a blank line, with a non-blank line above
+/// that blank — a message that is nothing but trailers, a subject line
+/// shaped like a trailer, or a prose paragraph holding a trailer-shaped
+/// line names no trailer to Git, and this parser names none either.
+/// Within the block Git tolerates some prose; this parser never does —
+/// every column-0 line must be trailer-shaped, and an indented line
+/// before any trailer line invalidates the block — so it never names a
+/// trailer Git would not. The compatibility note: a hand-written block
+/// mixing prose and trailers loses its pointers here, where Git would
+/// still read them; vessa's own hook never writes such a block. An
+/// indented line continuing a trailer marks it multi-line, and a
+/// multi-line value is never an identity. The whitespace sets are Git's
+/// own, pinned empirically against Git 2.54 (ninth independent review,
+/// blocking): a blank line is empty or all space, tab or carriage
+/// return — form feed and vertical tab are blank to neither Git nor this
+/// parser; the gap between a key and its colon is space or tab only, and
+/// nothing is trimmed from the key's front, so a line opening with any
+/// other whitespace is not a trailer to Git; a value is trimmed of
+/// leading space and tab and of trailing space, tab and carriage return,
+/// exactly as Git's formatter trims it. Form feed, vertical tab and
+/// Unicode whitespace survive to `session_of`, which rejects them, so an
+/// invalid raw identity is never repaired into a valid one (eighth and
+/// ninth independent reviews, blocking). Every set is a subset of Git's:
+/// a byte Git would not trim is never trimmed. The bool says whether the
+/// value was written as one line.
+fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
+    let lines: Vec<&str> = message.lines().collect();
+    // Git's blank line: empty, or all space, tab or carriage return.
+    let blank = |line: &str| line.bytes().all(|b| b == b' ' || b == b'\t' || b == b'\r');
+    // Trailing blank lines are not part of the block Git reads.
+    let mut end = lines.len();
+    while end > 0 && blank(lines[end - 1]) {
+        end -= 1;
+    }
+    // No blank line means no trailer block: Git reads none in a message
+    // that is one paragraph, whatever its lines look like.
+    let Some(separator) = lines[..end].iter().rposition(|line| blank(line)) else {
+        return Vec::new();
+    };
+    // The blank must sit below a non-blank line — the subject. A message
+    // that opens with blank lines names no trailer to Git.
+    if !lines[..separator].iter().any(|line| !blank(line)) {
+        return Vec::new();
+    }
+    let mut trailers: Vec<(String, bool)> = Vec::new();
+    let mut opened = false;
+    let mut open: Option<usize> = None;
+    for line in &lines[separator + 1..end] {
+        if line.starts_with([' ', '\t']) {
+            // A continuation of the trailer line above it; before any
+            // trailer line it continues nothing, and Git reads no block.
+            if !opened {
+                return Vec::new();
+            }
+            // A continuation of the open trailer, if it is ours: the value
+            // is multi-line and never an identity.
+            if let Some(i) = open {
+                let (value, whole) = &mut trailers[i];
+                if *whole {
+                    *whole = false;
+                    value.push('\n');
+                    value.push_str(line);
+                }
+            }
+            continue;
+        }
+        // Any other column-0 line closes the open trailer: an indented
+        // line after it continues that line, not ours.
+        open = None;
+        // A column-0 line that is not trailer-shaped makes the block prose
+        // to this parser: the strict subset, so a trailer Git would not
+        // recognize is never named (eighth independent review, blocking).
+        let Some(colon) = line.find(':') else {
+            return Vec::new();
+        };
+        // The key is the line up to the colon less the space or tab Git
+        // allows in the gap; nothing is trimmed from its front — a line
+        // opening with any other whitespace is not a trailer to Git
+        // (ninth independent review, blocking).
+        let key = line[..colon].trim_end_matches([' ', '\t']);
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Vec::new();
+        }
+        opened = true;
+        // Git matches trailer keys case-insensitively, so the parser must
+        // too: a lowercase `agent-session:` trailer is the same trailer
+        // (first independent review, blocking).
+        if key.eq_ignore_ascii_case(KEY) {
+            // Git's formatter trims the value's leading space and tab
+            // and its trailing space, tab and carriage return; the
+            // parser normalizes the same way, so constructed messages
+            // and parsed values agree. Nothing else is trimmed — form
+            // feed, vertical tab and Unicode whitespace survive to
+            // `session_of`, which rejects them: no repair into a valid
+            // identity (ninth independent review, blocking).
+            let value = line[colon + 1..]
+                .trim_start_matches([' ', '\t'])
+                .trim_end_matches([' ', '\t', '\r']);
+            trailers.push((value.to_owned(), true));
+            open = Some(trailers.len() - 1);
+        }
+    }
+    trailers
+}
+
+/// The `Agent-Session` trailers of `commits`, each with whether its value
+/// was written as one line — parsed from each raw message itself (see
+/// [`agent_session_trailers`]).
+fn trailers_of(commits: &[&str]) -> Result<Vec<(String, bool)>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    let format = format!("--format=%(trailers:key={KEY},valueonly,unfold)");
-    let mut args = vec!["show", "-s", &format, "--end-of-options"];
+    // One NUL-delimited pair per commit — id, raw message — with Git's
+    // newline between commits riding on the next id. A commit message
+    // cannot contain a NUL, so the pairs parse unambiguously, and each
+    // message's trailers are parsed from the message itself (see
+    // [`agent_session_trailers`]).
+    let mut args = vec!["show", "-s", "--format=%H%x00%B%x00", "--end-of-options"];
     args.extend(commits);
-    Ok(team::run(&args)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
+    let said = raw_git(&args)?;
+    let chunks: Vec<&str> = said.split('\0').collect();
+    let mut values = Vec::new();
+    for message in chunks.iter().skip(1).step_by(2) {
+        values.extend(agent_session_trailers(message));
+    }
+    Ok(values)
 }
 
 /// A commit, as `vessa messages --commit` reads it.
@@ -913,16 +1155,24 @@ pub struct Commit {
     pub after: DateTime<FixedOffset>,
     pub until: DateTime<FixedOffset>,
     /// Its `Agent-Session` trailers, each with the session it names, if it
-    /// names one.
+    /// names one. An invalid value is terminal-scrubbed for the visible gap;
+    /// it is never repaired into an identity.
     pub trailers: Vec<(String, Option<(String, String)>)>,
 }
 
 /// The commit `rev` names, with its pointers.
 pub fn commit(rev: &str) -> Result<Commit> {
-    let format = format!("--format=%H%n%ct%n%P%n%(trailers:key={KEY},valueonly,unfold)");
     let commit = format!("{rev}^{{commit}}");
-    let said = team::run(&["show", "-s", &format, "--end-of-options", &commit])?;
-    let mut lines = said.lines();
+    let said = raw_git(&[
+        "show",
+        "-s",
+        "--format=%H%n%ct%n%P%n%B",
+        "--end-of-options",
+        &commit,
+    ])?;
+    // The message is the fourth part, whole: it may contain any newlines,
+    // and its trailers are parsed from it (see [`agent_session_trailers`]).
+    let mut lines = said.splitn(4, '\n');
     let id = lines.next().context("git named no commit")?.to_owned();
     let until = lines
         .next()
@@ -940,10 +1190,21 @@ pub fn commit(rev: &str) -> Result<Commit> {
         Some(at) => at,
         None => until - chrono::TimeDelta::seconds(RECENT),
     };
-    let trailers = lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|value| (value.to_owned(), session_of(value)))
+    let written = lines.next().unwrap_or_default();
+    let trailers = agent_session_trailers(written)
+        .into_iter()
+        .map(|(value, whole)| {
+            // A multi-line value names no session, whatever its shape.
+            let session = if whole { session_of(&value) } else { None };
+            let shown = if session.is_some() {
+                value
+            } else {
+                // The gap may quote the value only as clean inline text;
+                // controls, continuations and bidi never reach either stream.
+                crate::scrub::for_terminal(&value)
+            };
+            (shown, session)
+        })
         .collect();
     Ok(Commit {
         id,
@@ -951,4 +1212,190 @@ pub fn commit(rev: &str) -> Result<Commit> {
         until,
         trailers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// First independent review, blocking: trailer keys match
+    /// case-insensitively, so the parser must too — a lowercase
+    /// `agent-session:` trailer yields its value.
+    #[test]
+    fn trailer_keys_are_matched_case_insensitively() {
+        let message = "Subject\n\nAgent-Session: claude upper\nagent-session: claude lower\nAGENT-SESSION: claude caps\n";
+        let values = agent_session_trailers(message);
+        assert_eq!(
+            values,
+            vec![
+                ("claude upper".to_owned(), true),
+                ("claude lower".to_owned(), true),
+                ("claude caps".to_owned(), true)
+            ],
+            "{values:?}"
+        );
+        // A trailer line whose key is not the trailer key opens no trailer.
+        assert!(agent_session_trailers("Subject\n\nSigned-off-by: someone\n").is_empty());
+    }
+
+    /// The parser reads one representation positionally, so the flattening
+    /// attacks Git's formatter enables have no seam to exploit (third,
+    /// fourth and fifth independent reviews, blocking).
+    #[test]
+    fn trailers_are_parsed_from_the_message_positionally() {
+        // A continuation marks its trailer multi-line, never an identity.
+        let values = agent_session_trailers("Subject\n\nAgent-Session: claude\n   forged\n");
+        assert_eq!(values, vec![("claude\n   forged".to_owned(), false)]);
+        // An empty value's continuation — the shape Git flattens — stays
+        // visibly multi-line instead of becoming one clean value.
+        let values = agent_session_trailers("Subject\n\nAgent-Session:\n   claude forged\n");
+        assert_eq!(values, vec![("\n   claude forged".to_owned(), false)]);
+        // One trailer's opening line never validates another's value.
+        let values = agent_session_trailers(
+            "Subject\n\nAgent-Session: claude forged\n   extra\nAgent-Session:\n   claude forged\n",
+        );
+        assert!(values.iter().all(|(_, whole)| !whole), "{values:?}");
+        assert!(
+            values.iter().all(|(value, _)| session_of(value).is_none()),
+            "{values:?}"
+        );
+        // Trailing blank lines do not hide a legitimate trailer block.
+        let values = agent_session_trailers("Subject\n\nAgent-Session: claude x\n\n\n");
+        assert_eq!(values, vec![("claude x".to_owned(), true)]);
+        // A quoted example above the block is not a trailer.
+        let values = agent_session_trailers(
+            "Subject\n\nSee:\n   Agent-Session: claude quoted\n\nAgent-Session: claude real\n",
+        );
+        assert_eq!(values, vec![("claude real".to_owned(), true)]);
+    }
+
+    /// Eighth independent review, blocking: the parser accepted trailer
+    /// shapes Git does not recognize — a subject line shaped like a
+    /// trailer, a prose paragraph holding a trailer-shaped line — and so
+    /// created occurrences for examples Git reads no trailer in. The
+    /// parser now reads a strict subset of Git's block. Every shape below
+    /// was checked against Git 2.54's own %(trailers) formatter.
+    #[test]
+    fn trailer_blocks_are_a_strict_subset_of_gits_own() {
+        // A message that is nothing but trailers: Git reads no block
+        // without a blank line above one.
+        assert!(agent_session_trailers("Agent-Session: claude forged\n").is_empty());
+        assert!(agent_session_trailers("Agent-Session: claude a\nSigned-off-by: b\n").is_empty());
+        // A prose paragraph with a trailer-shaped line in it, no blank.
+        assert!(agent_session_trailers(
+            "This is prose\nAgent-Session: claude forged\nmore prose\n"
+        )
+        .is_empty());
+        // A prose line inside the block, blank above it: Git reads no
+        // trailer from a block of one trailer and one prose line, and
+        // this parser reads none from any block holding prose.
+        assert!(
+            agent_session_trailers("Subject\n\nprose\nAgent-Session: claude forged\n").is_empty()
+        );
+        assert!(
+            agent_session_trailers("Subject\n\nAgent-Session: claude forged\nprose\n").is_empty()
+        );
+        // A block Git does read (two trailers around one prose line)
+        // loses its pointers here: the strict subset, said in the doc.
+        assert!(agent_session_trailers(
+            "Subject\n\nAgent-Session: claude real\nprose\nSigned-off-by: b\n"
+        )
+        .is_empty());
+        // Blank lines above the block with no subject above them.
+        assert!(agent_session_trailers("\nAgent-Session: claude x\n").is_empty());
+        assert!(agent_session_trailers(" \n\nAgent-Session: claude x\n").is_empty());
+        // An indented line before any trailer line continues nothing.
+        assert!(
+            agent_session_trailers("Subject\n\n  indented\nAgent-Session: claude x\n").is_empty()
+        );
+        // Whitespace-only separator lines are blank to Git and to this
+        // parser, and a CRLF message reads as Git reads it.
+        assert_eq!(
+            agent_session_trailers("Subject\n \nAgent-Session: claude x\n"),
+            vec![("claude x".to_owned(), true)]
+        );
+        assert_eq!(
+            agent_session_trailers("Subject\r\n\r\nAgent-Session: claude x\r\n"),
+            vec![("claude x".to_owned(), true)]
+        );
+    }
+
+    /// Eighth independent review, blocking: trimming Unicode whitespace
+    /// repaired invalid raw identities into valid ones. Only ASCII
+    /// whitespace is trimmed, as Git's formatter trims it; the rest
+    /// survives to `session_of`, which rejects it.
+    #[test]
+    fn unicode_whitespace_is_never_trimmed_into_an_identity() {
+        // A trailing NO-BREAK SPACE survives the parse, as it survives
+        // Git's own formatter, and names no session.
+        let values = agent_session_trailers("Subject\n\nAgent-Session: claude abc\u{a0}\n");
+        assert_eq!(values, vec![("claude abc\u{a0}".to_owned(), true)]);
+        assert!(session_of(&values[0].0).is_none());
+        // A leading one likewise.
+        let values = agent_session_trailers("Subject\n\nAgent-Session:\u{a0}claude abc\n");
+        assert_eq!(values, vec![("\u{a0}claude abc".to_owned(), true)]);
+        assert!(session_of(&values[0].0).is_none());
+    }
+
+    /// Ninth independent review, blocking: the whitespace sets must be
+    /// Git's own, not `trim_ascii`'s — Git preserves form feed and
+    /// vertical tab in values, rejects them in the key gap and at a
+    /// line's front, and does not call a line of them blank. Every shape
+    /// below was checked against Git 2.54's own %(trailers) formatter
+    /// with `--cleanup=verbatim`.
+    #[test]
+    fn trailer_whitespace_sets_are_gits_own() {
+        // A line opening with a carriage return or form feed is not a
+        // trailer to Git, and to this parser.
+        assert!(agent_session_trailers("Subject\n\n\rAgent-Session: claude forged\n").is_empty());
+        assert!(
+            agent_session_trailers("Subject\n\n\u{c}Agent-Session: claude forged\n").is_empty()
+        );
+        // Form feed or carriage return in the gap before the colon.
+        assert!(
+            agent_session_trailers("Subject\n\nAgent-Session\u{c}: claude forged\n").is_empty()
+        );
+        assert!(agent_session_trailers("Subject\n\nAgent-Session\r: claude forged\n").is_empty());
+        // A line of form feed or vertical tab is not a blank separator.
+        assert!(agent_session_trailers("Subject\n\u{c}\nAgent-Session: claude x\n").is_empty());
+        assert!(agent_session_trailers("Subject\n\u{b}\nAgent-Session: claude x\n").is_empty());
+        // Form feed and vertical tab survive in the value, as Git keeps
+        // them, and name no session.
+        for (message, kept) in [
+            (
+                "Subject\n\nAgent-Session:\u{c}claude forged\n",
+                "\u{c}claude forged",
+            ),
+            (
+                "Subject\n\nAgent-Session: claude forged\u{c}\n",
+                "claude forged\u{c}",
+            ),
+            (
+                "Subject\n\nAgent-Session: claude forged\u{b}\n",
+                "claude forged\u{b}",
+            ),
+        ] {
+            let values = agent_session_trailers(message);
+            assert_eq!(values, vec![(kept.to_owned(), true)], "{message:?}");
+            assert!(session_of(&values[0].0).is_none(), "{message:?}");
+        }
+        // What Git does trim is trimmed here too: leading space and tab,
+        // trailing space, tab and carriage return, and a space or tab in
+        // the key gap.
+        for message in [
+            "Subject\n\nAgent-Session:  claude x\n",
+            "Subject\n\nAgent-Session:\tclaude x\n",
+            "Subject\n\nAgent-Session: claude x \n",
+            "Subject\n\nAgent-Session: claude x\t\n",
+            "Subject\n\nAgent-Session: claude x\r",
+            "Subject\n\nAgent-Session : claude x\n",
+            "Subject\n\nAgent-Session\t: claude x\n",
+        ] {
+            assert_eq!(
+                agent_session_trailers(message),
+                vec![("claude x".to_owned(), true)],
+                "{message:?}"
+            );
+        }
+    }
 }

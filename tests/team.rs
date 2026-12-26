@@ -922,6 +922,91 @@ fn a_session_whose_id_cannot_be_shared_is_left_out_and_said() {
     assert_eq!(world.git(&alice, &["rev-list", "--count", &reference]), "1");
 }
 
+/// A Codex fork's `forked_from_id` is exposed as `parent` in session
+/// headers and message JSON, while `subagent_of()` names only the root — so
+/// `writable_id` must check the parent field itself (third independent
+/// review, blocking). A fork whose parent holds a secret-looking id is
+/// withheld from sharing and quarantined from `sessions`, exactly like a
+/// session whose own id is unsafe; the ordinary session beside it is
+/// shared as it is.
+#[test]
+fn a_codex_fork_with_an_unsafe_parent_is_withheld_and_quarantined() {
+    let world = World::new("fork-parent");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let key = ["gh", "p_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+    let folder = world.sessions(
+        "sessions",
+        &[
+            ("plain.jsonl", claude("plain", &alice, None, 100)),
+            (
+                "fork.jsonl",
+                format!(
+                    "{}\n{}\n",
+                    json!({"type":"session_meta","timestamp":"2026-10-01T10:00:00Z","payload":{
+                        "id":"fork-1","cwd":text(&alice),"model_provider":"openai","source":"cli",
+                        "originator":"codex","timestamp":"2026-10-01T10:00:00Z",
+                        "session_id":"root-safe","forked_from_id":key,
+                        "git":{"branch":"main","commit_hash":"0123456789abcdef",
+                               "repository_url":"git@git.example.net:team/widget.git"}}}),
+                    json!({"type":"turn_context","payload":{"model":"demo-codex","cwd":text(&alice)}}),
+                ),
+            ),
+        ],
+    );
+
+    // sessions: the fork's family is quarantined, no identity formatted.
+    let out = world.vessa(&alice, &["sessions", "--input", text(&folder)]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let said = stderr(&out);
+    assert!(said.contains("quarantined"), "{said}");
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), said);
+    assert!(!printed.contains("fork-1"), "{printed:?}");
+    assert!(!printed.contains(&key), "{printed:?}");
+    assert!(printed.contains("plain"), "{printed:?}");
+
+    // share: the fork is withheld, the ordinary session is shared as it is.
+    let out = world.share(&alice, &folder, &["--json", "--no-push"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let v = record(&out);
+    assert_eq!(ids(&v), ["plain"].map(String::from).into());
+    let said = stderr(&out);
+    assert!(said.contains("unsafe session id"), "{said}");
+    assert!(!said.contains(&key), "{said}");
+}
+
+/// Pi writes `parentSession` as the parent session's file path (pi-mono's
+/// session-manager), a provenance reference like `cwd` rather than an
+/// identity claim, so a pi fork with a path parent is listed and shared
+/// like any ordinary session (fourth independent review, blocking:
+/// requiring an ordinary id quarantined every legitimate persisted Pi
+/// fork).
+#[test]
+fn a_pi_fork_with_a_path_parent_is_listed_and_shared() {
+    let world = World::new("pi-path-parent");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "pi-fork.jsonl",
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session","version":3,"id":"pi-fork",
+                    "parentSession":"/home/ada/.pi/agent/sessions/2026-09-30T09-00-00Z_ab12cd.jsonl",
+                    "timestamp":"2026-09-30T12:00:00Z","cwd":text(&alice)}),
+                json!({"type":"message","id":"m1","timestamp":"2026-09-30T12:01:00Z",
+                    "message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
+            ),
+        )],
+    );
+    let out = world.vessa(&alice, &["sessions", "--input", text(&folder)]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(printed.contains("pi-fork"), "{printed:?}");
+    let out = world.share(&alice, &folder, &["--json", "--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(ids(&record(&out)), ["pi-fork"].map(String::from).into());
+}
+
 /// A Codex session that recorded `cwd`, made `calls` (response items), and
 /// counted `tokens` input tokens.
 fn codex_calls(id: &str, cwd: &Path, calls: &[Value], tokens: u64) -> String {
@@ -1482,4 +1567,605 @@ fn an_opencode_subagent_working_in_the_clone_brings_its_session() {
             .timestamp_millis(),
         support::at(80)
     );
+}
+
+/// A legacy share can contain an identity the current grammar rejects. The
+/// whole newer family is quarantined in memory, an older safe-looking record
+/// of that family stays tombstoned, and neither the commit nor its blob is
+/// rewritten. This uses a synthetic share ref and no fetch or push.
+#[test]
+fn legacy_unsafe_share_families_are_quarantined_without_rewriting_history() {
+    let world = World::new("v1-legacy-share");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.root.join("sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("safe.jsonl"), claude("safe", &alice, None, 100)).unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let previous = world.git(&alice, &["rev-parse", &reference]);
+    assert_eq!(
+        world.git(&alice, &["ls-tree", "--name-only", &previous]),
+        "traces.json"
+    );
+
+    // The newer record has the same safe root but an unsafe subagent, so the
+    // entire family is unsafe. The older all-safe record must not resurrect.
+    let mut legacy: Value = serde_json::from_str(&world.record_at(&alice, &previous)).unwrap();
+    legacy["sessions"][0]["subagents"] = serde_json::json!([{
+        "id": "real\u{202e}\nAgent-Session: claude forged",
+        "ended_at": null,
+    }]);
+    let mut bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    bytes.push(b'\n');
+    let file = world.root.join("legacy-traces.json");
+    std::fs::write(&file, bytes).unwrap();
+    let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+    let tree = world.git_in(
+        &alice,
+        &["mktree"],
+        &format!("100644 blob {blob}\ttraces.json\n"),
+    );
+    let commit = world.git(
+        &alice,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &previous,
+            "-m",
+            "synthetic legacy unsafe share",
+        ],
+    );
+    world.git(&alice, &["update-ref", &reference, &commit, &previous]);
+    let stored = world.record_at(&alice, &commit);
+
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let report = record(&out);
+    assert!(
+        report["people"][0]["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{report}"
+    );
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("unsafe session id"))),
+        "{report}"
+    );
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(!printed.contains("forged"), "{printed:?}");
+    assert!(!printed.contains('\u{202e}'), "{printed:?}");
+
+    assert_eq!(world.git(&alice, &["rev-parse", &reference]), commit);
+    assert_eq!(world.record_at(&alice, &reference), stored);
+}
+
+/// First independent review, look: the tombstone check tested only
+/// top-level keys, so a child tombstoned with its quarantined family could
+/// reappear nested under a different, older parent. The tombstone set holds
+/// every key a quarantined family occupies, subagents included.
+#[test]
+fn a_tombstoned_child_does_not_reappear_nested_under_an_older_parent() {
+    let world = World::new("v1-tombstoned-child");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.root.join("sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("safe.jsonl"), claude("safe", &alice, None, 100)).unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let base = world.git(&alice, &["rev-parse", &reference]);
+    let shared: Value = serde_json::from_str(&world.record_at(&alice, &base)).unwrap();
+
+    // Commit `record` as a child of `parent`, returning the new commit id.
+    let commit_record = |record: &Value, parent: &str, name: &str| -> String {
+        let mut bytes = serde_json::to_vec_pretty(record).unwrap();
+        bytes.push(b'\n');
+        let file = world.root.join(format!("record-{name}.json"));
+        std::fs::write(&file, bytes).unwrap();
+        let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+        let tree = world.git_in(
+            &alice,
+            &["mktree"],
+            &format!("100644 blob {blob}\ttraces.json\n"),
+        );
+        world.git(&alice, &["commit-tree", &tree, "-p", parent, "-m", name])
+    };
+
+    // The older record: the same safe family, now with the child nested.
+    let mut older = shared.clone();
+    older["sessions"][0]["subagents"] = serde_json::json!([{"id": "child-0001", "ended_at": null}]);
+    let older_commit = commit_record(&older, &base, "older safe family with child");
+
+    // The newer record: the family's own id is unsafe, so the whole family
+    // is quarantined and every key it occupies — the child's included — is
+    // tombstoned.
+    let mut newer = older.clone();
+    newer["sessions"][0]["id"] = serde_json::json!("unsafe\u{202e}identity");
+    let newer_commit = commit_record(&newer, &older_commit, "newer unsafe family");
+    world.git(&alice, &["update-ref", &reference, &newer_commit, &base]);
+
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    let report = record(&out);
+    // The unsafe family is left out with its warning…
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("unsafe session id"))),
+        "{report}"
+    );
+    // …and the tombstoned child does not reappear nested under the older,
+    // safe parent. Before the fix the insertion check tested only
+    // top-level keys and the child came back under it.
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(!printed.contains("child-0001"), "{printed:?}");
+}
+
+/// Second independent review, blocking: a tombstone suppresses only older
+/// shares. A newer corrected share that legitimately lists a child an older
+/// quarantined family also occupied keeps that child — in `team`'s reading
+/// and in `share`'s publish decision. The post-loop filter that applied
+/// every historical tombstone to every family stripped it instead, and made
+/// `share` republish the unchanged correction on every run.
+#[test]
+fn a_newer_corrected_share_keeps_its_child_and_is_not_republished() {
+    let world = World::new("v1-corrected-share-keeps-child");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    // The local sessions: the safe family with its child, exactly as the
+    // corrected record below lists them.
+    let folder = world.root.join("sessions");
+    let subagents = folder.join("safe").join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(folder.join("safe.jsonl"), claude("safe", &alice, None, 100)).unwrap();
+    std::fs::write(
+        subagents.join("agent-child.jsonl"),
+        subagent("safe", "child-0001", &alice, 50),
+    )
+    .unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let base = world.git(&alice, &["rev-parse", &reference]);
+    let shared: Value = serde_json::from_str(&world.record_at(&alice, &base)).unwrap();
+    assert!(
+        format!("{shared}").contains("child-0001"),
+        "the base record lists the child: {shared}"
+    );
+
+    // Commit `record` as a child of `parent`, returning the new commit id.
+    let commit_record = |record: &Value, parent: &str, name: &str| -> String {
+        let mut bytes = serde_json::to_vec_pretty(record).unwrap();
+        bytes.push(b'\n');
+        let file = world.root.join(format!("record-{name}.json"));
+        std::fs::write(&file, bytes).unwrap();
+        let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+        let tree = world.git_in(
+            &alice,
+            &["mktree"],
+            &format!("100644 blob {blob}\ttraces.json\n"),
+        );
+        world.git(&alice, &["commit-tree", &tree, "-p", parent, "-m", name])
+    };
+
+    // The older record: the family's own id is unsafe, so the whole family
+    // is quarantined and every key it occupies — the child's included — is
+    // tombstoned.
+    let mut older = shared.clone();
+    older["sessions"][0]["id"] = serde_json::json!("unsafe\u{202e}identity");
+    let older_commit = commit_record(&older, &base, "older unsafe family");
+
+    // The newer record: the correction — the safe family again, with the
+    // same child, as the local sessions still are.
+    let newer_commit = commit_record(&shared, &older_commit, "newer corrected family");
+    world.git(&alice, &["update-ref", &reference, &newer_commit, &base]);
+
+    // team: the newest word wins — the corrected family keeps its child…
+    // (exit 4, partial: the older record's quarantine is warned about.)
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(printed.contains("child-0001"), "{printed:?}");
+    // …while the older record's quarantine is still warned about.
+    let report = record(&out);
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("unsafe session id"))),
+        "{report}"
+    );
+
+    // share: the current sessions are unchanged from the corrected record,
+    // so nothing new is published — the ref does not move and no fourth
+    // commit appears. With the post-loop filter the stripped latest family
+    // differed from the current one and every share republished. (Exit 4,
+    // partial: the older share's quarantine is still reported.)
+    let again = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(again.status.code(), Some(4), "{}", stderr(&again));
+    assert_eq!(world.git(&alice, &["rev-parse", &reference]), newer_commit);
+    assert_eq!(world.git(&alice, &["rev-list", "--count", &reference]), "3");
+}
+
+/// A legacy share's agent name is output metadata, not a new identity to
+/// validate by rewriting it. A secret-looking name remains in the immutable
+/// record but is visibly redacted in every team projection, including group
+/// keys. Synthetic token only; no fetch, push, or real credential is used.
+#[test]
+fn legacy_secret_looking_agent_names_are_visibly_redacted_without_rewriting_history() {
+    let world = World::new("legacy-secret-agent");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.root.join("sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("safe.jsonl"), claude("safe", &alice, None, 100)).unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let previous = world.git(&alice, &["rev-parse", &reference]);
+
+    // Built at runtime from pieces so no secret-shaped literal sits in
+    // the source (repository convention; push protection flags literals).
+    let secret = ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+    let mut legacy: Value = serde_json::from_str(&world.record_at(&alice, &previous)).unwrap();
+    legacy["sessions"][0]["agent"] = serde_json::json!(secret);
+    let mut bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    bytes.push(b'\n');
+    let file = world.root.join("legacy-secret-agent.json");
+    std::fs::write(&file, bytes).unwrap();
+    let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+    let tree = world.git_in(
+        &alice,
+        &["mktree"],
+        &format!("100644 blob {blob}\ttraces.json\n"),
+    );
+    let commit = world.git(
+        &alice,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &previous,
+            "-m",
+            "synthetic legacy secret-looking agent",
+        ],
+    );
+    world.git(&alice, &["update-ref", &reference, &commit, &previous]);
+    let stored = world.record_at(&alice, &commit);
+
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = record(&out);
+    let sessions = report["people"][0]["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "raw identities must not be merged: {report}"
+    );
+    assert!(
+        sessions
+            .iter()
+            .any(|session| session["agent"] == "[redacted]"),
+        "{report}"
+    );
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(printed.contains("[redacted]"), "{printed:?}");
+    assert!(!printed.contains(&secret), "{printed:?}");
+
+    let out = world.vessa(&alice, &["team", "--by", "agent", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = record(&out);
+    assert!(
+        report["people"][0]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["agent"] == "[redacted]"),
+        "{report}"
+    );
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "raw identities must not be merged: {report}"
+    );
+    let redacted = groups
+        .iter()
+        .find(|group| group["key"] == "[redacted]")
+        .unwrap();
+    assert_eq!(redacted["sessions"], 1, "{report}");
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(!printed.contains(&secret), "{printed:?}");
+
+    let out = world.vessa(&alice, &["team", "--by", "agent", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(printed.contains("[redacted]"), "{printed:?}");
+    assert!(!printed.contains(&secret), "{printed:?}");
+
+    assert_eq!(world.git(&alice, &["rev-parse", &reference]), commit);
+    assert_eq!(world.record_at(&alice, &reference), stored);
+}
+
+/// WP-03 correction companion: a legacy share is hostile input, and every
+/// untrusted string it carries — not only the agent name — is visibly
+/// redacted in team projections, while the immutable record, the raw
+/// identity keys and the grouping built from them stay unchanged. Each
+/// field gets its own synthetic canary, so a leak names its field; the
+/// branch and start canaries hide a character a terminal does not show
+/// inside the token, which the scrub judges as a terminal shows it. Two
+/// limitation kinds redact to the same marker and pin the summed total.
+/// Synthetic tokens only; no fetch, push, or real credential is used.
+#[test]
+fn legacy_secret_looking_metadata_is_visibly_redacted_without_rewriting_history() {
+    let world = World::new("legacy-secret-metadata");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.root.join("sessions");
+    // Two sessions, so grouping on the raw values can be told apart from
+    // merging: one keeps a legitimate branch, the other is corrupted below.
+    // The corrupted one carries a subagent, for the subagent fields.
+    let session = "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e";
+    let agent = "9f86d081884c7d659a2feaa0c55ad015";
+    let subagents = folder.join(session).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(
+        folder.join("safe.jsonl"),
+        claude("safe", &alice, Some("feat/safe"), 100),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join(format!("{session}.jsonl")),
+        claude(session, &alice, Some("fix/other"), 100),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join(format!("agent-{agent}.jsonl")),
+        subagent(session, agent, &alice, 70),
+    )
+    .unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let previous = world.git(&alice, &["rev-parse", &reference]);
+
+    // Synthetic canaries, each built at runtime from pieces so no
+    // secret-shaped literal sits in the source (repository convention;
+    // push protection flags literals). The runtime strings are unchanged,
+    // so the redaction vectors exercise exactly what they did before.
+    let branch = ["ghp_", "0123456789abcd\u{202e}efghijklmnopqrstuvwxyz"].concat();
+    let started = ["glpat-", "0123456789ab\u{1b}cdefghij"].concat();
+    let ended = ["xox", "b-1234567890-Ab3dE5gH7jK9mN1pQ3sT5vW7"].concat();
+    let sub_ended = ["3f9a1c0b7e2d4f6a8b1c3d5e7f9a0b2c", ".Xk9Qm2Lp7RtA4nWz"].concat();
+    let kind = ["AKIA", "Q3SWZ7YT2NB5XK4M"].concat();
+    let kind2 = ["ASIA", "Q3SWZ7YT2NB5XK4M"].concat();
+    let name = ["sk-proj-", "Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3h"].concat();
+    let email = ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz@example.org"].concat();
+    let shared_at = ["xox", "p-1234567890-Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9"].concat();
+    let canaries = [
+        branch.clone(),
+        started.clone(),
+        ended.clone(),
+        sub_ended.clone(),
+        kind.clone(),
+        kind2.clone(),
+        name.clone(),
+        email.clone(),
+        shared_at.clone(),
+    ];
+
+    let mut legacy: Value = serde_json::from_str(&world.record_at(&alice, &previous)).unwrap();
+    let corrupted = legacy["sessions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["id"] == session)
+        .unwrap();
+    corrupted["branch"] = serde_json::json!(branch);
+    corrupted["started_at"] = serde_json::json!(started);
+    corrupted["ended_at"] = serde_json::json!(ended);
+    corrupted["subagents"][0]["ended_at"] = serde_json::json!(sub_ended);
+    let mut limitations = serde_json::Map::new();
+    limitations.insert(kind.to_owned(), serde_json::json!(2));
+    limitations.insert(kind2.to_owned(), serde_json::json!(3));
+    limitations.insert("malformed_record".to_owned(), serde_json::json!(1));
+    corrupted["limitations"] = serde_json::Value::Object(limitations);
+    corrupted["partial"] = serde_json::json!(true);
+    legacy["person"]["name"] = serde_json::json!(name);
+    legacy["person"]["email"] = serde_json::json!(email);
+    legacy["shared_at"] = serde_json::json!(shared_at);
+    let mut bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+    bytes.push(b'\n');
+    let file = world.root.join("legacy-secret-metadata.json");
+    std::fs::write(&file, bytes).unwrap();
+    let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+    let tree = world.git_in(
+        &alice,
+        &["mktree"],
+        &format!("100644 blob {blob}\ttraces.json\n"),
+    );
+    let commit = world.git(
+        &alice,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &previous,
+            "-m",
+            "synthetic legacy secret-looking metadata",
+        ],
+    );
+    world.git(&alice, &["update-ref", &reference, &commit, &previous]);
+    let stored = world.record_at(&alice, &commit);
+
+    // No canary — whole, or as a terminal shows it with its hidden
+    // characters removed — and no raw hidden character may reach any output
+    // form. JSON escapes some controls itself, so both forms are checked.
+    let check = |out: &Output| {
+        let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(out));
+        for canary in &canaries {
+            let shown: String = canary
+                .chars()
+                .filter(|c| *c != '\u{202e}' && *c != '\u{1b}')
+                .collect();
+            assert!(
+                !printed.contains(canary.as_str()),
+                "leaked {canary:?}: {printed:?}"
+            );
+            assert!(!printed.contains(&shown), "leaked {shown:?}: {printed:?}");
+        }
+        assert!(!printed.contains('\u{202e}'), "{printed:?}");
+        assert!(!printed.contains('\u{1b}'), "{printed:?}");
+        printed
+    };
+
+    // JSON, by person: every projected field redacted, legitimate values kept.
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let report = record(&out);
+    check(&out);
+    let person = &report["people"][0];
+    assert_eq!(person["name"], "[redacted]", "{report}");
+    assert_eq!(person["email"], "[redacted]@example.org", "{report}");
+    assert_eq!(person["shared_at"], "[redacted]", "{report}");
+    assert_eq!(
+        person["key"],
+        reference.trim_start_matches("refs/vessa/traces/"),
+        "{report}"
+    );
+    let sessions = person["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "raw identities must not be merged: {report}"
+    );
+    let corrupted = sessions.iter().find(|s| s["id"] == session).unwrap();
+    assert_eq!(corrupted["branch"], "[redacted]", "{report}");
+    assert_eq!(corrupted["started_at"], "[redacted]", "{report}");
+    assert_eq!(corrupted["ended_at"], "[redacted]", "{report}");
+    assert_eq!(
+        corrupted["subagents"][0]["ended_at"], "[redacted]",
+        "{report}"
+    );
+    assert_eq!(
+        corrupted["limitations"],
+        serde_json::json!({ "[redacted]": 5, "malformed_record": 1 }),
+        "two hostile kinds redacting to one marker keep their total, summed: {report}"
+    );
+    let safe = sessions.iter().find(|s| s["id"] == "safe").unwrap();
+    assert_eq!(
+        safe["branch"], "feat/safe",
+        "legitimate values kept: {report}"
+    );
+    assert_ne!(safe["started_at"], "[redacted]", "{report}");
+
+    // JSON, by branch: the raw keys still group apart, and only their
+    // display is redacted.
+    let out = world.vessa(&alice, &["team", "--by", "branch", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let report = record(&out);
+    check(&out);
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "raw branch keys must not be merged: {report}"
+    );
+    let redacted_group = groups.iter().find(|g| g["key"] == "[redacted]").unwrap();
+    assert_eq!(redacted_group["sessions"], 1, "{report}");
+    let safe_group = groups.iter().find(|g| g["key"] == "feat/safe").unwrap();
+    assert_eq!(safe_group["sessions"], 1, "{report}");
+
+    // JSON, by week: the corrupted start is not a time, so it groups as
+    // undated rather than leaking its value.
+    let out = world.vessa(&alice, &["team", "--by", "week", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let report = record(&out);
+    check(&out);
+    let groups = report["groups"].as_array().unwrap();
+    assert!(groups.iter().any(|g| g["key"].is_null()), "{report}");
+
+    // JSON, by agent: the agent names are unchanged and legitimate.
+    let out = world.vessa(&alice, &["team", "--by", "agent", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    check(&out);
+
+    // Text, by person and by branch: the same redaction, visibly escaped.
+    let out = world.vessa(&alice, &["team", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let printed = check(&out);
+    assert!(printed.contains("[redacted]"), "{printed:?}");
+    let out = world.vessa(&alice, &["team", "--by", "branch", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let printed = check(&out);
+    assert!(printed.contains("[redacted]"), "{printed:?}");
+
+    assert_eq!(world.git(&alice, &["rev-parse", &reference]), commit);
+    assert_eq!(world.record_at(&alice, &reference), stored);
+}
+
+/// WP-00 finding V1 companion pin, for the ratified D-07 id grammar: the ids
+/// `share` writes must keep including the legitimate ones — an ordinary
+/// session id, and a Claude Code subagent's compound `<session>/<agentId>`
+/// that vessa itself writes. `writable_id` is the gate; this pins both shapes
+/// through the whole share, with synthetic fixtures only.
+#[test]
+fn legitimate_ordinary_and_compound_ids_are_shared_as_they_are() {
+    let world = World::new("v1-legitimate-ids");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    // An ordinary session id, UUID-shaped as Claude Code writes them.
+    let ordinary = "a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
+    // A Claude Code subagent of a second session, named `<session>/<agentId>`.
+    let session = "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e";
+    let agent = "9f86d081884c7d659a2feaa0c55ad015";
+    let compound = format!("{session}/{agent}");
+    let folder = world.root.join("sessions");
+    let subagents = folder.join(session).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(
+        folder.join("ordinary.jsonl"),
+        claude(ordinary, &alice, None, 100),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join(format!("{session}.jsonl")),
+        claude(session, &alice, None, 100),
+    )
+    .unwrap();
+    std::fs::write(
+        subagents.join(format!("agent-{agent}.jsonl")),
+        subagent(session, agent, &alice, 70),
+    )
+    .unwrap();
+    let out = world.share(&alice, &folder, &["--json", "--no-push"]);
+    // Nothing withheld: both ids are writable as they are.
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v = record(&out);
+    assert_eq!(
+        ids(&v),
+        [ordinary, session].map(String::from).into_iter().collect()
+    );
+    // The subagent is shared by its compound id, nested under its session.
+    let parent = v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session)
+        .unwrap();
+    assert_eq!(parent["subagents"][0]["id"], compound.as_str());
+    let said = stderr(&out);
+    assert!(!said.contains("not shared"), "{said}");
+    assert!(!said.contains("[redacted]"), "{said}");
 }

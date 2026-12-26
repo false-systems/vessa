@@ -867,6 +867,161 @@ fn post_commit_skips_invalid_pointers_but_keeps_valid_ones() {
     assert!(!stderr(&out).contains(".invalid"));
 }
 
+/// Eighth independent review, blocking: the parser read trailers out of
+/// messages Git does not recognize as carrying any, and trimmed Unicode
+/// whitespace into a valid-looking identity. A commit whose whole message
+/// is a trailer-shaped line, whose one paragraph holds a trailer-shaped
+/// line among prose, or whose trailer value ends in a NO-BREAK SPACE
+/// names no session — as Git itself reads no valid pointer there.
+#[test]
+fn a_trailer_shaped_line_outside_gits_block_names_no_session() {
+    let world = World::new("subject-trailer");
+    let widget = world.clone("widget");
+    for message in [
+        "Agent-Session: claude in-repo",
+        "See the example below\nAgent-Session: claude in-repo",
+    ] {
+        world.git(&widget, &["commit", "-q", "--allow-empty", "-m", message]);
+        let out = world.vessa(&widget, &["hook", "post-commit"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(
+            !widget.join(".git/false/occurrences").exists(),
+            "a message Git reads no trailer in named a session: {message:?}"
+        );
+    }
+    // A trailer value whose raw identity ends in a NO-BREAK SPACE is not
+    // trimmed into a valid one.
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Subject",
+            "-m",
+            "Agent-Session: claude in-repo\u{a0}",
+        ],
+    );
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!widget.join(".git/false/occurrences").exists());
+    // A trailer value ending in a form feed is not trimmed into a valid
+    // one either: Git preserves the form feed in the value (ninth
+    // independent review, blocking). Verbatim cleanup, so the byte
+    // reaches the recorded message.
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--cleanup=verbatim",
+            "-m",
+            "Subject",
+            "-m",
+            "Agent-Session: claude in-repo\u{c}",
+        ],
+    );
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!widget.join(".git/false/occurrences").exists());
+}
+
+/// Git's `unfold` trailer option must not turn two raw fragments into a new
+/// valid-looking identity. The continuation remains part of the untrusted
+/// value and quarantines it; an ordinary valid pointer on the same commit is
+/// still emitted, and the commit's own bytes are never rewritten.
+#[test]
+fn post_commit_rejects_indented_identity_fragments() {
+    let world = World::new("post-continuation");
+    let widget = world.clone("widget");
+    let message = world.root.join("continuation-message");
+    std::fs::write(
+        &message,
+        "Replay.\n\nAgent-Session: claude\n   forged\nAgent-Session: claude valid (1 message)\n",
+    )
+    .unwrap();
+    world.git(
+        &widget,
+        &["commit", "-q", "--allow-empty", "-F", text(&message)],
+    );
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("invalid or malformed Agent-Session"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("forged"), "{}", stderr(&out));
+
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let dir = widget.join(".git/false/occurrences");
+    assert!(dir.join(format!("claude-valid-{head}.json")).is_file());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let body = world.git(&widget, &["show", "-s", "--format=%B", "HEAD"]);
+    assert!(
+        body.contains("Agent-Session: claude\n   forged"),
+        "{body:?}"
+    );
+}
+
+/// Git flattens an EMPTY value's continuation into the value even without
+/// `unfold` (third independent review, blocking): a commit reading
+/// `Agent-Session:` followed by an indented line reports one clean value,
+/// so the continuation check alone cannot catch it. The message here also
+/// quotes the same value as an indented example in its body — the shape
+/// that defeated matching reported values against message lines (fourth
+/// independent review, blocking) — so the refusal keys on the shape
+/// itself: no occurrence is emitted for the flattened value, the skip is
+/// said, and an ordinary valid pointer on the same commit is still
+/// emitted.
+#[test]
+fn post_commit_rejects_a_continuation_git_flattens_into_an_empty_value() {
+    let world = World::new("post-flattened");
+    let widget = world.clone("widget");
+    let message = world.root.join("flattened-message");
+    std::fs::write(
+        &message,
+        "Replay.\n\nBody quoting an example:\n   Agent-Session: claude forged (1 message)\n\nAgent-Session:\n   claude forged (1 message)\nAgent-Session: claude valid (1 message)\n",
+    )
+    .unwrap();
+    world.git(
+        &widget,
+        &["commit", "-q", "--allow-empty", "-F", text(&message)],
+    );
+    // The precondition of the attack: Git itself reports the flattened
+    // value as one clean line.
+    let reported = world.git(
+        &widget,
+        &[
+            "show",
+            "-s",
+            "--format=%(trailers:key=Agent-Session,key_value_separator=%x3a)",
+            "HEAD",
+            "--",
+        ],
+    );
+    assert!(
+        reported.contains("Agent-Session:claude forged (1 message)"),
+        "{reported:?}"
+    );
+
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("invalid or malformed Agent-Session"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("forged"), "{}", stderr(&out));
+
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let dir = widget.join(".git/false/occurrences");
+    assert!(dir.join(format!("claude-valid-{head}.json")).is_file());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn post_commit_stops_waiting_for_a_stalled_git() {
@@ -1081,8 +1236,7 @@ fn the_hook_never_stops_a_commit_and_says_why_it_added_nothing() {
     );
     assert!(!message.contains(&key));
     assert!(
-        stderr(&out)
-            .contains("1 agent session of this clone has an id that reads as a secret or a path"),
+        stderr(&out).contains("1 agent session of this clone has an unsafe session id"),
         "{}",
         stderr(&out)
     );
@@ -2025,4 +2179,239 @@ fn what_a_commit_says_of_its_sessions_is_printed_scrubbed() {
         assert!(!printed.contains(&key), "{printed}");
         assert!(printed.contains("[redacted]"), "{printed}");
     }
+}
+
+/// The message every V1 flow below starts from.
+const ORIGINAL_MESSAGE: &str = "Fix the widget.\n";
+
+/// A synthetic Claude transcript whose session id is `id`, with one person's
+/// message at 10:05 in `cwd`: the id is written into the JSON escaped, as a
+/// transcript holds it, and read back as the raw characters.
+fn claude_with_id(id: &str, cwd: &Path) -> String {
+    let user = json!({"type":"user","uuid":"u-hostile","sessionId":id,"cwd":text(cwd),
+        "timestamp":at("10:05:00"),"entrypoint":"cli","isSidechain":false,
+        "message":{"role":"user","content":"Run the checks."}});
+    let reply = json!({"type":"assistant","uuid":"a-hostile","requestId":"req_hostile",
+        "sessionId":id,"cwd":text(cwd),"timestamp":at("10:05:30"),"isSidechain":false,
+        "message":{"id":"msg_01hostile","role":"assistant","model":"demo-model",
+            "content":[{"type":"text","text":"Done."}],
+            "usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}});
+    format!("{user}\n{reply}\n")
+}
+
+/// What the message side of the V1 flow made of one hostile id: the hook's
+/// exit and both its streams, the commit message it wrote, and every
+/// trailer git parses from the committed message — all keys, with no
+/// `key=` filter, so a different-key forging cannot hide from a
+/// key-filtered check.
+struct MessageSide {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    message: String,
+    /// Every trailer git parses, any key, one per line.
+    parsed: String,
+}
+
+/// Run `prepare-commit-msg` on a clone whose one session carries `hostile`
+/// as its id, commit the resulting message as git would, and read back what
+/// git itself parses of its trailers.
+fn message_side_of(name: &str, hostile: &str) -> MessageSide {
+    let world = World::new(name);
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[("hostile.jsonl", claude_with_id(hostile, &widget))],
+    );
+    let (message, out) = world.prepare(&widget, &folder, ORIGINAL_MESSAGE, &["message"]);
+    let file = world.root.join("v1-message");
+    std::fs::write(&file, &message).unwrap();
+    world.git(
+        &widget,
+        &["commit", "-q", "--allow-empty", "-F", text(&file)],
+    );
+    let parsed = world.git(
+        &widget,
+        &[
+            "show",
+            "-s",
+            "--format=%(trailers:unfold,key_value_separator=%x3a)",
+            "HEAD",
+            "--",
+        ],
+    );
+    MessageSide {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: stderr(&out),
+        message,
+        parsed,
+    }
+}
+
+/// WP-00 finding V1, message side, ratified D-07 behavior.
+///
+/// A session id a transcript controls must not reach the commit message as
+/// raw lines or as trailers git parses. Two vectors retain the original
+/// attack: a same-key forging (an ESC and a newline that forge a second
+/// `Agent-Session` line) and a different-key one (a newline that forges a
+/// `Signed-off-by` trailer), which any `key=Agent-Session`-filtered check
+/// would miss. The assertions are the safety invariants — no control
+/// character on either stream or in the message, no attacker-created message
+/// line, and no attacker-created trailer, key or value in git's own all-key
+/// parse; at most the one intended `Agent-Session` pointer may be emitted,
+/// or the id rejected safely with a visible gap.
+#[test]
+fn a_transcript_controlled_session_id_cannot_inject_lines_or_trailers() {
+    // Every violation found, across both vectors, so one run shows them all.
+    let mut violations: Vec<String> = Vec::new();
+    for (name, hostile) in [
+        // An ESC sequence and a newline forging a second Agent-Session line.
+        ("same-key", "real\u{1b}[31m\nAgent-Session: claude forged"),
+        // A newline forging a trailer of a different key, no controls.
+        ("different-key", "real\nSigned-off-by: forged"),
+    ] {
+        let seen = message_side_of(name, hostile);
+        let raw = |text: &str| text.chars().any(|c| c.is_control() && c != '\n');
+        if seen.code != Some(0) {
+            violations.push(format!(
+                "{name}: hook exit {:?}, and it never stops a commit",
+                seen.code
+            ));
+        }
+        for (stream, text) in [("stdout", &seen.stdout), ("stderr", &seen.stderr)] {
+            if raw(text) {
+                violations.push(format!(
+                    "{name}: raw control character on hook {stream}: {text:?}"
+                ));
+            }
+        }
+        if raw(&seen.message) {
+            violations.push(format!(
+                "{name}: raw control character in the commit message: {:?}",
+                seen.message
+            ));
+        }
+        // No forged message line: every line is blank, the original line,
+        // or an Agent-Session pointer line — and at most one pointer line.
+        let pointers = seen
+            .message
+            .lines()
+            .filter(|line| line.starts_with("Agent-Session: "))
+            .count();
+        if pointers > 1 {
+            violations.push(format!(
+                "{name}: {pointers} Agent-Session pointer lines from one session: {:?}",
+                seen.message
+            ));
+        }
+        for line in seen.message.lines() {
+            if !line.trim().is_empty()
+                && line != ORIGINAL_MESSAGE.trim_end()
+                && !line.starts_with("Agent-Session: ")
+            {
+                violations.push(format!(
+                    "{name}: forged message line {line:?} in {:?}",
+                    seen.message
+                ));
+            }
+        }
+        // Git's own parse, every key: at most one trailer, an Agent-Session
+        // one, holding no attacker-created key, value or control character.
+        let parsed: Vec<&str> = seen
+            .parsed
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect();
+        if parsed.len() > 1 {
+            violations.push(format!(
+                "{name}: git parses {} trailers from one session: {:?}",
+                parsed.len(),
+                seen.parsed
+            ));
+        }
+        for line in &parsed {
+            if !line.starts_with("Agent-Session:") {
+                violations.push(format!(
+                    "{name}: git parses an attacker-created trailer key: {line:?}"
+                ));
+            }
+            if line.contains("forged") {
+                violations.push(format!(
+                    "{name}: git parses an attacker-created trailer value: {line:?}"
+                ));
+            }
+            if raw(line) {
+                violations.push(format!(
+                    "{name}: raw control character in a parsed trailer: {line:?}"
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "V1: transcript-controlled id reached the commit message:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// WP-00 finding V1, occurrence half, ratified D-07 behavior.
+///
+/// `post-commit` emits occurrences only for raw trailer values that pass the
+/// same grammar, never for words flattened out of a transcript-controlled
+/// id. Occurrences are pointers, not causation proof: this test claims no
+/// push bypass, only that a transcript-controlled id cannot create
+/// occurrences beyond the one intended pointer — emitted, or the id rejected
+/// safely with a visible gap.
+#[test]
+fn a_transcript_controlled_session_id_cannot_forge_occurrences() {
+    let world = World::new("v1-id-occurrences");
+    let widget = world.clone("widget");
+    // A newline followed by a forged trailer, inside the one session id.
+    let hostile = "real\nAgent-Session: claude forged";
+    let folder = world.sessions(
+        "sessions",
+        &[("hostile.jsonl", claude_with_id(hostile, &widget))],
+    );
+    let (message, out) = world.prepare(&widget, &folder, ORIGINAL_MESSAGE, &["message"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // Commit whatever the hook wrote, as git would, and emit the trace.
+    let file = world.root.join("v1-message");
+    std::fs::write(&file, &message).unwrap();
+    world.git(
+        &widget,
+        &["commit", "-q", "--allow-empty", "-F", text(&file)],
+    );
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // Both streams stay terminal-safe, as the message side requires.
+    for (stream, text) in [
+        ("stdout", String::from_utf8_lossy(&out.stdout).into_owned()),
+        ("stderr", stderr(&out)),
+    ] {
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "V1: raw control character on post-commit's {stream}: {text:?}"
+        );
+    }
+    let dir = widget.join(".git/false/occurrences");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    // One session of this clone: at most one occurrence, and none naming a
+    // session the transcript injected.
+    assert!(
+        names.len() <= 1,
+        "V1: a transcript-controlled id created extra occurrences: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.contains("forged")),
+        "V1: an occurrence names a session the transcript injected: {names:?}"
+    );
 }

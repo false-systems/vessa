@@ -3,10 +3,10 @@
 //! What people paste to agents, and what tools print back, includes
 //! credentials, and Vessa is the one reader of agent conversations: what it
 //! prints is what every agent that reads them through it sees. So a token
-//! that looks like a secret becomes `[redacted]` before it is printed. The
-//! original is never printed, logged or kept; only how many were redacted,
-//! by rule, is said. `vessa messages --raw` alone prints the words as
-//! written.
+//! that looks like a secret becomes `[redacted]` before it is printed as
+//! terminal text. Data-only JSON records preserve their evidence for machine
+//! consumers and are not terminal-safe text; `vessa messages --raw` is the
+//! explicit raw text mode.
 //!
 //! The rules: known key prefixes, JWTs, PEM private key blocks, an id and
 //! a secret joined by a dot, a long token mixing capitals, lower case and
@@ -119,6 +119,36 @@ impl Redactions {
     }
 }
 
+/// Whether scrubbing would change `text`. This is the session-id grammar's
+/// invariant: quarantine refuses any id a scrub would change, so a surviving
+/// id is byte-identical to its redacted form and the raw identity can stay
+/// the identity (team.rs `projected_shared`).
+pub(crate) fn would_change(text: &str) -> bool {
+    !marked(text).1.is_empty()
+}
+
+/// Scrub a whole untrusted string, then make it visible and safe for one
+/// terminal rendering. No character is silently filtered out or joined to its
+/// neighbor; [`crate::render::escape`] preserves the distinction between the
+/// original bytes and their visible escapes.
+pub fn for_terminal(text: &str) -> String {
+    let mut found = Redactions::default();
+    crate::render::escape(&found.text(text))
+}
+
+/// A cwd's final component for terminal display. Secret redaction judges the
+/// whole path before the cut, so cutting cannot expose a fragment of a secret.
+/// The cut uses the redacted data's own path semantics; escaping afterwards
+/// cannot mistake an escape's backslash for a Windows path separator and drop
+/// the rest. The retained component is visibly escaped, never filtered.
+pub fn file_name_for_terminal(text: &str) -> String {
+    let scrubbed = Redactions::default().text(text);
+    match std::path::Path::new(&scrubbed).file_name() {
+        Some(name) => crate::render::escape(&name.to_string_lossy()),
+        None => crate::render::escape(&scrubbed),
+    }
+}
+
 /// The end of a text, as a message carries the reply it follows.
 #[derive(Debug, Default)]
 pub struct Tail {
@@ -184,8 +214,8 @@ pub fn report(report: &mut Report) -> Redactions {
 /// `text` with each secret-looking token replaced by `[redacted]`, and
 /// where each marker stands in what is returned, with its rule. The rules
 /// judge the text as a terminal shows it: without the control and
-/// bidirectional formatting characters [`crate::render::for_terminal`]
-/// drops, line breaks aside. So a key split by one is judged whole, and
+/// bidirectional formatting characters [`crate::render::shown`] does not
+/// allow, line breaks aside. So a key split by one is judged whole, and
 /// what hides inside it is replaced with it.
 fn marked(text: &str) -> (String, Vec<(usize, &'static str)>) {
     let hidden = |c: char| c != '\n' && !crate::render::shown(c);
@@ -301,15 +331,16 @@ fn tokens(text: &str) -> Vec<(usize, usize, &'static str)> {
         let run = &text[start..stop];
         let after = previous.map(|(s, e)| (&text[s..e], &text[e..start]));
         previous = Some((start, stop));
-        let Some((len, rule)) = secret(run, after) else {
+        let Some((offset, len, rule)) = secret(run, after) else {
             continue;
         };
-        found.push((start, start + len, rule));
-        if len < run.len() {
-            // A key's known prefix opened the run: the rest of it, past what
-            // joins them (`/`, `.`), is judged as a token of its own.
-            previous = Some((start, start + len));
-            i = start + len;
+        found.push((start + offset, start + offset + len, rule));
+        if offset + len < run.len() {
+            // A key's known prefix opened the run or one of its `/` pieces:
+            // the rest of it, past what joins them (`/`, `.`), is judged as
+            // a token of its own.
+            previous = Some((start + offset, start + offset + len));
+            i = start + offset + len;
             while i < stop && !bytes[i].is_ascii_alphanumeric() {
                 i += 1;
             }
@@ -327,8 +358,12 @@ fn token_byte(byte: u8) -> bool {
 /// How much of `run` is a secret, if any, and the rule that says so: a
 /// known key prefix, a JWT, a key of a vendor not named by its shape, or a
 /// long mixed token right after a word that names a secret (`after`: that
-/// word, and what stands between).
-fn secret(run: &str, after: Option<(&str, &str)>) -> Option<(usize, &'static str)> {
+/// word, and what stands between). The offset is within `run`: a vendor
+/// prefix can open a piece after a `/` — a path component or a compound
+/// id's child — where the run's head never sees it (first independent
+/// review, blocking: `/work/ghp_…` printed its basename raw, and the
+/// compound `safe/ghp_…` survived whole-id scrubbing).
+fn secret(run: &str, after: Option<(&str, &str)>) -> Option<(usize, usize, &'static str)> {
     let head = &run[..run
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .unwrap_or(run.len())];
@@ -344,15 +379,15 @@ fn secret(run: &str, after: Option<(&str, &str)>) -> Option<(usize, &'static str
         && parts.len() == 3
         && parts.iter().all(|p| p.len() >= 10 && base64url(p))
     {
-        return Some((run.len(), "jwt"));
+        return Some((0, run.len(), "jwt"));
     }
     if let Some(rule) = known_prefix(head) {
-        return Some((head.len(), rule));
+        return Some((0, head.len(), rule));
     }
     // A key of a vendor not named here, alone: an id and a secret joined by
     // a dot, or a long token mixing capitals, lower case and digits.
     if dotted_key(run) {
-        return Some((run.len(), "id_and_secret"));
+        return Some((0, run.len(), "id_and_secret"));
     }
     // Preserve the more specific evidence when both rules match. This changes
     // attribution, not which bytes are redacted or how many occurrences exist.
@@ -366,10 +401,40 @@ fn secret(run: &str, after: Option<(&str, &str)>) -> Option<(usize, &'static str
         let distinct = run.bytes().collect::<BTreeSet<u8>>().len();
         let long_and_mixed = run.len() >= 16 && mixed && distinct >= 8 && !path(run);
         if separated && names_a_secret(word) && long_and_mixed {
-            return Some((run.len(), "named_secret"));
+            return Some((0, run.len(), "named_secret"));
         }
     }
-    mixes_cases_and_digits(run).then_some((run.len(), "mixed_token"))
+    if mixes_cases_and_digits(run) {
+        return Some((0, run.len(), "mixed_token"));
+    }
+    // A vendor prefix opening a piece after a `/`, where the run's head
+    // never sees it. The piece's own head is judged by the same rule, so
+    // the documented AWS example keys stay excepted inside a path too.
+    for (offset, piece) in slash_pieces(run) {
+        let piece_head = &piece[..piece
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(piece.len())];
+        if let Some(rule) = known_prefix(piece_head) {
+            return Some((offset, piece_head.len(), rule));
+        }
+    }
+    None
+}
+
+/// Each piece of `run` that follows a `/`, with its byte offset: the path
+/// components and compound-id children a run's head cannot see.
+fn slash_pieces(run: &str) -> Vec<(usize, &str)> {
+    let mut pieces = Vec::new();
+    for (slash, _) in run.match_indices('/') {
+        let start = slash + 1;
+        let end = run[start..]
+            .find('/')
+            .map_or(run.len(), |next| start + next);
+        if start < end {
+            pieces.push((start, &run[start..end]));
+        }
+    }
+    pieces
 }
 
 /// The rule of a key that `head` (a run's leading letters, digits, `_` and
@@ -1145,5 +1210,29 @@ mod tests {
         found.message(&m);
         found.message(&m);
         assert_eq!(found.by_rule(), &BTreeMap::from([("id_and_secret", 6)]));
+    }
+
+    /// First independent review, blocking: a vendor prefix after a `/` — a
+    /// path component or a compound id's child — was invisible to the
+    /// run-head judgment, so a cwd like `/work/ghp_…` printed its basename
+    /// raw and the compound `safe/ghp_…` survived whole-id scrubbing.
+    #[test]
+    fn a_vendor_prefix_after_a_slash_is_redacted() {
+        // Assembled at run time so no key-shaped literal sits in the source.
+        let key = fake(&["ghp_", "0123456789", "abcdefghijklmnopqrstuvwxyz"]);
+        // A cwd whose basename is the key: the digest's file-name rendering.
+        let shown = file_name_for_terminal(&format!("/work/{key}"));
+        assert!(!shown.contains(&key), "{shown}");
+        assert!(shown.contains(REDACTED), "{shown}");
+        // A compound id whose child is the key: whole-id scrubbing.
+        let scrubbed = Redactions::default().text(&format!("safe/{key}"));
+        assert!(!scrubbed.contains(&key), "{scrubbed}");
+        assert!(scrubbed.contains(REDACTED), "{scrubbed}");
+        // The documented AWS example keys stay excepted inside a path too.
+        let aws = format!("/x/{}", AWS_EXAMPLES[0]);
+        assert_eq!(Redactions::default().text(&aws), aws);
+        // A plain path without any key is untouched.
+        let plain = "/work/session-abc123";
+        assert_eq!(Redactions::default().text(plain), plain);
     }
 }

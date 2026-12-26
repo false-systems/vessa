@@ -14,8 +14,8 @@
 //! path, no machine name.
 
 use crate::model;
-use crate::render::{for_terminal as clean, many};
-use crate::scrub::Redactions;
+use crate::render::many;
+use crate::scrub::{for_terminal as clean, Redactions};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -122,10 +122,10 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
         let Some(placed) = here.placed(&family) else {
             continue;
         };
-        // A session is known by its id, and its subagents by theirs. One
-        // that reads as a secret or a path cannot be written as it is, and
-        // any stand-in made from it would be its fingerprint: the session
-        // is left out, and said.
+        // A session is known by its raw id, and its subagents by theirs. One
+        // outside the versioned grammar cannot be written as it is, and any
+        // stand-in made from it would be a different identity: the whole
+        // family is left out, and said.
         let mut known_by = std::iter::once(family.main).chain(family.subagents.iter().copied());
         if !known_by.all(writable_id) {
             withheld += 1;
@@ -144,7 +144,7 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
     );
     if withheld > 0 {
         eprintln!(
-            "vessa: {} of this repository {} an id that reads as a secret or a path, so {} not shared",
+            "vessa: {} of this repository {} an unsafe session id, so {} not shared",
             many(withheld, "session"),
             if withheld == 1 { "has" } else { "have" },
             if withheld == 1 { "it is" } else { "they are" },
@@ -165,14 +165,39 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
     let mut latest = BTreeMap::new();
     // The warnings of the most recent share, which `team` shows.
     let mut last_warnings = None;
+    let mut quarantined_before = HashSet::new();
+    let mut legacy_withheld = 0;
     for (commit, read) in history(&parents)? {
-        let record = read.map_err(|why| {
+        let mut record = read.map_err(|why| {
             anyhow!("the share at {commit} is not a {RECORD} record ({why}); nothing was written")
         })?;
+        let quarantined = quarantine_record(&mut record);
+        legacy_withheld += quarantined.len();
+        quarantined_before.extend(quarantined_keys(&quarantined));
         last_warnings.get_or_insert(record.source_warnings);
         for s in record.sessions {
-            latest.entry((s.agent.clone(), s.id.clone())).or_insert(s);
+            let key = (s.agent.clone(), s.id.clone());
+            if !quarantined_before.contains(&key) {
+                // Filter at insertion, against the tombstones known at this
+                // point of the newest-first walk: a child tombstoned by a
+                // newer share must not reappear nested under this older
+                // parent, while a newer corrected share keeps its own
+                // children — it was inserted before the older tombstone
+                // existed (second independent review, blocking).
+                let mut s = s;
+                drop_tombstoned_subagents(&mut s, &quarantined_before);
+                latest.entry(key).or_insert(s);
+            }
         }
+    }
+    if legacy_withheld > 0 {
+        // Report a gap, but do not add a new warning record forever for the
+        // same immutable history.  `team` independently reports the old
+        // records' quarantine whenever it reads them.
+        eprintln!(
+            "vessa: {} in earlier shares with an unsafe session id left out; history was not changed",
+            many(legacy_withheld, "session"),
+        );
     }
     let new: Vec<Shared> = current
         .iter()
@@ -193,6 +218,7 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
     bytes.push(b'\n');
 
     let partial: Vec<&Shared> = current.iter().filter(|s| s.partial).collect();
+    let reported_warnings = source_warnings + usize::from(legacy_withheld > 0);
     let finish = |code: i32| -> i32 {
         for s in &partial {
             eprintln!(
@@ -208,14 +234,14 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
         }
         if code == 4 {
             eprintln!(
-                "vessa: partial trace evidence (exit 4): {} with limitations, {source_warnings} source {}",
+                "vessa: partial trace evidence (exit 4): {} with limitations, {reported_warnings} source {}",
                 many(partial.len(), "session"),
-                if source_warnings == 1 { "warning" } else { "warnings" },
+                if reported_warnings == 1 { "warning" } else { "warnings" },
             );
         }
         code
     };
-    let code = if partial.is_empty() && source_warnings == 0 {
+    let code = if partial.is_empty() && reported_warnings == 0 {
         0
     } else {
         4
@@ -395,61 +421,181 @@ fn name(text: &str, found: &mut Redactions) -> String {
     }
 }
 
-/// Whether an id can be written as it is: the scrub leaves it alone, and it
-/// reads as no path.
+/// Whether an ordinary id can be written as it is: the versioned grammar
+/// accepts the raw value and the scrub leaves it alone. Validation happens
+/// before rendering; a scrubbed or terminal-filtered stand-in is never an
+/// identity.
 pub(crate) fn plain_id(id: &str) -> bool {
-    Redactions::default().text(id) == id && !path_like(id)
+    crate::session_id::ordinary(id) && Redactions::default().text(id) == id
 }
 
-/// Whether a session's id can be written as it is: [`plain_id`], unless it
-/// is the one id with a separator vessa itself writes, a Claude Code
-/// subagent's `<session>/<agentId>`.
-fn writable_id(s: &model::Session) -> bool {
-    if plain_id(&s.id) {
-        return true;
-    }
-    if Redactions::default().text(&s.id) != s.id {
+/// Whether a session and its native parent can be written as they are. The
+/// only compound form is the exact Claude Code `<session>/<agentId>` shape;
+/// other agents' ids and malformed compounds are quarantined, not flattened.
+pub(crate) fn writable_id(s: &model::Session) -> bool {
+    if !crate::session_id::agent_name(&s.agent) || Redactions::default().text(&s.id) != s.id {
         return false;
     }
-    s.agent == "claude"
-        && s.subagent_of().is_some_and(|session| {
-            !path_like(session)
-                && s.id
-                    .strip_prefix(session)
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .is_some_and(|agent| !agent.is_empty() && !path_like(agent))
+    let parent = s.subagent_of();
+    if parent.is_some_and(|parent| !crate::session_id::ordinary(parent)) {
+        return false;
+    }
+    // A referenced parent identity must itself be ordinary. A Codex fork's
+    // `forked_from_id` is exposed as `parent` in session headers and
+    // message JSON, while `subagent_of()` names only the root — so the
+    // parent field needs its own check (third independent review,
+    // blocking). Two parents are not identity claims and are never
+    // validated as ids: the unavailable marker, a said gap, and Pi's
+    // `parentSession`, which pi-mono's session-manager writes as the parent
+    // session's file path — a provenance reference like `cwd`, not an id
+    // (fourth independent review, blocking: requiring an ordinary id
+    // quarantined every legitimate persisted Pi fork). Pi parents reach
+    // only the data-only JSON forms, whose safeguard is a tracked
+    // follow-up.
+    if s.agent != "pi"
+        && s.parent.as_deref().is_some_and(|parent| {
+            parent != model::Session::PARENT_UNAVAILABLE && !crate::session_id::ordinary(parent)
         })
+    {
+        return false;
+    }
+    crate::session_id::parse(&s.agent, &s.id, parent)
+        .is_some_and(|parsed| parsed.version == crate::session_id::VERSION)
 }
 
-/// File extensions local model weights are kept in.
-const MODEL_FILES: [&str; 14] = [
-    "gguf",
-    "ggml",
-    "ggjt",
-    "bin",
-    "safetensors",
-    "pt",
-    "pth",
-    "onnx",
-    "ckpt",
-    "h5",
-    "tflite",
-    "mlmodel",
-    "llamafile",
-    "pkl",
-];
+/// Whether an id read from a share has a safe native identity. Unlike a newly
+/// read native session, a shared main record can itself be a Claude subagent
+/// standing alone, so its compound parent is carried in the id rather than in
+/// a separate field. This identity check is deliberately separate from output
+/// redaction: a redacted marker is never substituted into the record's key.
+fn shared_id(agent: &str, id: &str) -> bool {
+    crate::session_id::agent_name(agent)
+        && Redactions::default().text(id) == id
+        && crate::session_id::parse_shared(agent, id)
+            .is_some_and(|parsed| parsed.version == crate::session_id::VERSION)
+}
 
-/// Whether `text` reads as a file path: it holds a separator (`/` or `\`),
-/// starts from home or a dot, is a file URL, or ends in an extension model
-/// weights are kept in. The rule for provider and model names and session
-/// ids; a branch name has its own ([`branch_name`]).
-fn path_like(text: &str) -> bool {
-    text.contains(['/', '\\'])
-        || text.starts_with(['~', '.'])
-        || text.starts_with("file:")
-        || text.rsplit_once('.').is_some_and(|(_, extension)| {
-            MODEL_FILES.contains(&extension.to_ascii_lowercase().as_str())
+/// Data-only output projection: replace secret-looking text visibly, while
+/// leaving all other bytes (including legitimate multiline and Unicode data)
+/// for the JSON encoder. Text output additionally uses [`clean`]. Every
+/// untrusted string of a share record goes through it: a legacy share is
+/// hostile input, and what crosses to a teammate must not carry a
+/// secret-looking value. Bytes no rule redacts are left to the JSON encoder:
+/// raw JSON is data, not terminal-safe text.
+fn redacted(text: &str) -> String {
+    Redactions::default().text(text)
+}
+
+/// Project one historical session for team JSON without changing the raw
+/// record, its identity key, or the grouping built from that key. Every
+/// untrusted string a legacy share can carry is visibly redacted: the
+/// agent, the branch, the start and end times, each subagent's end time,
+/// and the limitation kind names. Ids are never replaced by a marker:
+/// quarantine already refuses any id a scrub would change, so a surviving
+/// id is byte-identical to its redacted form, and the raw identity must
+/// stay the identity. Grouping still uses the raw values.
+fn projected_shared(session: &Shared) -> Shared {
+    let mut projected = session.clone();
+    projected.agent = redacted(&session.agent);
+    projected.branch = session.branch.as_deref().map(redacted);
+    projected.started_at = session.started_at.as_deref().map(redacted);
+    projected.ended_at = session.ended_at.as_deref().map(redacted);
+    projected.subagents = session
+        .subagents
+        .iter()
+        .map(|sub| Subagent {
+            id: sub.id.clone(),
+            ended_at: sub.ended_at.as_deref().map(redacted),
         })
+        .collect();
+    // Records vessa writes keep limitation kinds to a fixed vocabulary, but
+    // a legacy record can carry any key. Two hostile keys that redact to
+    // the same marker keep their total, summed; legitimate keys are left
+    // exactly as they are.
+    if session
+        .limitations
+        .keys()
+        .any(|kind| redacted(kind) != kind.as_str())
+    {
+        let mut kinds = BTreeMap::new();
+        for (kind, n) in &session.limitations {
+            *kinds.entry(redacted(kind)).or_insert(0) += n;
+        }
+        projected.limitations = kinds;
+    }
+    projected
+}
+
+/// Whether a whole shared family is safe. A bad subagent quarantines its
+/// parent too, just as it does for a new share; no safe-looking root can
+/// launder an unsafe member.
+fn shared_family(session: &Shared) -> bool {
+    if !shared_id(&session.agent, &session.id) {
+        return false;
+    }
+    session.subagents.iter().all(|subagent| {
+        if Redactions::default().text(&subagent.id) != subagent.id {
+            return false;
+        }
+        crate::session_id::parse(&session.agent, &subagent.id, Some(&session.id))
+            .is_some_and(|parsed| parsed.version == crate::session_id::VERSION)
+    })
+}
+
+/// Remove unsafe families from an in-memory record read from history. The
+/// record on disk is never changed; the returned families are tombstones for
+/// the caller, so an older safe-looking record cannot become current again.
+fn quarantine_record(record: &mut Record) -> Vec<Shared> {
+    let mut quarantined = Vec::new();
+    record.sessions.retain(|session| {
+        if shared_family(session) {
+            true
+        } else {
+            quarantined.push(session.clone());
+            false
+        }
+    });
+    quarantined
+}
+
+/// The keys a quarantined family occupies, including its subagents.  These
+/// stay in memory only and are never formatted into a warning.
+fn quarantined_keys(families: &[Shared]) -> HashSet<(String, String)> {
+    families
+        .iter()
+        .flat_map(|session| {
+            std::iter::once((session.agent.clone(), session.id.clone())).chain(
+                session
+                    .subagents
+                    .iter()
+                    .map(|subagent| (session.agent.clone(), subagent.id.clone())),
+            )
+        })
+        .collect()
+}
+
+/// Drop a family's tombstoned subagents, called at insertion time during
+/// the newest-first history walk. The tombstone set holds every key a
+/// quarantined family occupies, including its subagents, but the insertion
+/// check tests only top-level keys, so a quarantined child could otherwise
+/// reappear nested under a different, older parent (first independent
+/// review, look). Because the filter runs when the family is inserted, only
+/// the tombstones of newer — or the same — shares apply to it: a newer
+/// corrected share was inserted before an older tombstone existed and keeps
+/// its children (second independent review, blocking).
+fn drop_tombstoned_subagents(family: &mut Shared, quarantined: &HashSet<(String, String)>) {
+    let agent = family.agent.clone();
+    family
+        .subagents
+        .retain(|sub| !quarantined.contains(&(agent.clone(), sub.id.clone())));
+}
+
+/// The path-like rule shared by provider/model names and session ids; a
+/// branch name has its own ([`branch_name`]). Kept here for the existing
+/// provider/model characterization tests.
+#[cfg(test)]
+fn path_like(text: &str) -> bool {
+    crate::session_id::path_like(text)
 }
 
 /// The kind of one of vessa's limitations. The record keeps the kind, a
@@ -1151,7 +1297,8 @@ impl Group {
 
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
-            "key": self.key, "people": self.people.len(), "sessions": self.sessions.len(),
+            "key": self.key.as_deref().map(redacted),
+            "people": self.people.len(), "sessions": self.sessions.len(),
             "partial_sessions": self.partial.len(),
             "sessions_in_several_repositories": self.several.len(),
         })
@@ -1267,18 +1414,37 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
         let mut latest: BTreeMap<(String, String), (usize, Shared)> = BTreeMap::new();
         let mut newest: Option<(Person, String, usize)> = None;
         let mut count = 0;
+        let mut quarantined_before = HashSet::new();
         for commit in commits
             .iter()
             .map(String::as_str)
             .filter(|c| reach.contains(c))
         {
             match records.remove(commit) {
-                Some(Ok(record)) => {
+                Some(Ok(mut record)) => {
+                    let quarantined = quarantine_record(&mut record);
+                    quarantined_before.extend(quarantined_keys(&quarantined));
+                    if !quarantined.is_empty() {
+                        // This changes only the in-memory projection. The
+                        // share's commit and its bytes remain untouched.
+                        record.source_warnings += 1;
+                        warnings.push(format!(
+                            "{} with an unsafe session id in share {commit} left out; history was not changed",
+                            many(quarantined.len(), "session"),
+                        ));
+                    }
                     newest.get_or_insert((record.person, record.shared_at, record.source_warnings));
                     for s in record.sessions {
-                        latest
-                            .entry((s.agent.clone(), s.id.clone()))
-                            .or_insert((count, s));
+                        let key = (s.agent.clone(), s.id.clone());
+                        if !quarantined_before.contains(&key) {
+                            // Insertion-time filter, as in `share`: only the
+                            // tombstones of newer shares apply to this older
+                            // record, so a newer correction keeps its
+                            // children (second independent review, blocking).
+                            let mut s = s;
+                            drop_tombstoned_subagents(&mut s, &quarantined_before);
+                            latest.entry(key).or_insert((count, s));
+                        }
                     }
                     count += 1;
                 }
@@ -1385,15 +1551,21 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
         let people: Vec<serde_json::Value> = shares
             .iter()
             .map(|s| {
+                let sessions = s.sessions.iter().map(projected_shared).collect::<Vec<_>>();
                 serde_json::json!({
-                    "key": s.key, "name": s.person.name, "email": s.person.email,
-                    "shared_at": s.shared_at, "shares": s.shares, "pushed": s.pushed,
+                    "key": redacted(&s.key), "name": redacted(&s.person.name),
+                    "email": redacted(&s.person.email),
+                    "shared_at": redacted(&s.shared_at), "shares": s.shares, "pushed": s.pushed,
                     "partial": s.partial(), "source_warnings": s.source_warnings,
                     "subagents_counted_with_their_session": s.folded,
-                    "subagents_newer_than_their_session": s.newer, "sessions": s.sessions,
+                    "subagents_newer_than_their_session": s.newer, "sessions": sessions,
                 })
             })
             .collect();
+        let warnings = warnings
+            .iter()
+            .map(|warning| redacted(warning))
+            .collect::<Vec<_>>();
         let mut sum = total.json();
         sum.as_object_mut()
             .context("a group is an object")?
@@ -1729,6 +1901,24 @@ mod tests {
         };
         assert!(writable_id(&session("claude", "s-1", None)));
         assert!(writable_id(&session("claude", "s-1/agent-a", Some("s-1"))));
+        // An ordinary parented id remains ordinary in both native and legacy
+        // shared records; only the compound form needs the exact parent.
+        assert!(writable_id(&session("claude", "child-1", Some("s-1"))));
+        let shared = Shared {
+            agent: "claude".into(),
+            id: "s-1".into(),
+            started_at: None,
+            ended_at: None,
+            branch: None,
+            subagents: vec![Subagent {
+                id: "child-1".into(),
+                ended_at: None,
+            }],
+            repositories_touched: None,
+            partial: false,
+            limitations: Default::default(),
+        };
+        assert!(shared_family(&shared));
         assert!(!writable_id(&session(
             "claude",
             "s-1/agent-a/b",
@@ -1745,6 +1935,28 @@ mod tests {
         assert!(!writable_id(&session("pi", r"notes\plan", None)));
         let key = ["gh", "p_", "Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5"].concat();
         assert!(!writable_id(&session("claude", &key, None)));
+        // A referenced parent identity must itself be ordinary: a Codex
+        // fork's `forked_from_id` or a pi `parentSession` is exposed as
+        // `parent`, and `subagent_of()` names only the root (third
+        // independent review, blocking).
+        assert!(!writable_id(&session("codex", "fork-1", Some(&key))));
+        assert!(writable_id(&session("codex", "fork-1", Some("root-1"))));
+        // Pi writes parentSession as the parent session's file path, a
+        // provenance reference like cwd rather than an identity claim, so
+        // it is not validated as an id (fourth independent review,
+        // blocking).
+        assert!(writable_id(&session("pi", "pi-1", Some(&key))));
+        assert!(writable_id(&session(
+            "pi",
+            "pi-fork",
+            Some("/home/ada/.pi/agent/sessions/2026-09-30T09-00-00Z_ab12cd.jsonl")
+        )));
+        // The unavailable marker is a said gap, not an identity claim.
+        assert!(writable_id(&session(
+            "codex",
+            "codex-sub",
+            Some(crate::model::Session::PARENT_UNAVAILABLE)
+        )));
     }
 
     #[test]

@@ -1100,7 +1100,7 @@ impl Scan {
             id = format!("{id}/{child}");
         }
         if agent == "codex" && opening.subagent_source && parent.is_none() {
-            parent = Some("parent identity unavailable (subagent source)".into());
+            parent = Some(Session::PARENT_UNAVAILABLE.into());
         }
         // A Codex subagent, or any thread another spawned, counts to the
         // session at its root, as a Claude subagent counts to its session.
@@ -1456,6 +1456,44 @@ pub fn messages(
         &mut headers.iter_mut().map(|(_, s)| s).collect::<Vec<_>>(),
         false,
     );
+    // Quarantine complete families before named lookup or transcript
+    // emission.  A safe parent must not make an unsafe subagent's id readable
+    // as a second identity, and no warning repeats the hostile value.
+    struct FamilySafety {
+        safe: bool,
+        members: Vec<(String, String)>,
+    }
+    type Families = BTreeMap<(String, String), FamilySafety>;
+    let mut families: Families = BTreeMap::new();
+    for (_, session) in &headers {
+        let root = session.subagent_of().unwrap_or(&session.id).to_owned();
+        let family = families
+            .entry((session.agent.clone(), root))
+            .or_insert_with(|| FamilySafety {
+                safe: true,
+                members: Vec::new(),
+            });
+        family.safe &= crate::team::writable_id(session);
+        family
+            .members
+            .push((session.agent.clone(), session.id.clone()));
+    }
+    let mut quarantined = std::collections::HashSet::new();
+    let mut families_withheld = 0;
+    for (_, family) in families {
+        if !family.safe {
+            families_withheld += 1;
+            quarantined.extend(family.members);
+        }
+    }
+    headers
+        .retain(|(_, session)| !quarantined.contains(&(session.agent.clone(), session.id.clone())));
+    if families_withheld > 0 {
+        warnings.push(format!(
+            "{} with an unsafe session id quarantined; no identity was formatted",
+            crate::render::many(families_withheld, "session family"),
+        ));
+    }
     // Each named session, and whether its own transcript was read: only
     // then are it and its subagents listed.
     let named: Vec<(&str, &str, bool)> = select

@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::line;
 use crate::model;
+use crate::scrub::for_terminal as clean;
 
 /// v2 since the work became one row per clone judged at the remote's
 /// default branch, and what waits unknown when not counted: a v1 snapshot
@@ -49,8 +50,6 @@ const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
 const COLLECTS_AFTER_SECS: i64 = 5 * 60;
 /// How long a digest waits for a collect it started.
 const WAITS: Duration = Duration::from_secs(10);
-/// A collect lock older than this is a collect that died: taken over.
-const STALE_LOCK: Duration = Duration::from_secs(10 * 60);
 /// The sessions a snapshot keeps: a digest looks back days, not years.
 pub const KEPT: chrono::TimeDelta = chrono::TimeDelta::seconds(7 * 86_400);
 /// A session whose last record is this recent is live.
@@ -226,7 +225,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         anyhow::bail!("neither XDG_STATE_HOME nor HOME names a state directory");
     };
     std::fs::create_dir_all(&dir)?;
-    let _lock = match Lock::take(&dir.join("collect.lock"), STALE_LOCK, background)? {
+    let _lock = match Lock::take(&dir.join("collect.lock"), background)? {
         Some(lock) => lock,
         // Held by another collect; `Lock::take` said so unless this one is
         // the background one, which says nothing.
@@ -238,7 +237,10 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         Err(error) => {
             // The old snapshot stays: a collect that cannot read keeps what
             // it held, as of then.
-            eprintln!("vessa collect: the sessions cannot be read: {error:#}");
+            eprintln!(
+                "vessa collect: the sessions cannot be read: {}",
+                clean(&format!("{error:#}"))
+            );
             return Ok(4);
         }
     };
@@ -258,7 +260,15 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             }
         }
     };
+    let mut families_withheld = 0;
     for family in model::families(&report.sessions) {
+        if !std::iter::once(family.main)
+            .chain(family.subagents.iter().copied())
+            .all(crate::team::writable_id)
+        {
+            families_withheld += 1;
+            continue;
+        }
         let last_at = family.last_at().map(|at| at.to_rfc3339());
         let placed = last_at
             .clone()
@@ -290,6 +300,12 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
                     .sum(),
             ),
         });
+    }
+    if families_withheld > 0 {
+        warnings.push(format!(
+            "{} with an unsafe session id quarantined; no identity was formatted",
+            crate::render::many(families_withheld, "session family"),
+        ));
     }
     sessions.sort_by(|a, b| b.last_at.cmp(&a.last_at));
     // The work: the clones the snapshot's sessions ran in, each judged by
@@ -454,33 +470,23 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             }
         );
         for warning in &collected.warnings {
-            eprintln!("vessa: {warning}");
+            eprintln!("vessa: {}", clean(warning));
         }
     }
     let gaps = not_read(&collected, collected.sessions.iter());
     if !background && !gaps.is_empty() {
         for repo in &collected.repos {
             for why in repo.warning.iter().chain(&repo.trace_warning) {
-                eprintln!(
-                    "vessa: {}: {}",
-                    crate::render::for_terminal(&repo.name),
-                    crate::render::for_terminal(why)
-                );
+                eprintln!("vessa: {}: {}", clean(&repo.name), clean(why));
             }
         }
         if let Some(why) = collected.now.as_ref().and_then(|now| now.warning.as_ref()) {
-            eprintln!("vessa: GitHub: {}", crate::render::for_terminal(why));
+            eprintln!("vessa: GitHub: {}", clean(why));
         }
         if let Some(why) = &collected.waiting_unread {
-            eprintln!(
-                "vessa: ohjaa's proposals: {}",
-                crate::render::for_terminal(why)
-            );
+            eprintln!("vessa: ohjaa's proposals: {}", clean(why));
         }
-        eprintln!(
-            "vessa: not all read: {}",
-            crate::render::for_terminal(&gaps)
-        );
+        eprintln!("vessa: not all read: {}", clean(&gaps));
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
 }
@@ -605,23 +611,20 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     let pending = matches!(unfinished, Some(Unfinished::Running));
     let refresh_failed = unfinished
         .as_ref()
-        .filter(|unfinished| !matches!(unfinished, Unfinished::Running))
-        .map(Unfinished::said);
+        .is_some_and(|unfinished| !matches!(unfinished, Unfinished::Running));
     let Some(collected) = collected else {
         if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "schema": "vessa-digest.v2",
-                    "collected": false,
-                    "collect_pending": pending,
-                    "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
-                }))?
-            );
+            let record = serde_json::json!({
+                "schema": "vessa-digest.v2",
+                "collected": false,
+                "collect_pending": pending,
+                "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
+            });
+            println!("{}", serde_json::to_string_pretty(&record)?);
         } else {
             println!("vessa digest: nothing was collected yet; run vessa collect");
             if let Some(unfinished) = &unfinished {
-                println!("{}", unfinished.said());
+                println!("{}", clean(&unfinished.said()));
             }
         }
         return Ok(4);
@@ -663,32 +666,33 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             text.push_str(&format!("\n{day}\n"));
         }
         let when = at.format("%H:%M");
-        let where_ = Path::new(&session.cwd)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| session.cwd.clone());
+        // Redaction judges the whole cwd before its display component is cut;
+        // the retained component is then visibly escaped without loss.
+        let where_ = crate::scrub::file_name_for_terminal(&session.cwd);
         let subagents = match session.subagents {
             0 => String::new(),
             n => format!("  ({})", crate::render::many(n, "subagent")),
         };
         text.push_str(&format!(
             "  {when}  {}  {where_}{subagents}\n",
-            session.agent
+            clean(&session.agent)
         ));
     }
-    let mut by_agent = std::collections::BTreeMap::<&str, usize>::new();
+    // Raw agent names are evidence and JSON data. Only the text projection
+    // below redacts and escapes them; distinct raw identities are not merged.
+    let mut by_agent = std::collections::BTreeMap::<String, usize>::new();
     for session in &in_window {
-        *by_agent.entry(&session.agent).or_default() += 1;
+        *by_agent.entry(session.agent.clone()).or_default() += 1;
     }
     if !by_agent.is_empty() {
         let parts = by_agent
             .iter()
-            .map(|(agent, n)| format!("{agent}: {}", crate::render::many(*n, "session")))
+            .map(|(agent, n)| format!("{}: {}", clean(agent), crate::render::many(*n, "session")))
             .collect::<Vec<_>>();
         text.push_str(&format!("by agent: {}\n", parts.join(" · ")));
     }
     if !live.is_empty() {
-        let agents: Vec<&str> = live.iter().map(|s| s.agent.as_str()).collect();
+        let agents: Vec<String> = live.iter().map(|s| clean(&s.agent)).collect();
         text.push_str(&format!(
             "\nlive on this machine: {} ({})\n",
             crate::render::many(live.len(), "session"),
@@ -705,10 +709,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     // The work: the repositories the sessions ran in, each judged by sykli.
     // Said whatever the snapshot holds, however old — a collect refreshes it.
     if let Some(why) = &collected.work_unread {
-        text.push_str(&format!(
-            "\nthe work: unknown ({})\n",
-            crate::render::for_terminal(why)
-        ));
+        text.push_str(&format!("\nthe work: unknown ({})\n", clean(why)));
     }
     if !collected.repos.is_empty() {
         text.push_str("\nthe work (each remote's default branch, as this clone last fetched it)\n");
@@ -719,11 +720,11 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
                     "    trace: {} -> run {} ({}) -> {} {} at {}",
                     trace.start, trace.run, trace.outcome, trace.agent, trace.session, trace.commit
                 );
-                text.push_str(&crate::render::for_terminal(&line));
+                text.push_str(&clean(&line));
                 text.push('\n');
             }
             if let Some(why) = &repo.trace_warning {
-                text.push_str(&format!("    {}\n", crate::render::for_terminal(why)));
+                text.push_str(&format!("    {}\n", clean(why)));
             }
         }
     }
@@ -737,13 +738,13 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         (Some(why), waiting) => text.push_str(&format!(
             "\nwaiting for you: at least {} in ohjaa (`ohjaa review`); not all read: {}\n",
             crate::render::many(waiting, "proposal file"),
-            crate::render::for_terminal(why)
+            clean(why)
         )),
     }
     // The window's sessions read only in part are gaps too, as they are in
     // `vessa sessions` and the line.
     let mut gaps = not_read(&collected, in_window.iter().copied());
-    if refresh_failed.is_some() {
+    if refresh_failed {
         let failed = "no fresh snapshot (said below)";
         gaps = if gaps.is_empty() {
             failed.to_owned()
@@ -752,10 +753,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         };
     }
     if !gaps.is_empty() {
-        text.push_str(&format!(
-            "\nnot all read: {}\n",
-            crate::render::for_terminal(&gaps)
-        ));
+        text.push_str(&format!("\nnot all read: {}\n", clean(&gaps)));
     }
     // How old the snapshot is, in whole seconds, by the clock read now,
     // after any wait: its collect may have begun after `now`. Unknown when
@@ -764,7 +762,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     if let Some(unfinished) = &unfinished {
         text.push_str(&format!(
             "\n{}; this snapshot is from {}\n",
-            unfinished.said(),
+            clean(&unfinished.said()),
             age.map_or_else(
                 || "an unknown time".to_owned(),
                 |age| format!("{} ago", self::age(chrono::TimeDelta::seconds(age)))
@@ -797,6 +795,9 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         "now": collected.now,
     });
     if json {
+        // This record is data for declared machine consumers, including
+        // Toimija. JSON encoding preserves the exact evidence strings; raw
+        // JSON is not terminal-safe text and is not recursively rewritten.
         println!("{}", serde_json::to_string_pretty(&record)?);
         return Ok(if gaps.is_empty() { 0 } else { 4 });
     }
@@ -826,7 +827,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
 /// What was readable is said even beside a gap: a gap never erases the
 /// branch, commit, proof or reason sykli did read.
 fn work_line(repo: &RepoState) -> String {
-    let clean = crate::render::for_terminal;
+    let clean = crate::scrub::for_terminal;
     let mut line = clean(&repo.name);
     match (&repo.branch, &repo.commit) {
         (Some(branch), Some(commit)) => {
@@ -1403,7 +1404,7 @@ fn sykli(
 /// The digest's `now` section: the open pull requests, latest change first,
 /// [`NOW_SHOWN`] of them and the rest counted; or why GitHub was not read.
 fn now_text(team: &Now, as_of: chrono::DateTime<chrono::Utc>) -> String {
-    let clean = crate::render::for_terminal;
+    let clean = crate::scrub::for_terminal;
     // No repository of the work is on GitHub: nothing was asked.
     if team.owners.is_empty() && team.warning.is_none() {
         return String::new();
@@ -1912,10 +1913,60 @@ pub(crate) fn read_snapshot() -> Option<Collected> {
     state_dir().and_then(|dir| read(&dir))
 }
 
+/// Whether a snapshot's main native id is safe to project.  Snapshot
+/// records do not carry separate subagent ids, so a standalone Claude
+/// compound is parsed by the same shared-record grammar as a share.
+fn snapshot_id(agent: &str, id: &str) -> bool {
+    crate::session_id::agent_name(agent)
+        && crate::scrub::Redactions::default().text(id) == id
+        && crate::session_id::parse_shared(agent, id)
+            .is_some_and(|parsed| parsed.version == crate::session_id::VERSION)
+}
+
+/// Quarantine unsafe identities in an old snapshot in memory.  The file is
+/// evidence and is never rewritten; the added warnings make the gap visible
+/// to digest and to every later reader.
+fn quarantine_snapshot(collected: &mut Collected) {
+    let mut withheld = 0;
+    collected.sessions.retain(|session| {
+        let safe = snapshot_id(&session.agent, &session.id);
+        if !safe {
+            withheld += 1;
+        }
+        safe
+    });
+    if withheld > 0 {
+        collected.warnings.push(format!(
+            "{} with an unsafe session id quarantined from an older snapshot; no identity was formatted",
+            crate::render::many(withheld, "session"),
+        ));
+    }
+    for repo in &mut collected.repos {
+        let before = repo.traces.len();
+        repo.traces.retain(|trace| {
+            crate::session_id::agent_name(&trace.agent)
+                && crate::team::plain_id(&trace.agent)
+                && crate::team::plain_id(&trace.session)
+        });
+        if repo.traces.len() != before {
+            let note =
+                "unsafe session ids in older traces were quarantined; history was not changed";
+            repo.trace_warning = Some(match repo.trace_warning.take() {
+                Some(existing) => format!("{existing}; {note}"),
+                None => note.to_owned(),
+            });
+        }
+    }
+}
+
 fn read(dir: &Path) -> Option<Collected> {
     let text = std::fs::read_to_string(dir.join("collected.json")).ok()?;
-    let collected: Collected = serde_json::from_str(&text).ok()?;
-    (collected.schema == COLLECTED_SCHEMA).then_some(collected)
+    let mut collected: Collected = serde_json::from_str(&text).ok()?;
+    if collected.schema != COLLECTED_SCHEMA {
+        return None;
+    }
+    quarantine_snapshot(&mut collected);
+    Some(collected)
 }
 
 /// `path` holds `bytes` in place of what it held, or, should anything fail,
@@ -1958,16 +2009,17 @@ enum Unfinished {
 }
 
 impl Unfinished {
+    /// The raw data message. JSON keeps it as data; text callers apply
+    /// [`clean`] at their output boundary.
     fn said(&self) -> String {
         match self {
             Unfinished::Running => "a collect goes on in the background".to_owned(),
             Unfinished::Ended => "the collect this digest started ended without a new snapshot \
                  (another collect may hold its lock; vessa collect says why)"
                 .to_owned(),
-            Unfinished::NotStarted(why) => format!(
-                "a collect could not be started ({})",
-                crate::render::for_terminal(why)
-            ),
+            Unfinished::NotStarted(why) => {
+                format!("a collect could not be started ({why})")
+            }
         }
     }
 }
@@ -1991,65 +2043,185 @@ fn start_collect(paths: &[PathBuf]) -> Result<std::process::Child, String> {
         .map_err(|error| error.to_string())
 }
 
-/// One collect at a time: a lock file made whole, taken over when its
-/// holder died. Held by another collect: said, and the caller goes on.
-struct Lock(Option<PathBuf>);
+/// One collect at a time, owned by an OS lock on an open file descriptor.
+/// The descriptor, not the file's mtime or continued existence, is the
+/// ownership record: a live holder is never taken over, and process death
+/// closes the descriptor and releases the lock. The path is only a
+/// rendezvous for that descriptor and may remain after its owner exits.
+struct Lock {
+    // Held for this value's whole lifetime; dropping it unlocks and closes.
+    _file: std::fs::File,
+}
 
 impl Lock {
     /// The lock, or `None` when another collect holds it: said, unless the
-    /// caller is the background one, which says nothing.
-    fn take(path: &Path, stale_after: Duration, background: bool) -> Result<Option<Self>> {
-        let make = || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-        };
-        match make() {
-            Ok(_) => Ok(Some(Lock(Some(path.to_path_buf())))),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A lock whose holder died is taken over, once.
-                let died = std::fs::metadata(path)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|held| held.elapsed().ok())
-                    .is_some_and(|held| held > stale_after);
-                if died {
-                    let _ = std::fs::remove_file(path);
-                    if make().is_ok() {
-                        return Ok(Some(Lock(Some(path.to_path_buf()))));
+    /// caller is the background one, which says nothing.  Unsupported
+    /// platforms return an error rather than falling back to mtime or a
+    /// check-then-create race.
+    fn take(path: &Path, background: bool) -> Result<Option<Self>> {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, background);
+            anyhow::bail!("collect locks are unsupported on this platform; no collect was started")
+        }
+        #[cfg(unix)]
+        {
+            // Re-check after locking and retry a bounded number of times when
+            // the path was already replaced. This detects a replacement visible
+            // at the check; advisory opens follow symlinks, and a non-cooperating
+            // replacement after the check remains outside the cooperating-
+            // collector threat model rather than being claimed impossible.
+            for _ in 0..8 {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)
+                    .with_context(|| format!("{} cannot be locked", path.display()))?;
+                match file.try_lock() {
+                    Ok(()) if same_file(path, &file) => {
+                        return Ok(Some(Self { _file: file }));
+                    }
+                    Ok(()) => {
+                        // The locked inode is no longer the path's inode.
+                        // Dropping it releases the lock; never enter on it.
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        if !background {
+                            crate::diagnostic(
+                                75,
+                                "vessa collect: a collect is running already",
+                                Some(&clean(&format!(
+                                    "its snapshot is the next one ({})",
+                                    path.display()
+                                ))),
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        return Err(error)
+                            .with_context(|| format!("{} cannot be locked", path.display()));
                     }
                 }
-                if !background {
-                    crate::diagnostic(
-                        75,
-                        "vessa collect: a collect is running already",
-                        Some(&format!(
-                            "its snapshot is the next one ({})",
-                            path.display()
-                        )),
-                    );
-                }
-                Ok(None)
             }
-            Err(error) => {
-                Err(error).with_context(|| format!("{} cannot be locked", path.display()))
-            }
+            anyhow::bail!("{} changed repeatedly while being locked", path.display())
         }
     }
 }
 
+/// Whether `path` still names the exact inode locked by `file` at this check.
+/// It detects an already-visible replacement; a later non-cooperating path
+/// replacement is the documented limitation. Mtime plays no part.
+#[cfg(unix)]
+fn same_file(path: &Path, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(at_path) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(held) = file.metadata() else {
+        return false;
+    };
+    at_path.dev() == held.dev() && at_path.ino() == held.ino()
+}
+
+#[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        // Release this inode's lock explicitly before closing the descriptor.
+        // A different thread can fork between open and exec; close-only drop
+        // can otherwise leave a transient reference in that child until exec.
+        // This unlocks only the descriptor this owner held, never a successor's
+        // replacement inode. Process death still relies on the OS close.
+        let _ = self._file.unlock();
     }
 }
+
+// Lock deliberately has no unlink-on-drop cleanup. An inode check followed by
+// remove_file would still be a race: a successor could replace the path between
+// the check and the unlink. Leaving the rendezvous file in place makes an old
+// owner unable to remove a successor's lock at all; unlocking and closing
+// `_file` releases the OS lock, and the next collector can lock the same inode.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-18's successor-cleanup regression with a legal new precondition:
+    /// the rendezvous path is replaced, rather than a live lock being taken
+    /// over by mtime.  The old descriptor must not unlink the successor's
+    /// inode or release its busy state.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_owner_cannot_unlink_a_replaced_successors_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-lock-successor-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("collect.lock");
+        let old = Lock::take(&path, true).unwrap().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+        assert!(
+            Lock::take(&path, true).unwrap().is_none(),
+            "mtime must never take a live holder's lock over"
+        );
+
+        // Simulate stale cleanup replacing the rendezvous path.  The old
+        // descriptor still holds the retired inode; the successor holds the
+        // new one.  No collector critical sections overlap in this unit
+        // scenario: these are lock owners only.
+        let retired = root.join("retired.lock");
+        std::fs::rename(&path, &retired).unwrap();
+        let successor = Lock::take(&path, true).unwrap().unwrap();
+        drop(old);
+        assert!(path.exists(), "the old owner unlinked its successor's path");
+        assert!(
+            Lock::take(&path, true).unwrap().is_none(),
+            "the successor's OS lock must still be busy after the old owner exits"
+        );
+
+        // Once the successor releases its descriptor, the remaining file is
+        // recoverable; no mtime judgment is involved.
+        drop(successor);
+        let recovered = Lock::take(&path, true).unwrap().unwrap();
+        drop(recovered);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A fork can temporarily share the open file description with a child.
+    /// Normal owner exit must explicitly unlock it rather than leaving the
+    /// lock referenced by that duplicate until the child execs or exits.
+    #[cfg(unix)]
+    #[test]
+    fn drop_unlocks_even_when_a_duplicated_descriptor_remains() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-lock-duplicate-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("collect.lock");
+        let owner = Lock::take(&path, true).unwrap().unwrap();
+        let duplicate = owner._file.try_clone().unwrap();
+        drop(owner);
+
+        let recovered = Lock::take(&path, true)
+            .unwrap()
+            .expect("dropping the owner must unlock despite the duplicate descriptor");
+        drop(recovered);
+        drop(duplicate);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_owner_is_read_from_github_urls_only() {

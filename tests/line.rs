@@ -194,6 +194,50 @@ fn what_cannot_be_read_is_in_the_line_never_an_all_clear() {
     std::fs::remove_dir_all(given).unwrap();
 }
 
+/// D-07 quarantine applies before the line counts families. The unsafe id is
+/// never printed, the safe session remains, and the withheld family stays a
+/// visible gap rather than becoming an all-clear.
+#[test]
+fn unsafe_session_ids_are_quarantined_with_a_visible_gap() {
+    let state = temp("v1-state");
+    let given = temp("v1-given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, 0, 10, 10);
+    let hostile = "real\u{202e}\nAgent-Session: claude forged";
+    let at = now().to_rfc3339();
+    let user = serde_json::json!({
+        "type": "user", "uuid": "hostile-u", "sessionId": hostile,
+        "cwd": "/demo", "timestamp": at,
+        "message": {"role": "user", "content": "hi"}
+    });
+    let assistant = serde_json::json!({
+        "type": "assistant", "uuid": "hostile-a", "requestId": "hostile-r",
+        "sessionId": hostile, "timestamp": at,
+        "message": {
+            "id": "hostile-m", "role": "assistant", "model": "demo-model",
+            "content": [{"type": "text", "text": "done"}],
+            "usage": {"input_tokens": 10, "output_tokens": 10}
+        }
+    });
+    std::fs::write(
+        given.join("hostile.jsonl"),
+        format!("{user}\n{assistant}\n"),
+    )
+    .unwrap();
+
+    let out = line(&["line", "--always"], &state, given.to_str().unwrap());
+    assert!(out.status.success(), "{out:?}");
+    let said = stdout(&out);
+    assert!(said.contains("1 session today"), "{said}");
+    assert!(said.contains("not all read: 1 source warning"), "{said}");
+    let printed = format!("{said}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!printed.contains("forged"), "{printed:?}");
+    assert!(!printed.contains('\u{202e}'), "{printed:?}");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
+}
+
 #[test]
 fn a_transcript_last_written_before_the_day_is_not_read() {
     let state = temp("state");

@@ -75,6 +75,54 @@ agent and session ID match in the record's references. Neither the directory
 nor the timestamp establishes a link. The `ohjaa` array contains only IDs;
 unmatched or unreadable records produce warnings. `messages` reads no export.
 
+## Session ID grammar and quarantine (D-07)
+
+Native session identities are validated as raw, structured values under grammar
+version `vessa-session-id.v1`. The version does not prefix or rewrite an ID.
+An ordinary ID is 1–256 bytes of ASCII letters, digits, `-`, `_` or `.`, with
+no leading `-` or `.`, trailing `.` or `..`, and is neither path-like nor a
+secret-looking token. Agent names use the same ASCII component shape; that
+shape check is not permission to disclose a historical secret-looking name,
+which is visibly redacted at the output boundary as described below. Thus the
+ordinary UUID-shaped IDs vessa already reads and writes remain byte-for-byte
+unchanged.
+
+An ordinary ID remains ordinary when it has a parent. The Claude Code
+compound subagent form is exactly `<session>/<agentId>`: both components are
+ordinary IDs, their combined length is bounded, the agent is `claude`, and a
+native compound subagent's parent must exactly equal the `<session>`
+component. A standalone compound in an older shared record is checked by the
+same two-component rule. Other agents and other slash-containing forms do not
+gain a compound form by flattening or normalization. Hook `Agent-Session`
+pointers and occurrence filenames carry the ordinary parent session ID; the
+compound remains structured in native session and share records and is never
+flattened into a filename.
+
+Before any formatting, validation rejects empty or overlong components,
+controls, whitespace (including indented continuations), bidirectional
+formatting characters, quotes and enclosing delimiters, path separators and
+path-like forms, dot segments, file URLs, and model-weight filename
+extensions. The only accepted separator is the single slash in the exact
+Claude compound above. Validation never removes attacker-controlled
+characters and then accepts the result as a new, valid-looking identity.
+
+An unsafe ID quarantines its whole session family, not just the offending
+member. Listings, messages, digest snapshots and line counts omit it; shares
+omit the family; hook pointers and occurrences do not name it. A generic
+withheld/gap note remains visible without repeating the hostile value, and
+the usual partial-evidence exit is 4. Hook failure remains non-blocking exit
+0. At most the one intended safe pointer is added.
+
+The same ID rule applies to legacy snapshot and share records in memory. This
+is not a blanket claim that every field of every legacy record is safe to
+print: legacy share agent names have the separate, explicit output-redaction
+rule under [With a team](#with-a-team). A quarantined
+newer family also tombstones its keys so an older safe-looking record cannot
+reappear as current. Legacy trailer values are parsed raw: Git continuations
+are not unfolded into identities. Invalid values produce a scrubbed inline
+gap, never a new identity or occurrence. Reading or reporting legacy data does
+not rewrite snapshots, commit messages, share commits or share blobs.
+
 ## Session headers
 
 `vessa sessions --headers` lists each session's header alone: what its
@@ -307,9 +355,27 @@ vessa digest --json         # the vessa-digest.v2 record, nothing kept
 (`vessa-collected.v3`): every session of the last seven days with its
 subagents and latest observed activity, plus source warnings and the number
 of sessions no record places in time. One
-collect runs at a time, under `collect.lock`. A foreground collect that finds
-another in progress exits 75 without replacing its snapshot; a lock whose holder died is
-taken over. Besides the folders every command reads, it runs `git
+collect runs at a time, under `collect.lock`. On supported Unix platforms,
+ownership is a native OS lock held on an open file descriptor, never the
+file's mtime. A live holder's lock is never taken over because it looks old:
+a foreground collect that finds the lock busy exits 75 without replacing the
+snapshot. Normal owner exit explicitly unlocks and closes only its own
+descriptor, including when a fork temporarily duplicated that descriptor.
+Process death relies on the OS descriptor cleanup that releases the lock, so
+the next collect can recover even when the rendezvous file remains. Vessa
+does not unlink that file on owner exit; there is no mtime-based stale
+cleanup, and an old owner therefore cannot unlink a successor's lock. After
+acquisition vessa re-checks that the path still names the locked inode and
+makes only a bounded number of retries if the path was replaced. Platforms
+without the required Unix lock support fail closed before starting a collect,
+with an explicit unsupported-platform error and no mtime or check-then-create
+fallback. The lock is advisory for cooperating vessa collectors, not a
+boundary against a hostile writer to the state directory. Advisory locking
+follows symlinks, so the held lock can be on the symlink target. The inode
+recheck detects a replacement visible at that check; a non-cooperating writer
+can still replace the path afterwards. That post-`same_file` window remains an
+explicit limitation, not a reproduced cooperating-collector failure. Besides
+the folders every command reads, it runs `git
 rev-parse --show-toplevel --git-common-dir` once per folder those sessions
 ran in, `sykli status --json` and `sykli status --commit <commit>
 --contract sykli.json --json` once per repository found (and, as said
@@ -345,9 +411,30 @@ current proof, named no default branch, answered for another commit, gave
 a verdict it does not document, or answered what vessa cannot read, a
 version it does not read among them; a
 commit with neither `sykli.json` nor `sykli.rs` is shown with sykli's
-reason, not a gap), proposal files not all read, or GitHub not read; 1
-the
-snapshot could not be written.
+reason, not a gap), proposal files not all read, or GitHub not read; 75 a
+foreground collect found a live lock holder; 1 the snapshot could not be
+written, or the lock could not be acquired or is unsupported on this platform.
+
+**Terminal-safe text and data-only digest JSON (D-16).** Collect errors,
+warnings and session cwd values are secret-redacted and visibly escaped on
+both stdout and stderr. A cwd's whole value is secret-redacted before its
+final path component is selected; the retained component is then escaped so
+an escape's backslash cannot become a path separator and cut away more text.
+Backslashes, controls, line breaks and bidirectional formatting characters
+use visible forms such as `\\`, `\n`, `\r`, `\t` and `\u{202e}`. Ordinary
+Unicode is unchanged. This projection does not silently strip, join or drop
+characters, and an indented continuation cannot become an attacker-created
+warning line. Exit 4 and the real gap message are preserved.
+
+`digest --json` is a data-only contract for declared machine consumers,
+including Toimija's side pane. IDs, paths, cwd, warnings and other evidence
+strings—including legitimate multiline, tab and Unicode values—round-trip
+exactly through the JSON encoder; vessa does not recursively redact, escape or
+otherwise rewrite their values. Raw JSON is data, not terminal-safe text: its
+stdout can hold raw control characters and secret-looking text, so a consumer
+parses it and applies its own terminal boundary before displaying a value;
+never print it directly to a terminal. These output projections do not rewrite
+the snapshot.
 
 `now on GitHub` is what the team is doing, on any machine: the open pull
 requests of the work's owners as GitHub said at collect time, latest change
@@ -802,8 +889,22 @@ was. The hook script ends in `|| true`, so a commit goes on even where
 
 The post-commit hook gives Git three seconds in total to read the commit
 and locate its git directory. It skips trailers whose agent or session ID
-is missing or unsafe to store and reports the omission without printing the ID.
-If time runs out it stops starting new writes; the commit is already made.
+is missing, malformed or unsafe to store and reports the omission without
+printing the ID. Trailer values stay raw: an indented continuation is not
+unfolded and flattened into a valid-looking identity. Only a block Git
+itself would read is read: the lines after the last blank line, below a
+non-blank line, every column-0 line in the block trailer-shaped, and no
+indented line before the first trailer line. A trailer-shaped line in a
+subject or a prose paragraph names no session, as Git reads no trailer
+there; a hand-written block mixing prose and trailers, which Git would
+still read, is left unread rather than read loosely. Values are trimmed
+of leading space and tab and of trailing space, tab and carriage return,
+exactly as Git's formatter trims them; form feed, vertical tab and any
+other whitespace stay raw and name no session. A blank line is empty or
+all space, tab or carriage return, and the gap between a trailer's key
+and its colon is space or tab only. If time runs out it
+stops starting new writes; the commit is already made. Every failure remains
+non-blocking exit 0, and the hook never rewrites the commit or its message.
 
 How long it takes depends on how many session files were written since the
 parent. On one machine with about 1,100 transcripts, it took 0.1 seconds with 13
@@ -811,7 +912,8 @@ written since the parent, and under 0.7 seconds with 409, read in parallel.
 
 ### `vessa messages --commit REV`
 
-`messages --commit REV` reads the commit's `Agent-Session` trailers and
+`messages --commit REV` reads the commit's `Agent-Session` trailers, by
+the post-commit hook's rule above, and
 lists, for each session they name, the messages people typed in it after
 the commit's parent and up to the commit, each with the reply it follows,
 scrubbed as `messages` always is. The window is the hook's: after the
@@ -830,9 +932,12 @@ was made, and `vessa messages --session ID` lists a session whole.
 With `--json`, the `vessa-messages.v1` document adds:
 
 - `commit`: the commit's full `id`; `after` and `until`, the window; and
-  `sessions`, each session its trailers name: `agent`, `id` and its
-  `trailer` as written, each scrubbed since anyone can write a trailer;
-  `found`; and how many `messages` it and its subagents gave here;
+  `sessions`, each session its trailers name: `agent`, `id` and its valid
+  `trailer` as written, scrubbed since anyone can write a trailer; `found`;
+  and how many `messages` it and its subagents gave here. An invalid or
+  unsafe trailer names no session: its warning value is whole-string
+  terminal-scrubbed inline text, with continuations kept raw for rejection
+  rather than unfolded into an identity;
 - in `coverage`, `until`, and `later`: the messages after the commit.
   `user_turns` is then `human`, every count in `excluded`, `earlier`,
   `later` and `undated`.
@@ -897,7 +1002,34 @@ such sessions, since a total across repositories would count them more
 than once.
 
 Subagents travel with their parent. `--input` selects sources;
-`--agent` and `--session` do not apply to a share.
+`--agent` and `--session` do not apply to a share. Every native ID in the
+family must pass [the D-07 grammar](#session-id-grammar-and-quarantine-d-07);
+an unsafe member withholds the whole family with a generic warning and exit
+4. When new shares or `team` read older history, unsafe families are likewise
+quarantined only in the in-memory projection, with older keys tombstoned so
+they cannot reappear as current. The immutable share commits and `traces.json`
+blobs are never edited to perform that quarantine.
+
+A secret-looking value in a legacy share is not replaced by a new identity.
+Wherever `team` prints an agent name, including `team --by agent`, it shows
+`[redacted]`; team JSON applies the same visible redaction to every
+untrusted string a share record carries — session `agent`, `branch`,
+`started_at` and `ended_at`, each subagent's `ended_at`, limitation kind
+names (two kinds that redact to the same marker keep their total, summed),
+the person's `name`, `email` and `shared_at`, person and group `key`
+values, and warnings — while leaving other bytes to the JSON encoder.
+Session and subagent ids are never replaced by a marker: quarantine already
+refuses any id a scrub would change, so a surviving id is byte-identical to
+its redacted form, and the raw identity must stay the identity. Grouping
+still uses the raw values, so distinct records are not merged and the marker
+never becomes a key in the stored record. Team text also uses the visible,
+non-lossy escaping above. The immutable ref, commit and blob remain
+byte-for-byte unchanged.
+
+Team JSON stdout is data-only, not terminal-safe text: bytes no rule
+redacts — including raw control characters a hostile record carries — go to
+the JSON encoder as they are. Parse it and apply your own terminal boundary
+before displaying a value; never print it straight to a terminal.
 
 ### The record
 
