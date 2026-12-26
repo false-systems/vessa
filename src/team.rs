@@ -178,12 +178,17 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
         for s in record.sessions {
             let key = (s.agent.clone(), s.id.clone());
             if !quarantined_before.contains(&key) {
+                // Filter at insertion, against the tombstones known at this
+                // point of the newest-first walk: a child tombstoned by a
+                // newer share must not reappear nested under this older
+                // parent, while a newer corrected share keeps its own
+                // children — it was inserted before the older tombstone
+                // existed (second independent review, blocking).
+                let mut s = s;
+                drop_tombstoned_subagents(&mut s, &quarantined_before);
                 latest.entry(key).or_insert(s);
             }
         }
-    }
-    for family in latest.values_mut() {
-        drop_tombstoned_subagents(family, &quarantined_before);
     }
     if legacy_withheld > 0 {
         // Report a gap, but do not add a new warning record forever for the
@@ -550,12 +555,15 @@ fn quarantined_keys(families: &[Shared]) -> HashSet<(String, String)> {
         .collect()
 }
 
-/// Drop a family's tombstoned subagents. The tombstone set holds every key
-/// a quarantined family occupies, including its subagents, but the
-/// insertion check tests only top-level keys, so a quarantined child could
-/// otherwise reappear nested under a different, older parent (first
-/// independent review, look). Called after the whole history walk, so
-/// tombstones that arrived after the family was inserted are caught too.
+/// Drop a family's tombstoned subagents, called at insertion time during
+/// the newest-first history walk. The tombstone set holds every key a
+/// quarantined family occupies, including its subagents, but the insertion
+/// check tests only top-level keys, so a quarantined child could otherwise
+/// reappear nested under a different, older parent (first independent
+/// review, look). Because the filter runs when the family is inserted, only
+/// the tombstones of newer — or the same — shares apply to it: a newer
+/// corrected share was inserted before an older tombstone existed and keeps
+/// its children (second independent review, blocking).
 fn drop_tombstoned_subagents(family: &mut Shared, quarantined: &HashSet<(String, String)>) {
     let agent = family.agent.clone();
     family
@@ -1410,6 +1418,12 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
                     for s in record.sessions {
                         let key = (s.agent.clone(), s.id.clone());
                         if !quarantined_before.contains(&key) {
+                            // Insertion-time filter, as in `share`: only the
+                            // tombstones of newer shares apply to this older
+                            // record, so a newer correction keeps its
+                            // children (second independent review, blocking).
+                            let mut s = s;
+                            drop_tombstoned_subagents(&mut s, &quarantined_before);
                             latest.entry(key).or_insert((count, s));
                         }
                     }
@@ -1420,9 +1434,6 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
                 )),
                 None => {}
             }
-        }
-        for (_, family) in latest.values_mut() {
-            drop_tombstoned_subagents(family, &quarantined_before);
         }
         let Some((person, shared_at, source_warnings)) = newest else {
             continue;

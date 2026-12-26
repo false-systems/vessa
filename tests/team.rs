@@ -1628,6 +1628,94 @@ fn a_tombstoned_child_does_not_reappear_nested_under_an_older_parent() {
     assert!(!printed.contains("child-0001"), "{printed:?}");
 }
 
+/// Second independent review, blocking: a tombstone suppresses only older
+/// shares. A newer corrected share that legitimately lists a child an older
+/// quarantined family also occupied keeps that child — in `team`'s reading
+/// and in `share`'s publish decision. The post-loop filter that applied
+/// every historical tombstone to every family stripped it instead, and made
+/// `share` republish the unchanged correction on every run.
+#[test]
+fn a_newer_corrected_share_keeps_its_child_and_is_not_republished() {
+    let world = World::new("v1-corrected-share-keeps-child");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    // The local sessions: the safe family with its child, exactly as the
+    // corrected record below lists them.
+    let folder = world.root.join("sessions");
+    let subagents = folder.join("safe").join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(folder.join("safe.jsonl"), claude("safe", &alice, None, 100)).unwrap();
+    std::fs::write(
+        subagents.join("agent-child.jsonl"),
+        subagent("safe", "child-0001", &alice, 50),
+    )
+    .unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let base = world.git(&alice, &["rev-parse", &reference]);
+    let shared: Value = serde_json::from_str(&world.record_at(&alice, &base)).unwrap();
+    assert!(
+        format!("{shared}").contains("child-0001"),
+        "the base record lists the child: {shared}"
+    );
+
+    // Commit `record` as a child of `parent`, returning the new commit id.
+    let commit_record = |record: &Value, parent: &str, name: &str| -> String {
+        let mut bytes = serde_json::to_vec_pretty(record).unwrap();
+        bytes.push(b'\n');
+        let file = world.root.join(format!("record-{name}.json"));
+        std::fs::write(&file, bytes).unwrap();
+        let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+        let tree = world.git_in(
+            &alice,
+            &["mktree"],
+            &format!("100644 blob {blob}\ttraces.json\n"),
+        );
+        world.git(&alice, &["commit-tree", &tree, "-p", parent, "-m", name])
+    };
+
+    // The older record: the family's own id is unsafe, so the whole family
+    // is quarantined and every key it occupies — the child's included — is
+    // tombstoned.
+    let mut older = shared.clone();
+    older["sessions"][0]["id"] = serde_json::json!("unsafe\u{202e}identity");
+    let older_commit = commit_record(&older, &base, "older unsafe family");
+
+    // The newer record: the correction — the safe family again, with the
+    // same child, as the local sessions still are.
+    let newer_commit = commit_record(&shared, &older_commit, "newer corrected family");
+    world.git(&alice, &["update-ref", &reference, &newer_commit, &base]);
+
+    // team: the newest word wins — the corrected family keeps its child…
+    // (exit 4, partial: the older record's quarantine is warned about.)
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(printed.contains("child-0001"), "{printed:?}");
+    // …while the older record's quarantine is still warned about.
+    let report = record(&out);
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("unsafe session id"))),
+        "{report}"
+    );
+
+    // share: the current sessions are unchanged from the corrected record,
+    // so nothing new is published — the ref does not move and no fourth
+    // commit appears. With the post-loop filter the stripped latest family
+    // differed from the current one and every share republished. (Exit 4,
+    // partial: the older share's quarantine is still reported.)
+    let again = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(again.status.code(), Some(4), "{}", stderr(&again));
+    assert_eq!(world.git(&alice, &["rev-parse", &reference]), newer_commit);
+    assert_eq!(world.git(&alice, &["rev-list", "--count", &reference]), "3");
+}
+
 /// A legacy share's agent name is output metadata, not a new identity to
 /// validate by rewriting it. A secret-looking name remains in the immutable
 /// record but is visibly redacted in every team projection, including group

@@ -3433,7 +3433,10 @@ fn wait_outcome(marker: &std::path::Path, child: &mut std::process::Child) -> (b
 /// only the hashed name, so the plain path cannot be assumed. Prefers the
 /// plain name, then the most recently built hashed one; ignores
 /// non-executables (`.d`, `.o`, `.rmeta`). A filtered `cargo test` builds
-/// no example at all, and the panic says so.
+/// no example at all, and the panic says so; a filtered run in an existing
+/// target dir can also leave an older helper beside a newer source, which
+/// is caught by the mtime check and said just as loudly (second
+/// independent review, look).
 #[cfg(unix)]
 fn lock_stub_helper() -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -3466,12 +3469,30 @@ fn lock_stub_helper() -> PathBuf {
             .cmp(&plain(a))
             .then_with(|| modified(b).cmp(&modified(a)))
     });
-    candidates.into_iter().next().unwrap_or_else(|| {
+    let chosen = candidates.into_iter().next().unwrap_or_else(|| {
         panic!(
             "no built lock_stub example under {examples:?}; run the full \
              `cargo test --workspace --locked` (a filtered run builds no examples)"
         )
-    })
+    });
+    // A filtered run in an existing target dir can leave an older helper
+    // beside a newer source: say so instead of testing against a stale stub.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("lock_stub.rs");
+    if let (Ok(binary_meta), Ok(source_meta)) =
+        (std::fs::metadata(&chosen), std::fs::metadata(&source))
+    {
+        if let (Ok(built), Ok(edited)) = (binary_meta.modified(), source_meta.modified()) {
+            if built < edited {
+                panic!(
+                    "the lock_stub helper {chosen:?} is older than its source {source:?}; \
+                     run the full `cargo test --workspace --locked` to rebuild it"
+                );
+            }
+        }
+    }
+    chosen
 }
 
 /// WP-00 finding V3's scenario, deterministic and bounded under D-18: A
