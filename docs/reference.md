@@ -223,15 +223,40 @@ quiet fall back to another worktree.
 Each row of `the work` is the remote's default branch as the clone last
 fetched it, as sykli names both (`vessa  origin/main 1a2b3c4 proven`), and
 the proof of the commit it points to: `sykli status --json` names the
-branch and its commit, and `sykli status --commit <commit> --contract
-sykli.json --json` judges that commit (`proven`, `failed`, `partial`, `none`,
-`pending` or `conflict`) by the `sykli.json` the commit itself carries,
-whatever the worktree sykli runs in holds. vessa judges only `sykli.json`
-contracts. It is
+branch and its commit (that answer stays `sykli-branch-status.v1`), and
+`sykli status --commit <commit> --contract sykli.json --json` judges that
+commit by the `sykli.json` the commit itself carries, whatever the
+worktree sykli runs in holds. vessa asks the commit's status with
+`SYKLI_COMMIT_STATUS_V2=1` — sykli's shadow opt-in, default off at the
+producer — and reads either answer: the legacy `sykli-commit-status.v1`
+(an older sykli ignores the variable and answers v1) or the shadow
+`sykli-commit-status.v2`; any other version is a gap. vessa judges only
+`sykli.json` contracts. It is
 not this clone's own branch of that name, which may be far behind. Nothing
 is fetched: a clone not fetched lately shows an older commit. An answer
-for another commit than the tip, or a verdict other than those six, is
-one vessa cannot read. vessa also looks for a `sykli.rs` at the tip (one
+for another commit than the tip is one vessa cannot read.
+
+The proof tokens are the ratified table: `proven`, `failed`, `conflict`,
+`none`, `pending`, `partial`, `stale` and `unknown`. The legacy v1 token
+`passed` maps to `proven` in the v1 reading only. An old producer's v1
+document carries no timestamps or ordering, so vessa applies only what it
+carries and claims nothing stronger (the ratified old-producer
+limitation). A `partial` proof names its reason from explicit coverage or
+gap data, or says `partial proof; reason unknown`, never an invented
+reason; `stale` is recognized for legacy and future documents, which no
+current producer emits. A verdict outside the table is one vessa cannot
+read, and unknown tokens never become proof.
+
+A v2 answer's `evidence_gaps` are kept structured, apart from the display
+warning: a gap with `affects_current: true` forces the proof `unknown`
+whatever the verdict says and is the gap (`not judged (why)`, exit 4),
+while sykli's readable words stay beside it; gaps that affect only history
+stay visible beside a readable proof as its reason and do not make the
+digest partial (exit 0 when nothing current-affecting exists). An
+`unknown` verdict carries a warning or a reason as the table maps it; one
+that says unknown without saying why is a gap. The v2 `tree` and
+`contract.hash` are deliberately not verified: no claim is made about
+either, and adding verification is a separate later decision. vessa also looks for a `sykli.rs` at the tip (one
 `git ls-tree`): a tip with both contracts is gated by `sykli.rs`, so a
 verdict by its `sykli.json` is a gap (`not judged (both contracts
 present; sykli's gate uses sykli.rs)`). Where sykli says with exit 2 that
@@ -242,19 +267,24 @@ vessa does not judge, a gap (`not judged (its contract is sykli.rs, which
 vessa does not judge)`); a tip with neither has no contract, the proof is
 `unknown` and sykli's reason is shown:
 `… unknown (sykli: commit 1a2b3c4d5e6f has no sykli.json)`; a `conflict`
-shows sykli's word for it; and where sykli names no default branch, the
-row says `default branch unknown` with sykli's warning (sykli writes
-`base` as null then; an answer with no `base` at all is one vessa cannot
-read). Those are facts, not gaps. Every other exit 2 (sykli could not read the repository, its
-receipts or its runs) is missing evidence, and so is a verdict beside runs
+shows sykli's word for it. Where sykli names no default branch (it writes
+`base` as null then), that is a gap, not a fact: the row says
+`not judged (sykli names no default branch: …)` with sykli's readable
+warnings kept in it, counted in `not all read` and exit 4; an answer with
+no `base` at all is a different gap, one vessa cannot read. A tip with no
+contract and a `conflict` word are facts, not gaps. Every other exit 2 (sykli could not read the repository, its
+receipts or its runs) is missing evidence, and so is a v1 verdict beside runs
 sykli lists as unreadable (`unreadable_runs`), and sykli that cannot
 run, does not answer in time, fails otherwise, or answers what vessa
 cannot read: a gap, `not judged (why)` with sykli's words, counted in
-`not all read` and exit 4. With `--json`, each of `repos` has
+`not all read` and exit 4. What was readable is said beside a gap, never
+erased by it. With `--json`, each of `repos` has
 `name`, `root` (the worktree sykli was asked in), `remote`, `branch`,
 `commit`, `proof`, `reason` (sykli's), `ahead` and `behind` (this clone's
-own branch of that name against it, null when it has none) and `warning`
-(the gap). The line carries what waits too: a fresh snapshot appends
+own branch of that name against it, null when it has none), `warning`
+(the gap) and `evidence_gaps` (the structured v2 gaps, each with its
+`code`, safe `run`/`record`/`path` identifiers, `scope`, `affects_current`
+and `message`; absent for a v1 answer). The line carries what waits too: a fresh snapshot appends
 `· 3 waiting for you (vessa digest)` to the terminal line, so the terminal
 opening is where the person learns there is something to decide. When not
 every proposal file could be read, the count of what was read is a floor:
@@ -307,8 +337,10 @@ owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 source warning, a repository sykli could not judge (sykli could not run,
 did not answer in time, exited other than 0, exited 2 for any reason but a
 commit with no `sykli.json`, judged a tip that carries `sykli.rs`,
-listed runs it could not read, answered for another commit, gave a
-verdict it does not document, or answered what vessa cannot read; a
+listed runs it could not read (v1), carried a v2 gap that affects the
+current proof, named no default branch, answered for another commit, gave
+a verdict it does not document, or answered what vessa cannot read, a
+version it does not read among them; a
 commit with neither `sykli.json` nor `sykli.rs` is shown with sykli's
 reason, not a gap), proposal files not all read, or GitHub not read; 1
 the

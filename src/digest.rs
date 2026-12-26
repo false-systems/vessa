@@ -166,10 +166,11 @@ pub(crate) struct RepoState {
     #[serde(default)]
     pub commit: Option<String>,
     /// That commit's proof, as sykli says it: `proven`, `failed`, `none`,
-    /// `pending`, `conflict`, or `unknown`.
+    /// `pending`, `conflict`, `partial`, `stale`, or `unknown`.
     pub proof: String,
-    /// sykli's own reason, when it gives one: why the proof is unknown or
-    /// a conflict, or why no default branch is named. A fact, not a gap.
+    /// sykli's own reason, when it gives one: why the proof is unknown,
+    /// partial or stale, a conflict, or what older evidence could not be
+    /// read. A fact, not a gap: it never makes the digest partial.
     #[serde(default)]
     pub reason: Option<String>,
     /// How far this clone's own branch of that name is ahead of and behind
@@ -179,6 +180,35 @@ pub(crate) struct RepoState {
     /// Why sykli could not be asked, or what it answered that vessa cannot
     /// read: a gap.
     pub warning: Option<String>,
+    /// The structured evidence gaps of a `sykli-commit-status.v2` answer,
+    /// each kept apart from the display `warning`. Empty for a v1 answer,
+    /// which carries no structured gaps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_gaps: Vec<EvidenceGap>,
+}
+
+/// One structured evidence gap of a `sykli-commit-status.v2` document, kept
+/// apart from the display `warning`: the ratified safe identifiers only — a
+/// full run ID, a record basename, a repo-relative path — never an absolute
+/// private path.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub(crate) struct EvidenceGap {
+    /// The ratified gap-code token (`unreadable_run`, `unreadable_receipt`,
+    /// `unreadable_journal`, `unsupported_contract`, `evaluation_error`).
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The ratified scope token (`tree` or `clone-unknown`).
+    pub scope: String,
+    /// Whether the gap affects the current proof; when it does, the proof
+    /// is `unknown` whatever the document's verdict says.
+    pub affects_current: bool,
+    /// sykli's path-free message for the gap.
+    pub message: String,
 }
 
 /// The digest cursor: when a person last read a full digest.
@@ -378,6 +408,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
                     warning: Some(format!(
                         "its main worktree cannot be asked whether it is a checkout: {why}"
                     )),
+                    evidence_gaps: Vec::new(),
                 },
             };
             (state.traces, state.trace_warning) = crate::occurrence::traces(&clone.common);
@@ -792,13 +823,11 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
 /// One clone of the work, as the digest says it: its name, then origin's
 /// default branch, its commit and that commit's proof with sykli's reason;
 /// or why sykli names no default branch; or why sykli could not be asked.
+/// What was readable is said even beside a gap: a gap never erases the
+/// branch, commit, proof or reason sykli did read.
 fn work_line(repo: &RepoState) -> String {
     let clean = crate::render::for_terminal;
     let mut line = clean(&repo.name);
-    if let Some(why) = &repo.warning {
-        line.push_str(&format!("  not judged ({})", clean(why)));
-        return line;
-    }
     match (&repo.branch, &repo.commit) {
         (Some(branch), Some(commit)) => {
             let branch = match &repo.remote {
@@ -812,10 +841,16 @@ fn work_line(repo: &RepoState) -> String {
                 clean(&repo.proof)
             ));
         }
+        // Nothing readable beside the gap: the gap stands alone, as
+        // before. With no gap, the unknown default branch is said.
+        _ if repo.warning.is_some() => {}
         _ => line.push_str("  default branch unknown"),
     }
     if let Some(why) = &repo.reason {
         line.push_str(&format!(" (sykli: {})", clean(why)));
+    }
+    if let Some(why) = &repo.warning {
+        line.push_str(&format!("  not judged ({})", clean(why)));
     }
     line
 }
@@ -948,6 +983,7 @@ fn repo_state(name: &str, root: &Path) -> RepoState {
         ahead: None,
         behind: None,
         warning: None,
+        evidence_gaps: Vec::new(),
     };
     if let Err(why) = judge(root, &mut state) {
         state.proof = "unknown".to_owned();
@@ -961,8 +997,14 @@ fn repo_state(name: &str, root: &Path) -> RepoState {
 fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
     // `sykli-branch-status.v1`: the remote, its default branch and commit
     // (`base`, null when sykli cannot name it), and this clone's branches.
-    let read = sykli(root, &["status", "--json"], "sykli-branch-status.v1")?
-        .map_err(|why| format!("sykli status failed in {}: {why}", root.display()))?;
+    // The branch surface stays v1: no branch v2 exists (ratified D-05).
+    let (_, read) = sykli(
+        root,
+        &["status", "--json"],
+        &["sykli-branch-status.v1"],
+        false,
+    )?
+    .map_err(|why| format!("sykli status failed: {why}"))?;
     state.remote = read["remote"].as_str().map(str::to_owned);
     // `base` is there, null when sykli names no default branch; absent is
     // an answer vessa cannot read.
@@ -970,8 +1012,11 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
         return Err("sykli's answer does not say its base".to_owned());
     };
     if base.is_null() {
-        // sykli says why it names no default branch, among its warnings;
-        // those about this clone's own branches open with the branch's name.
+        // `base: null` is a gap, not a fact (ratified 2026-12-25, aligned
+        // with Toimija): sykli names no default branch, so no commit is
+        // judged and the digest says so. Every readable warning the
+        // document carries is kept in the gap; those about this clone's
+        // own branches open with the branch's name and stay out of it.
         let own: Vec<&str> = read["branches"]
             .as_array()
             .into_iter()
@@ -988,10 +1033,10 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
                     .any(|branch| warning.starts_with(&format!("{branch}: ")))
             })
             .collect();
-        state.reason = Some(if why.is_empty() {
+        state.warning = Some(if why.is_empty() {
             "sykli names no default branch".to_owned()
         } else {
-            why.join("; ")
+            format!("sykli names no default branch: {}", why.join("; "))
         });
         return Ok(());
     }
@@ -1010,8 +1055,10 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
         state.ahead = own["ahead"].as_u64();
         state.behind = own["behind"].as_u64();
     }
-    // `sykli-commit-status.v1`: the verdict for that commit, or sykli's
-    // reason it cannot give one (exit 2, said on stderr).
+    // The commit's proof: `sykli-commit-status.v1` or the shadow
+    // `sykli-commit-status.v2`, whichever this sykli answers — vessa opts
+    // into the shadow, and an older sykli ignores the opt-in and answers
+    // v1 — or sykli's reason it cannot give one (exit 2, said on stderr).
     match sykli(
         root,
         &[
@@ -1022,9 +1069,10 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
             "sykli.json",
             "--json",
         ],
-        "sykli-commit-status.v1",
+        &["sykli-commit-status.v1", "sykli-commit-status.v2"],
+        true,
     )? {
-        Ok(read) => {
+        Ok((schema, read)) => {
             // An answer for another commit is no answer for this one.
             if read["commit"].as_str() != Some(commit) {
                 return Err(format!(
@@ -1032,43 +1080,19 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
                     commit.chars().take(12).collect::<String>()
                 ));
             }
-            // Only the verdicts sykli documents; any other is unreadable.
-            let verdict = match read["verdict"].as_str() {
-                Some(
-                    verdict @ ("passed" | "partial" | "failed" | "none" | "pending" | "conflict"),
-                ) => verdict,
-                Some(other) => {
-                    return Err(format!("sykli's verdict {other:?} is not one vessa knows"))
+            match schema.as_str() {
+                "sykli-commit-status.v1" => judge_v1(&read, root, commit, state),
+                "sykli-commit-status.v2" => {
+                    // A tip that carries sykli.rs too is gated by sykli.rs:
+                    // a verdict by its sykli.json is not the gate's.
+                    if has_sykli_rs(root, commit)? {
+                        return Err("both contracts present; sykli's gate uses sykli.rs".to_owned());
+                    }
+                    judge_v2(&read, state)
                 }
-                None => return Err("sykli's answer for the commit has no verdict".to_owned()),
-            };
-            // Runs of the commit's tree sykli could not read are evidence
-            // missing, whatever the verdict says.
-            let Some(unreadable) = read["unreadable_runs"].as_array() else {
-                return Err(
-                    "sykli's answer for the commit does not say which runs it could not read"
-                        .to_owned(),
-                );
-            };
-            if let Some(first) = unreadable.first() {
-                return Err(format!(
-                    "sykli could not read {} of the commit's tree ({})",
-                    crate::render::many(unreadable.len(), "run"),
-                    first
-                        .as_str()
-                        .map_or_else(|| first.to_string(), str::to_owned)
-                ));
+                // sykli() answers only with one of the schemas above.
+                _ => unreachable!("sykli() accepted a schema it was not given"),
             }
-            // A tip that carries sykli.rs too is gated by sykli.rs: a
-            // verdict by its sykli.json is not the gate's.
-            if has_sykli_rs(root, commit)? {
-                return Err("both contracts present; sykli's gate uses sykli.rs".to_owned());
-            }
-            state.proof = match verdict {
-                "passed" => "proven".to_owned(),
-                other => other.to_owned(),
-            };
-            state.reason = read["conflict"].as_str().map(str::to_owned);
         }
         // A commit that carries no contract is a fact about it, once git
         // says the commit has no sykli.rs either: vessa judges only
@@ -1080,15 +1104,182 @@ fn judge(root: &Path, state: &mut RepoState) -> Result<(), String> {
                 return Err("its contract is sykli.rs, which vessa does not judge".to_owned());
             }
             state.reason = Some(why);
+            Ok(())
         }
-        Err(why) => {
-            return Err(format!(
-                "sykli cannot judge {}: {why}",
-                commit.chars().take(12).collect::<String>()
-            ))
+        Err(why) => Err(format!(
+            "sykli cannot judge {}: {why}",
+            commit.chars().take(12).collect::<String>()
+        )),
+    }
+}
+
+/// The `sykli-commit-status.v1` answer, mapped by its documented legacy
+/// semantics: `passed` means `proven` here and only here. An old producer's
+/// v1 document carries no timestamps or ordering, so nothing stronger is
+/// re-derived from it than it carries (the ratified old-producer
+/// limitation); what it does carry is applied fail-closed.
+fn judge_v1(
+    read: &serde_json::Value,
+    root: &Path,
+    commit: &str,
+    state: &mut RepoState,
+) -> Result<(), String> {
+    // Only the verdicts sykli documents; any other is unreadable.
+    let verdict = match read["verdict"].as_str() {
+        Some(verdict @ ("passed" | "partial" | "failed" | "none" | "pending" | "conflict")) => {
+            verdict
         }
+        Some(other) => return Err(format!("sykli's verdict {other:?} is not one vessa knows")),
+        None => return Err("sykli's answer for the commit has no verdict".to_owned()),
+    };
+    // Runs of the commit's tree sykli could not read are evidence
+    // missing, whatever the verdict says.
+    let Some(unreadable) = read["unreadable_runs"].as_array() else {
+        return Err(
+            "sykli's answer for the commit does not say which runs it could not read".to_owned(),
+        );
+    };
+    if let Some(first) = unreadable.first() {
+        return Err(format!(
+            "sykli could not read {} of the commit's tree ({})",
+            crate::render::many(unreadable.len(), "run"),
+            first
+                .as_str()
+                .map_or_else(|| first.to_string(), str::to_owned)
+        ));
+    }
+    // A tip that carries sykli.rs too is gated by sykli.rs: a verdict by
+    // its sykli.json is not the gate's.
+    if has_sykli_rs(root, commit)? {
+        return Err("both contracts present; sykli's gate uses sykli.rs".to_owned());
+    }
+    state.proof = match verdict {
+        "passed" => "proven".to_owned(),
+        other => other.to_owned(),
+    };
+    state.reason = read["conflict"].as_str().map(str::to_owned);
+    // A partial reason comes from explicit coverage or gap data; the v1
+    // document carries none behind the token but the conflict field, so
+    // without one the ratified text is said, never an invented reason.
+    if state.proof == "partial" && state.reason.is_none() {
+        state.reason = Some("partial proof; reason unknown".to_owned());
     }
     Ok(())
+}
+
+/// The shadow `sykli-commit-status.v2` answer, mapped by the ratified token
+/// table: the verdict token becomes the proof, the `evidence_gaps` are kept
+/// structured and apart from the display `warning`, a gap that affects the
+/// current proof forces `unknown` whatever the verdict says, and gaps that
+/// affect only history stay visible beside a readable proof without making
+/// the digest partial. Pure: no git, no file system.
+fn judge_v2(read: &serde_json::Value, state: &mut RepoState) -> Result<(), String> {
+    // The ratified verdict tokens, `stale` among them for legacy and
+    // future documents; any other token is unreadable, never proof.
+    let verdict = match read["verdict"].as_str() {
+        Some(
+            verdict @ ("proven" | "failed" | "conflict" | "none" | "pending" | "partial" | "stale"
+            | "unknown"),
+        ) => verdict,
+        Some(other) => return Err(format!("sykli's verdict {other:?} is not one vessa knows")),
+        None => return Err("sykli's answer for the commit has no verdict".to_owned()),
+    };
+    // The structured gaps are part of the document, not an optional extra:
+    // an answer that does not carry them cannot be mapped.
+    let Some(gaps) = read["evidence_gaps"].as_array() else {
+        return Err("sykli's answer for the commit does not say its evidence gaps".to_owned());
+    };
+    let mut structured = Vec::with_capacity(gaps.len());
+    for gap in gaps {
+        structured.push(read_gap(gap)?);
+    }
+    // What is said beside the proof: sykli's conflict word, and the gaps
+    // that affect only history — visible, and not a partial digest.
+    let mut reason: Vec<String> = Vec::new();
+    if let Some(conflict) = read["conflict"].as_str() {
+        reason.push(conflict.to_owned());
+    }
+    let mut current: Vec<String> = Vec::new();
+    for gap in &structured {
+        if gap.affects_current {
+            current.push(gap_line(gap));
+        } else {
+            reason.push(gap_line(gap));
+        }
+    }
+    // A current-affecting gap forces `unknown` whatever the verdict says;
+    // the readable verdict is overridden by that rule, not discarded, and
+    // sykli's own words stay in `reason`.
+    let proof = if current.is_empty() {
+        verdict.to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    if verdict == "unknown" && current.is_empty() && reason.is_empty() {
+        // The table maps `unknown` to a proof with a warning or a reason;
+        // an answer that says unknown without saying why cannot be mapped
+        // and fails closed.
+        return Err("sykli's answer says the proof is unknown without saying why".to_owned());
+    }
+    if proof == "partial" && reason.is_empty() {
+        // A partial reason comes from explicit coverage or gap data; with
+        // none in the document, the ratified text is said, never an
+        // invented reason.
+        reason.push("partial proof; reason unknown".to_owned());
+    }
+    state.proof = proof;
+    if !current.is_empty() {
+        state.warning = Some(current.join("; "));
+    }
+    if !reason.is_empty() {
+        state.reason = Some(reason.join("; "));
+    }
+    state.evidence_gaps = structured;
+    Ok(())
+}
+
+/// One `evidence_gaps` entry of a v2 answer, read fail-closed: the fields
+/// the mapping depends on must be there and well-typed, or the whole answer
+/// is a gap. The identifiers are carried as sykli sanitized them.
+fn read_gap(value: &serde_json::Value) -> Result<EvidenceGap, String> {
+    if !value.is_object() {
+        return Err("sykli's evidence gap is not an object".to_owned());
+    }
+    let code = value["code"]
+        .as_str()
+        .ok_or_else(|| "sykli's evidence gap has no code".to_owned())?
+        .to_owned();
+    let scope = value["scope"]
+        .as_str()
+        .ok_or_else(|| "sykli's evidence gap has no scope".to_owned())?
+        .to_owned();
+    let affects_current = value["affects_current"].as_bool().ok_or_else(|| {
+        "sykli's evidence gap does not say whether it affects the current proof".to_owned()
+    })?;
+    let message = value["message"]
+        .as_str()
+        .ok_or_else(|| "sykli's evidence gap has no message".to_owned())?
+        .to_owned();
+    Ok(EvidenceGap {
+        code,
+        run: value["run"].as_str().map(str::to_owned),
+        record: value["record"].as_str().map(str::to_owned),
+        path: value["path"].as_str().map(str::to_owned),
+        scope,
+        affects_current,
+        message,
+    })
+}
+
+/// One gap as it is said beside the proof: its ratified safe identifiers
+/// and sykli's message, in the same shape sykli itself uses.
+fn gap_line(gap: &EvidenceGap) -> String {
+    match (&gap.run, &gap.record) {
+        (Some(run), Some(record)) => format!("run {run} record {record}: {}", gap.message),
+        (Some(run), None) => format!("run {run}: {}", gap.message),
+        (None, Some(record)) => format!("record {record}: {}", gap.message),
+        (None, None) => gap.message.clone(),
+    }
 }
 
 /// Whether `commit` carries a `sykli.rs` at its top, as `git ls-tree` in
@@ -1134,17 +1325,30 @@ fn no_contract(why: &str, commit: &str) -> bool {
         && contract == "sykli.json"
 }
 
-/// Ask this machine's sykli, in `root`, for one JSON document of `schema`.
-/// `Ok(Err(why))` is sykli's own reason for not answering: exit 2, with
-/// what it said on stderr. Anything else that is not the document is an
-/// error.
+/// Ask this machine's sykli, in `root`, for one JSON document of one of
+/// `schemas`. `Ok(Err(why))` is sykli's own reason for not answering: exit
+/// 2, with what it said on stderr. Anything else that is not the document
+/// is an error. The answer's `schema` must be one of `schemas` and is
+/// returned with the document, so each version is mapped by its own rules;
+/// any other version is a gap, never a guess. When `shadow_v2` holds the
+/// invocation opts into sykli's shadow `sykli-commit-status.v2` projector
+/// (`SYKLI_COMMIT_STATUS_V2=1`, default off at the producer); an older
+/// sykli ignores the variable and answers v1, which is read too. Without
+/// it the variable is removed, so the branch surface stays v1 whatever the
+/// caller's environment says.
 fn sykli(
     root: &Path,
     args: &[&str],
-    schema: &str,
-) -> Result<Result<serde_json::Value, String>, String> {
+    schemas: &[&str],
+    shadow_v2: bool,
+) -> Result<Result<(String, serde_json::Value), String>, String> {
     let mut command = std::process::Command::new("sykli");
     command.args(args).current_dir(root);
+    if shadow_v2 {
+        command.env("SYKLI_COMMIT_STATUS_V2", "1");
+    } else {
+        command.env_remove("SYKLI_COMMIT_STATUS_V2");
+    }
     let output = output_within(command, PROGRAM_WAITS)?;
     let said = String::from_utf8_lossy(&output.stderr);
     let said = said.lines().next().unwrap_or("").trim();
@@ -1168,10 +1372,18 @@ fn sykli(
     }
     let read: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("sykli's answer is not JSON: {error}"))?;
-    if read["schema"].as_str() != Some(schema) {
-        return Err(format!("sykli's answer is not {schema}"));
+    let schema = read["schema"].as_str().unwrap_or("");
+    if !schemas.contains(&schema) {
+        return Err(if schemas.len() == 1 {
+            format!("sykli's answer is not {}", schemas[0])
+        } else {
+            format!(
+                "sykli's answer is not one vessa reads ({})",
+                schemas.join(" or ")
+            )
+        });
     }
-    Ok(Ok(read))
+    Ok(Ok((schema.to_owned(), read)))
 }
 
 /// The digest's `now` section: the open pull requests, latest change first,
@@ -2059,5 +2271,244 @@ mod tests {
         echo.arg("hi");
         let out = output_within(echo, Duration::from_secs(5)).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+    }
+
+    /// A repo state as `repo_state` starts it, for the mapping tests.
+    fn fresh_state() -> RepoState {
+        RepoState {
+            traces: Vec::new(),
+            trace_warning: None,
+            name: "demo".to_owned(),
+            root: "/tmp/demo".to_owned(),
+            remote: None,
+            branch: None,
+            commit: None,
+            proof: "unknown".to_owned(),
+            reason: None,
+            ahead: None,
+            behind: None,
+            warning: None,
+            evidence_gaps: Vec::new(),
+        }
+    }
+
+    /// A v2 commit document with the given verdict and evidence gaps.
+    fn v2(verdict: &str, gaps: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "sykli-commit-status.v2", "commit": "abc123",
+            "verdict": verdict, "conflict": null, "evidence_gaps": gaps
+        })
+    }
+
+    fn gap(code: &str, affects_current: bool, message: &str) -> serde_json::Value {
+        serde_json::json!({
+            "code": code, "run": "run-1", "record": "rcpt-0001.json",
+            "path": null, "scope": "tree", "affects_current": affects_current,
+            "message": message
+        })
+    }
+
+    /// The v2 mapping is the ratified token table, tested at the judge
+    /// level: each token becomes the proof of the same name.
+    #[test]
+    fn judge_v2_maps_each_ratified_token() {
+        for verdict in [
+            "proven", "failed", "none", "pending", "conflict", "partial", "stale",
+        ] {
+            let mut state = fresh_state();
+            judge_v2(&v2(verdict, serde_json::json!([])), &mut state)
+                .unwrap_or_else(|why| panic!("{verdict}: {why}"));
+            assert_eq!(state.proof, verdict, "{verdict}");
+            assert!(state.warning.is_none(), "{verdict}");
+            assert!(state.evidence_gaps.is_empty(), "{verdict}");
+        }
+    }
+
+    /// A current-affecting gap forces `unknown` whatever the verdict says,
+    /// and the readable words stay beside it.
+    #[test]
+    fn judge_v2_forces_unknown_on_a_current_gap_and_keeps_the_readable_words() {
+        let mut document = v2(
+            "conflict",
+            serde_json::json!([gap(
+                "unreadable_receipt",
+                true,
+                "the receipt cannot be read"
+            )]),
+        );
+        document["conflict"] = serde_json::json!("a pass no run recorded, and a failure");
+        let mut state = fresh_state();
+        judge_v2(&document, &mut state).unwrap();
+        assert_eq!(state.proof, "unknown");
+        assert_eq!(
+            state.reason.as_deref(),
+            Some("a pass no run recorded, and a failure")
+        );
+        assert_eq!(
+            state.warning.as_deref(),
+            Some("run run-1 record rcpt-0001.json: the receipt cannot be read")
+        );
+        assert_eq!(state.evidence_gaps.len(), 1);
+        assert_eq!(state.evidence_gaps[0].code, "unreadable_receipt");
+        assert!(state.evidence_gaps[0].affects_current);
+    }
+
+    /// A gap that affects only history stays visible beside a readable
+    /// proof, without a warning.
+    #[test]
+    fn judge_v2_keeps_historical_gaps_visible_without_a_warning() {
+        let mut state = fresh_state();
+        judge_v2(
+            &v2(
+                "proven",
+                serde_json::json!([gap(
+                    "unreadable_journal",
+                    false,
+                    "an old journal cannot be read"
+                )]),
+            ),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.proof, "proven");
+        assert!(state.warning.is_none());
+        assert_eq!(
+            state.reason.as_deref(),
+            Some("run run-1 record rcpt-0001.json: an old journal cannot be read")
+        );
+        assert_eq!(state.evidence_gaps.len(), 1);
+        assert!(!state.evidence_gaps[0].affects_current);
+    }
+
+    /// A partial reason comes from explicit data or the ratified text.
+    #[test]
+    fn judge_v2_partial_falls_back_to_the_ratified_text() {
+        let mut state = fresh_state();
+        judge_v2(&v2("partial", serde_json::json!([])), &mut state).unwrap();
+        assert_eq!(state.proof, "partial");
+        assert_eq!(
+            state.reason.as_deref(),
+            Some("partial proof; reason unknown")
+        );
+        // Explicit data is used as it is, not replaced by the fallback.
+        let mut document = v2("partial", serde_json::json!([]));
+        document["conflict"] = serde_json::json!("only the fmt task proved");
+        let mut state = fresh_state();
+        judge_v2(&document, &mut state).unwrap();
+        assert_eq!(state.reason.as_deref(), Some("only the fmt task proved"));
+    }
+
+    /// `unknown` without a warning or a reason cannot be mapped.
+    #[test]
+    fn judge_v2_unknown_without_a_why_fails_closed() {
+        let mut state = fresh_state();
+        let why = judge_v2(&v2("unknown", serde_json::json!([])), &mut state).unwrap_err();
+        assert!(
+            why.contains("says the proof is unknown without saying why"),
+            "{why}"
+        );
+        // Unknown with a current gap maps: the gap is the warning.
+        let mut state = fresh_state();
+        judge_v2(
+            &v2(
+                "unknown",
+                serde_json::json!([gap("unreadable_run", true, "the run cannot be read")]),
+            ),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.proof, "unknown");
+        assert_eq!(
+            state.warning.as_deref(),
+            Some("run run-1 record rcpt-0001.json: the run cannot be read")
+        );
+    }
+
+    /// What the mapping cannot read fails closed, at the judge level.
+    #[test]
+    fn judge_v2_refuses_what_it_cannot_read() {
+        for (document, expected) in [
+            (
+                v2("probably", serde_json::json!([])),
+                "is not one vessa knows",
+            ),
+            (
+                serde_json::json!({"schema": "sykli-commit-status.v2", "commit": "abc123",
+                                   "verdict": "proven", "conflict": null}),
+                "does not say its evidence gaps",
+            ),
+            (
+                v2("proven", serde_json::json!(["not an object"])),
+                "is not an object",
+            ),
+            (
+                v2("proven", serde_json::json!([{"code": "unreadable_run"}])),
+                "has no scope",
+            ),
+            (
+                v2(
+                    "proven",
+                    serde_json::json!([{"code": "unreadable_run", "scope": "tree", "message": "x"}]),
+                ),
+                "does not say whether it affects the current proof",
+            ),
+            (
+                v2(
+                    "proven",
+                    serde_json::json!([{"code": "unreadable_run", "scope": "tree",
+                                        "affects_current": false}]),
+                ),
+                "has no message",
+            ),
+        ] {
+            let mut state = fresh_state();
+            let why = judge_v2(&document, &mut state).unwrap_err();
+            assert!(why.contains(expected), "{expected}: {why}");
+        }
+    }
+
+    /// A gap entry is read field by field, fail-closed on what the mapping
+    /// depends on, lenient on the optional identifiers.
+    #[test]
+    fn read_gap_reads_the_ratified_fields() {
+        let read = read_gap(&gap(
+            "unreadable_receipt",
+            true,
+            "the receipt cannot be read",
+        ))
+        .unwrap();
+        assert_eq!(read.code, "unreadable_receipt");
+        assert_eq!(read.run.as_deref(), Some("run-1"));
+        assert_eq!(read.record.as_deref(), Some("rcpt-0001.json"));
+        assert_eq!(read.path, None);
+        assert_eq!(read.scope, "tree");
+        assert!(read.affects_current);
+        assert_eq!(read.message, "the receipt cannot be read");
+        // The optional identifiers may be absent.
+        let bare = serde_json::json!({
+            "code": "evaluation_error", "scope": "clone-unknown",
+            "affects_current": true, "message": "the store cannot be read"
+        });
+        let read = read_gap(&bare).unwrap();
+        assert_eq!(read.run, None);
+        assert_eq!(read.record, None);
+        assert_eq!(read.scope, "clone-unknown");
+    }
+
+    /// A gap is said with its safe identifiers, in sykli's own shape.
+    #[test]
+    fn gap_line_names_the_safe_identifiers() {
+        let mut gap = read_gap(&gap("unreadable_run", true, "cannot be read")).unwrap();
+        assert_eq!(
+            gap_line(&gap),
+            "run run-1 record rcpt-0001.json: cannot be read"
+        );
+        gap.record = None;
+        assert_eq!(gap_line(&gap), "run run-1: cannot be read");
+        gap.run = None;
+        gap.record = Some("rcpt-0001.json".to_owned());
+        assert_eq!(gap_line(&gap), "record rcpt-0001.json: cannot be read");
+        gap.record = None;
+        assert_eq!(gap_line(&gap), "cannot be read");
     }
 }

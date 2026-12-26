@@ -1108,11 +1108,13 @@ fn commit_base(repo: &std::path::Path) {
     git(&["update-ref", "HEAD", &commit]);
 }
 
-/// A sykli for one test, in `bin`: it keeps its arguments in `sykli-args`,
-/// and answers `status --json` with `sykli-answer` and `status --commit REV
-/// --json` with `sykli-commit-answer`, each with that file's `-stderr` on
-/// stderr and its `-exit` as its exit code when they are there. To begin
-/// with, origin's `main` is at [`BASE`], and sykli says it passed.
+/// A sykli for one test, in `bin`: it keeps its arguments in `sykli-args`
+/// and whether `SYKLI_COMMIT_STATUS_V2` was set in `sykli-env`, one line
+/// each per invocation, and answers `status --json` with `sykli-answer` and
+/// `status --commit REV --json` with `sykli-commit-answer`, each with that
+/// file's `-stderr` on stderr and its `-exit` as its exit code when they
+/// are there. To begin with, origin's `main` is at [`BASE`], and sykli says
+/// it passed.
 #[cfg(unix)]
 fn fake_sykli(bin: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -1137,6 +1139,7 @@ fn fake_sykli(bin: &std::path::Path) {
             "#!/bin/sh\n",
             "dir=\"${0%/*}\"\n",
             "printf '%s\\n' \"$*\" >> \"$dir/sykli-args\"\n",
+            "printf '%s\\n' \"${SYKLI_COMMIT_STATUS_V2-unset}\" >> \"$dir/sykli-env\"\n",
             "answer=\"$dir/sykli-answer\"\n",
             "if [ \"$2\" = --commit ]; then answer=\"$dir/sykli-commit-answer\"; fi\n",
             "if [ -f \"$answer-stderr\" ]; then\n",
@@ -1262,9 +1265,10 @@ fn the_work(
         given.to_str().unwrap(),
     );
     let said = format!(
-        "{}\nasked: {}",
+        "{}\nasked: {}\nenv: {}",
         stdout(&out),
-        std::fs::read_to_string(bin.join("sykli-args")).unwrap_or_default()
+        std::fs::read_to_string(bin.join("sykli-args")).unwrap_or_default(),
+        std::fs::read_to_string(bin.join("sykli-env")).unwrap_or_default()
     );
     for dir in [state, given, repo, bin] {
         std::fs::remove_dir_all(dir).unwrap();
@@ -1321,6 +1325,14 @@ fn selected_tasks_are_partial_not_proven() {
     assert!(said.contains("973f6a7 partial"), "{said}");
     // The collection itself was complete. Only the gate was partial.
     assert_eq!(code, Some(0), "{stderr}");
+    // A partial reason comes from explicit coverage or gap data; the v1
+    // document carries none here, so the ratified text is said rather
+    // than an invented reason.
+    assert_eq!(repo["reason"], "partial proof; reason unknown", "{repo}");
+    assert!(
+        said.contains("973f6a7 partial (sykli: partial proof; reason unknown)"),
+        "{said}"
+    );
 }
 
 /// sykli saying why it cannot judge is a fact, shown with sykli's own
@@ -1357,9 +1369,16 @@ fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
         said.contains("973f6a7 conflict (sykli: a pass no run recorded, and a failure)"),
         "{said}"
     );
+}
 
-    // No default branch known: sykli's own warning says why, and the
-    // warnings about this clone's own branches stay out of it.
+/// No default branch named (`base: null`) is a gap, not a fact (ratified
+/// 2026-12-25, aligned with Toimija): the digest says so and exits 4,
+/// sykli's own readable warning is kept in the gap, and the warnings about
+/// this clone's own branches stay out of it. Before, it was a reason and
+/// the digest exit 0 — a quiet unknown.
+#[cfg(unix)]
+#[test]
+fn no_default_branch_is_a_gap_with_the_readable_warnings_kept() {
     let branches = serde_json::json!({
         "schema": "sykli-branch-status.v1", "remote": "origin", "base": null,
         "branches": [{"branch": "trunk", "current": true, "commit": BASE,
@@ -1370,17 +1389,304 @@ fn sykli_saying_why_the_proof_is_unknown_is_shown_with_its_reason() {
         ]
     });
     let (code, stderr, repo, said) = the_work_with(&[("sykli-answer", &branches.to_string())]);
-    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(code, Some(4), "{stderr}");
     assert_eq!(repo["proof"], "unknown");
+    assert!(repo["reason"].is_null(), "{repo}");
     assert_eq!(
-        repo["reason"],
-        "origin's default branch is unknown here: name it with `git remote set-head origin --auto`"
+        repo["warning"],
+        "sykli names no default branch: origin's default branch is unknown here: name it with `git remote set-head origin --auto`"
     );
     assert!(
-        said.contains("default branch unknown (sykli: origin's default branch is unknown here"),
+        said.contains(
+            "not judged (sykli names no default branch: origin's default branch is unknown here"
+        ),
         "{said}"
     );
+    // The warning about this clone's own branch stays out of the gap.
+    assert!(!said.contains("trunk: the proof is unknown"), "{said}");
     assert!(!said.contains("status --commit"), "nothing to ask: {said}");
+    assert!(said.contains("not all read"), "{said}");
+}
+
+/// A `sykli-commit-status.v2` answer for [`BASE`]: the ratified envelope
+/// with the given verdict and evidence gaps.
+#[cfg(unix)]
+fn v2_commit(verdict: &str, gaps: serde_json::Value) -> String {
+    serde_json::json!({
+        "schema": "sykli-commit-status.v2", "commit": BASE,
+        "tree": "0123456789abcdef0123456789abcdef01234567",
+        "contract": {"path": "sykli.json", "hash": "contract-hash"},
+        "verdict": verdict, "conflict": null,
+        "evidence_gaps": gaps,
+        "current": [], "historical": [], "runs": [], "trust": "local"
+    })
+    .to_string()
+}
+
+/// One v2 evidence gap with the ratified safe identifiers.
+#[cfg(unix)]
+fn v2_gap(code: &str, affects_current: bool, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "code": code, "run": "run-1", "record": "rcpt-0001.json",
+        "path": null, "scope": "tree", "affects_current": affects_current,
+        "message": message
+    })
+}
+
+/// The shadow opt-in: vessa asks the commit's status with
+/// `SYKLI_COMMIT_STATUS_V2=1` and the branch's status without it, and reads
+/// the v1 answer an older sykli gives all the same — the opt-in changes
+/// what a new sykli emits, not what vessa can read.
+#[cfg(unix)]
+#[test]
+fn the_commit_status_is_asked_with_the_shadow_v2_opt_in() {
+    let (code, stderr, repo, said) = the_work_with(&[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    // The default answer is v1, and it is read while the opt-in is set.
+    assert_eq!(repo["proof"], "proven", "{repo}");
+    // One env line per invocation, in order: the branch status without the
+    // opt-in (the branch surface stays v1), the commit status with it.
+    let env: Vec<&str> = said.rsplit("env: ").next().unwrap().lines().collect();
+    assert_eq!(env, ["unset", "1"], "{said}");
+}
+
+/// A v2 answer is mapped by the ratified token table: each verdict token
+/// becomes the proof of the same name, `stale` recognized for legacy and
+/// future documents, and a document without gaps exits 0.
+#[cfg(unix)]
+#[test]
+fn a_v2_answer_is_mapped_by_the_ratified_token_table() {
+    for verdict in [
+        "proven", "failed", "none", "pending", "conflict", "partial", "stale",
+    ] {
+        let commit = v2_commit(verdict, serde_json::json!([]));
+        let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
+        assert_eq!(code, Some(0), "{verdict}: {stderr}");
+        assert_eq!(repo["proof"], verdict, "{verdict}: {repo}");
+        assert!(repo["warning"].is_null(), "{verdict}: {repo}");
+    }
+}
+
+/// A v2 gap that affects the current proof forces `unknown` whatever the
+/// verdict says; the readable verdict's own words stay beside the gap, the
+/// gap is kept structured in the record, and what was readable is rendered
+/// beside it rather than erased.
+#[cfg(unix)]
+#[test]
+fn a_v2_gap_affecting_the_current_proof_forces_unknown() {
+    let commit = v2_commit(
+        "conflict",
+        serde_json::json!([v2_gap(
+            "unreadable_receipt",
+            true,
+            "the receipt cannot be read"
+        )]),
+    )
+    .replace(
+        "\"conflict\":null",
+        "\"conflict\":\"a pass no run recorded, and a failure\"",
+    );
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    // sykli's readable conflict word survives beside the gap.
+    assert_eq!(
+        repo["reason"], "a pass no run recorded, and a failure",
+        "{repo}"
+    );
+    assert_eq!(
+        repo["warning"], "run run-1 record rcpt-0001.json: the receipt cannot be read",
+        "{repo}"
+    );
+    // The gap is kept structured, apart from the display warning.
+    assert_eq!(
+        repo["evidence_gaps"][0]["code"], "unreadable_receipt",
+        "{repo}"
+    );
+    assert_eq!(repo["evidence_gaps"][0]["affects_current"], true, "{repo}");
+    assert_eq!(repo["evidence_gaps"][0]["scope"], "tree", "{repo}");
+    // The readable branch, commit and reason are rendered beside the gap.
+    assert!(
+        said.contains(
+            "origin/main 973f6a7 unknown (sykli: a pass no run recorded, and a failure)  not judged (run run-1 record rcpt-0001.json: the receipt cannot be read)"
+        ),
+        "{said}"
+    );
+}
+
+/// A v2 gap that affects only history stays visible beside a readable
+/// proof and does not make the digest partial (ratified 2026-12-25:
+/// visible is not current-affecting).
+#[cfg(unix)]
+#[test]
+fn a_v2_gap_affecting_only_history_stays_visible_without_a_partial_digest() {
+    let commit = v2_commit(
+        "proven",
+        serde_json::json!([v2_gap(
+            "unreadable_journal",
+            false,
+            "an old journal cannot be read"
+        )]),
+    );
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "proven", "{repo}");
+    assert!(repo["warning"].is_null(), "{repo}");
+    assert_eq!(
+        repo["reason"], "run run-1 record rcpt-0001.json: an old journal cannot be read",
+        "{repo}"
+    );
+    assert_eq!(repo["evidence_gaps"].as_array().unwrap().len(), 1, "{repo}");
+    assert!(
+        said.contains(
+            "973f6a7 proven (sykli: run run-1 record rcpt-0001.json: an old journal cannot be read)"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("not all read"), "{said}");
+}
+
+/// A v2 partial proof names its reason from explicit data, or says the
+/// ratified text when the document carries none — never an invented one.
+#[cfg(unix)]
+#[test]
+fn a_v2_partial_proof_names_its_reason_or_the_ratified_unknown() {
+    // No explicit reason in the document.
+    let commit = v2_commit("partial", serde_json::json!([]));
+    let (code, stderr, repo, said) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "partial", "{repo}");
+    assert_eq!(repo["reason"], "partial proof; reason unknown", "{repo}");
+    assert!(
+        said.contains("973f6a7 partial (sykli: partial proof; reason unknown)"),
+        "{said}"
+    );
+    // An explicit reason is used as it is.
+    let commit = v2_commit("partial", serde_json::json!([])).replace(
+        "\"conflict\":null",
+        "\"conflict\":\"only the fmt task proved\"",
+    );
+    let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["reason"], "only the fmt task proved", "{repo}");
+}
+
+/// A v2 `unknown` verdict carries a warning or a reason, as the table
+/// maps it; an answer that says unknown without saying why fails closed.
+#[cfg(unix)]
+#[test]
+fn a_v2_unknown_verdict_without_a_reason_fails_closed() {
+    // Unknown with a current-affecting gap: the gap is the warning.
+    let commit = v2_commit(
+        "unknown",
+        serde_json::json!([v2_gap("unreadable_run", true, "the run cannot be read")]),
+    );
+    let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert_eq!(
+        repo["warning"], "run run-1 record rcpt-0001.json: the run cannot be read",
+        "{repo}"
+    );
+    // Unknown with nothing said why: not a quiet unknown, a gap.
+    let commit = v2_commit("unknown", serde_json::json!([]));
+    let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(repo["proof"], "unknown", "{repo}");
+    assert!(
+        repo["warning"]
+            .as_str()
+            .is_some_and(|why| why.contains("says the proof is unknown without saying why")),
+        "{repo}"
+    );
+}
+
+/// A v2 answer vessa cannot read is a gap, never a guess: an unrecognized
+/// verdict, no `evidence_gaps`, a malformed gap, an answer for another
+/// commit, and a schema vessa does not read.
+#[cfg(unix)]
+#[test]
+fn a_v2_answer_vessa_cannot_read_is_a_gap() {
+    for (commit, expected) in [
+        (
+            v2_commit("probably", serde_json::json!([])),
+            "is not one vessa knows",
+        ),
+        (
+            v2_commit("proven", serde_json::json!([])).replace(",\"evidence_gaps\":[]", ""),
+            "does not say its evidence gaps",
+        ),
+        (
+            v2_commit(
+                "proven",
+                serde_json::json!([{"code": "unreadable_run", "scope": "tree", "message": "x"}]),
+            ),
+            "does not say whether it affects the current proof",
+        ),
+        (
+            v2_commit("proven", serde_json::json!(["not an object"])),
+            "is not an object",
+        ),
+        (
+            v2_commit("proven", serde_json::json!([]))
+                .replace(BASE, "1111111111111111111111111111111111111111"),
+            "answered for another commit",
+        ),
+        (
+            v2_commit("proven", serde_json::json!([]))
+                .replace("sykli-commit-status.v2", "sykli-commit-status.v3"),
+            "is not one vessa reads",
+        ),
+    ] {
+        let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
+        assert_eq!(code, Some(4), "{expected}: {stderr}");
+        assert_eq!(repo["proof"], "unknown", "{expected}: {repo}");
+        assert!(
+            repo["warning"]
+                .as_str()
+                .is_some_and(|why| why.contains(expected)),
+            "{expected}: {repo}"
+        );
+    }
+}
+
+/// The sykli.rs rule holds for a v2 answer too: a tip governed by sykli.rs
+/// is a gap, never a verdict by its sykli.json.
+#[cfg(unix)]
+#[test]
+fn a_v2_answer_for_a_tip_governed_by_sykli_rs_is_a_gap() {
+    let commit = v2_commit("proven", serde_json::json!([])).replace(BASE, "TIP");
+    let branches = "{\"schema\": \"sykli-branch-status.v1\", \"remote\": \"origin\", \"base\": {\"branch\": \"main\", \"commit\": \"TIP\"}, \"branches\": [], \"warnings\": []}";
+    let (code, stderr, repo, _) = the_work_at_tip(
+        &["sykli.rs"],
+        &[("sykli-answer", branches), ("sykli-commit-answer", &commit)],
+    );
+    assert_eq!(code, Some(4), "{stderr}");
+    assert!(
+        repo["warning"]
+            .as_str()
+            .is_some_and(|why| why.contains("both contracts present; sykli's gate uses sykli.rs")),
+        "{repo}"
+    );
+}
+
+/// The v2 `tree` and `contract.hash` are deliberately not verified by
+/// vessa (ratified 2026-12-25: the "merely kept" claim is dropped; adding
+/// verification is a separate later decision). A document whose tree and
+/// contract hash match nothing still maps its verdict, and no claim is
+/// made about either field.
+#[cfg(unix)]
+#[test]
+fn a_v2_tree_and_contract_hash_are_not_verified() {
+    let commit = v2_commit("proven", serde_json::json!([]))
+        .replace(
+            "0123456789abcdef0123456789abcdef01234567",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        )
+        .replace("\"contract-hash\"", "\"not-the-contracts-hash\"");
+    let (code, stderr, repo, _) = the_work_with(&[("sykli-commit-answer", &commit)]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(repo["proof"], "proven", "{repo}");
 }
 
 /// sykli's answers for a tip that has no `sykli.json`: its branch status
