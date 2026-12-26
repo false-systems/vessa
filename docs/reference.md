@@ -1061,6 +1061,14 @@ hash of the lower-cased email, so the ref name does not spell the address:
 printf %s ada@example.org | git hash-object --stdin | cut -c1-16
 ```
 
+Records are read within bounds (follow-up #78): a `cat-file` header line
+over 4096 bytes, a record file over 1 MiB, or a string field over 4096
+characters is a said gap for that record — over-cap bytes are drained in
+bounded chunks, so memory stays bounded — never an unbounded parse or
+carry, and never a guess. Error messages that quote what git printed or
+what a record held are scrubbed where they are built, not only through
+the global handler (follow-up #77).
+
 A share adds; it never edits. Each share is a new commit on the one before,
 with the person as its author and `shared_at` as its time, and holds only
 the sessions that are new, or whose record differs from their latest one
