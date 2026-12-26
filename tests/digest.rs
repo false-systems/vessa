@@ -3427,6 +3427,53 @@ fn wait_outcome(marker: &std::path::Path, child: &mut std::process::Child) -> (b
     }
 }
 
+/// The built `examples/lock_stub.rs` helper binary, wherever cargo put it:
+/// `<target>/debug/examples/lock_stub`, or a metadata-hashed
+/// `lock_stub-<hash>` beside it — the gate's own test target dir receives
+/// only the hashed name, so the plain path cannot be assumed. Prefers the
+/// plain name, then the most recently built hashed one; ignores
+/// non-executables (`.d`, `.o`, `.rmeta`). A filtered `cargo test` builds
+/// no example at all, and the panic says so.
+#[cfg(unix)]
+fn lock_stub_helper() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = std::env::current_exe().unwrap();
+    let examples = exe
+        .parent()
+        .and_then(|deps| deps.parent())
+        .map(|target| target.join("examples"))
+        .unwrap();
+    let modified = |path: &PathBuf| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    };
+    let plain = |path: &PathBuf| path.file_name().and_then(|n| n.to_str()) == Some("lock_stub");
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&examples)
+        .unwrap_or_else(|e| panic!("read {examples:?}: {e}"))
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            (plain(path) || name.starts_with("lock_stub-"))
+                && path.is_file()
+                && std::fs::metadata(path)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        plain(b)
+            .cmp(&plain(a))
+            .then_with(|| modified(b).cmp(&modified(a)))
+    });
+    candidates.into_iter().next().unwrap_or_else(|| {
+        panic!(
+            "no built lock_stub example under {examples:?}; run the full \
+             `cargo test --workspace --locked` (a filtered run builds no examples)"
+        )
+    })
+}
+
 /// WP-00 finding V3's scenario, deterministic and bounded under D-18: A
 /// holds the OS-backed collect lock inside the critical section and its
 /// mtime is aged. B's first attempt must get busy rather than overlap; after
@@ -3438,11 +3485,10 @@ fn wait_outcome(marker: &std::path::Path, child: &mut std::process::Child) -> (b
 /// Each collect is a real `vessa collect` process whose whole PATH is a stub
 /// `git` that marks its entry into the critical section, waits for a
 /// release file, and marks its leave — so "inside" is observed through the
-/// stub, never through a real wait. The stub also stops waiting when this
-/// test harness dies (its numeric PID is embedded in the script, see
-/// below), and never waits past a bounded number of intervals, so it cannot
-/// outlive the harness. Every wait is bounded, and the [`Collects`] guard
-/// releases and reaps every child on any exit path.
+/// stub, never through a real wait. The stub also stops waiting after a
+/// bounded number of intervals, so it cannot outlive the harness. Every
+/// wait is bounded, and the [`Collects`] guard releases and reaps every
+/// child on any exit path.
 #[cfg(unix)]
 fn collect_lock_takeover(name: &str) -> Takeover {
     use std::process::Stdio;
@@ -3474,21 +3520,16 @@ fn collect_lock_takeover(name: &str) -> Takeover {
     // release file on any normal or panic exit, and a harness killed
     // outright leaves each stub waiting at most the bound before it exits on
     // its own.
+    // The helper binary is built as an example beside this test binary,
+    // under <target>/debug/examples/. Cargo does not always leave the
+    // plain-name alias there — the gate's own test target dir held only
+    // the metadata-hashed `lock_stub-<hash>` — so the discovery scans the
+    // directory for any executable the example produced (see
+    // [`lock_stub_helper`]).
+    let helper = lock_stub_helper();
     let stub = |who: &str| -> PathBuf {
         let bin = root.join(format!("bin-{who}"));
         std::fs::create_dir_all(&bin).unwrap();
-        // The helper is built as an example beside this test binary:
-        // <target>/debug/examples/lock_stub, whatever the target dir is.
-        let exe = std::env::current_exe().unwrap();
-        let helper = exe
-            .parent()
-            .and_then(|deps| deps.parent())
-            .map(|target| target.join("examples").join("lock_stub"))
-            .unwrap();
-        assert!(
-            helper.exists(),
-            "run the full `cargo test` (a filtered run builds no examples): {helper:?}"
-        );
         std::os::unix::fs::symlink(&helper, bin.join("git")).unwrap();
         bin
     };
