@@ -3923,3 +3923,36 @@ fn a_broken_stdout_is_said_and_never_a_panic() {
     assert!(err.contains("cursor did not move"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
+
+/// First independent review, blocking: the publication warning scrubs what
+/// it read from the disk — a secret-shaped leftover name and a control
+/// character never reach stderr raw (D-16). The previous warning printed
+/// both raw, so it fails this test.
+#[test]
+fn a_publication_warning_scrubbs_what_it_reads() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    transcript(&given, "fresh", 1, 1_400_000, 302_000);
+    let vessa_dir = state.join("vessa");
+    std::fs::create_dir_all(&vessa_dir).unwrap();
+    // A leftover whose name carries a secret-shaped token (dot-joined, as
+    // the scrub rules judge) and a raw control character.
+    let secret = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0");
+    let name = format!("collected.json.tmp-x.{secret}\u{1b}[31m");
+    std::fs::write(vessa_dir.join(&name), b"x").unwrap();
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("publication temporary"), "{err}");
+    assert!(!err.contains(&secret), "raw secret reached stderr: {err}");
+    assert!(
+        !err.contains('\u{1b}'),
+        "raw control character reached stderr: {err:?}"
+    );
+}

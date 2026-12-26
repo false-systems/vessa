@@ -2021,11 +2021,15 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
                 .collect();
             leftovers.sort();
             for leftover in leftovers {
+                // Scrubbed like every other terminal boundary: a leftover's
+                // name and the path are read from the disk, not trusted
+                // (first independent review, blocking; D-16).
                 eprintln!(
-                    "vessa: publication temporary {leftover} beside {} is not this writer's; \
+                    "vessa: publication temporary {} beside {} is not this writer's; \
                      readers ignore it and new writers refuse it — left in place, removed by \
                      hand once its writer has exited",
-                    path.display()
+                    clean(&leftover),
+                    clean(&path.display().to_string())
                 );
             }
         }
@@ -2050,8 +2054,14 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         let written = (|| -> std::io::Result<()> {
             file.write_all(bytes)?;
             file.sync_all()?;
-            if let Ok(old) = std::fs::metadata(path) {
-                std::fs::set_permissions(&beside, old.permissions())?;
+            // No-follow, like the publication itself: only a regular
+            // file's own permissions carry over. A destination symlink is
+            // never followed to its referent, whose permissions could
+            // grant unintended access (first independent review, look).
+            if let Ok(old) = std::fs::symlink_metadata(path) {
+                if old.file_type().is_file() {
+                    std::fs::set_permissions(&beside, old.permissions())?;
+                }
             }
             Ok(())
         })();
@@ -2987,12 +2997,14 @@ mod tests {
         };
         let mut reads = 0;
         while !done.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Ok(text) = std::fs::read_to_string(&target) {
-                let parsed: serde_json::Value = serde_json::from_str(&text)
-                    .unwrap_or_else(|_| panic!("partial read: {text:?}"));
-                assert!(parsed["v"].is_u64(), "mixture: {text}");
-                reads += 1;
-            }
+            // A read that fails is a failure of the guarantee, not a skip:
+            // atomic rename means the path always resolves to old or new.
+            let text = std::fs::read_to_string(&target)
+                .unwrap_or_else(|error| panic!("read failed during publication: {error}"));
+            let parsed: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or_else(|_| panic!("partial read: {text:?}"));
+            assert!(parsed["v"].is_u64(), "mixture: {text}");
+            reads += 1;
         }
         writer.join().unwrap();
         assert!(reads > 0, "the reader never read during publication");
@@ -3058,5 +3070,42 @@ mod tests {
         }
         let result = write_json_digest(&mut Failing, &serde_json::json!({"a": 1}));
         assert!(result.is_err(), "a failed JSON render must be an error");
+    }
+
+    /// First independent review, look: the permission carry-over must not
+    /// follow a destination symlink to its referent — the referent's
+    /// permissions could grant unintended access to the published file.
+    /// The previous code used `metadata`, which follows the symlink, so it
+    /// fails this test by copying the referent's mode onto the publication.
+    #[cfg(unix)]
+    #[test]
+    fn permission_carryover_does_not_follow_a_destination_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "vessa-publish-symlink-perms-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"secret").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let target = root.join("collected.json");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        write(&target, b"{\"new\":true}").unwrap();
+        // The rename replaced the symlink itself; the referent is untouched.
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret");
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "the referent's own permissions changed"
+        );
+        let published = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_ne!(
+            published, 0o777,
+            "the referent's permissions were copied through the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
