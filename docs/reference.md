@@ -898,8 +898,11 @@ indented line before the first trailer line. A trailer-shaped line in a
 subject or a prose paragraph names no session, as Git reads no trailer
 there; a hand-written block mixing prose and trailers, which Git would
 still read, is left unread rather than read loosely. Values are trimmed
-of ASCII whitespace only, as Git's formatter trims them; any other
-whitespace stays raw and names no session. If time runs out it
+of leading space and tab and of trailing space, tab and carriage return,
+exactly as Git's formatter trims them; form feed, vertical tab and any
+other whitespace stay raw and name no session. A blank line is empty or
+all space, tab or carriage return, and the gap between a trailer's key
+and its colon is space or tab only. If time runs out it
 stops starting new writes; the commit is already made. Every failure remains
 non-blocking exit 0, and the hook never rewrites the commit or its message.
 

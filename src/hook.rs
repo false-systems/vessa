@@ -1028,18 +1028,24 @@ fn raw_git(args: &[&str]) -> Result<String> {
 /// mixing prose and trailers loses its pointers here, where Git would
 /// still read them; vessa's own hook never writes such a block. An
 /// indented line continuing a trailer marks it multi-line, and a
-/// multi-line value is never an identity. Blank lines are Git's: ASCII
-/// whitespace only (`trim_ascii`, a subset of C's `isspace`, so a line
-/// Git calls blank but this parser does not only ever widens the block —
-/// the fail-closed direction); Unicode whitespace is blank to neither.
-/// Values are trimmed of surrounding ASCII whitespace as Git's formatter
-/// trims them, never of Unicode whitespace: it survives to `session_of`,
-/// which rejects it, so an invalid raw identity is never repaired into a
-/// valid one (eighth independent review, blocking). The bool says whether
-/// the value was written as one line.
+/// multi-line value is never an identity. The whitespace sets are Git's
+/// own, pinned empirically against Git 2.54 (ninth independent review,
+/// blocking): a blank line is empty or all space, tab or carriage
+/// return — form feed and vertical tab are blank to neither Git nor this
+/// parser; the gap between a key and its colon is space or tab only, and
+/// nothing is trimmed from the key's front, so a line opening with any
+/// other whitespace is not a trailer to Git; a value is trimmed of
+/// leading space and tab and of trailing space, tab and carriage return,
+/// exactly as Git's formatter trims it. Form feed, vertical tab and
+/// Unicode whitespace survive to `session_of`, which rejects them, so an
+/// invalid raw identity is never repaired into a valid one (eighth and
+/// ninth independent reviews, blocking). Every set is a subset of Git's:
+/// a byte Git would not trim is never trimmed. The bool says whether the
+/// value was written as one line.
 fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = message.lines().collect();
-    let blank = |line: &str| line.trim_ascii().is_empty();
+    // Git's blank line: empty, or all space, tab or carriage return.
+    let blank = |line: &str| line.bytes().all(|b| b == b' ' || b == b'\t' || b == b'\r');
     // Trailing blank lines are not part of the block Git reads.
     let mut end = lines.len();
     while end > 0 && blank(lines[end - 1]) {
@@ -1086,7 +1092,11 @@ fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
         let Some(colon) = line.find(':') else {
             return Vec::new();
         };
-        let key = line[..colon].trim_ascii();
+        // The key is the line up to the colon less the space or tab Git
+        // allows in the gap; nothing is trimmed from its front — a line
+        // opening with any other whitespace is not a trailer to Git
+        // (ninth independent review, blocking).
+        let key = line[..colon].trim_end_matches([' ', '\t']);
         if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Vec::new();
         }
@@ -1095,12 +1105,17 @@ fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
         // too: a lowercase `agent-session:` trailer is the same trailer
         // (first independent review, blocking).
         if key.eq_ignore_ascii_case(KEY) {
-            // Git's formatter trims the value's surrounding ASCII
-            // whitespace; the parser normalizes the same way, so
-            // constructed messages and parsed values agree. Unicode
-            // whitespace is not trimmed: it survives to `session_of`,
-            // which rejects it — no repair into a valid identity.
-            trailers.push((line[colon + 1..].trim_ascii().to_owned(), true));
+            // Git's formatter trims the value's leading space and tab
+            // and its trailing space, tab and carriage return; the
+            // parser normalizes the same way, so constructed messages
+            // and parsed values agree. Nothing else is trimmed — form
+            // feed, vertical tab and Unicode whitespace survive to
+            // `session_of`, which rejects them: no repair into a valid
+            // identity (ninth independent review, blocking).
+            let value = line[colon + 1..]
+                .trim_start_matches([' ', '\t'])
+                .trim_end_matches([' ', '\t', '\r']);
+            trailers.push((value.to_owned(), true));
             open = Some(trailers.len() - 1);
         }
     }
@@ -1320,5 +1335,67 @@ mod tests {
         let values = agent_session_trailers("Subject\n\nAgent-Session:\u{a0}claude abc\n");
         assert_eq!(values, vec![("\u{a0}claude abc".to_owned(), true)]);
         assert!(session_of(&values[0].0).is_none());
+    }
+
+    /// Ninth independent review, blocking: the whitespace sets must be
+    /// Git's own, not `trim_ascii`'s — Git preserves form feed and
+    /// vertical tab in values, rejects them in the key gap and at a
+    /// line's front, and does not call a line of them blank. Every shape
+    /// below was checked against Git 2.54's own %(trailers) formatter
+    /// with `--cleanup=verbatim`.
+    #[test]
+    fn trailer_whitespace_sets_are_gits_own() {
+        // A line opening with a carriage return or form feed is not a
+        // trailer to Git, and to this parser.
+        assert!(agent_session_trailers("Subject\n\n\rAgent-Session: claude forged\n").is_empty());
+        assert!(
+            agent_session_trailers("Subject\n\n\u{c}Agent-Session: claude forged\n").is_empty()
+        );
+        // Form feed or carriage return in the gap before the colon.
+        assert!(
+            agent_session_trailers("Subject\n\nAgent-Session\u{c}: claude forged\n").is_empty()
+        );
+        assert!(agent_session_trailers("Subject\n\nAgent-Session\r: claude forged\n").is_empty());
+        // A line of form feed or vertical tab is not a blank separator.
+        assert!(agent_session_trailers("Subject\n\u{c}\nAgent-Session: claude x\n").is_empty());
+        assert!(agent_session_trailers("Subject\n\u{b}\nAgent-Session: claude x\n").is_empty());
+        // Form feed and vertical tab survive in the value, as Git keeps
+        // them, and name no session.
+        for (message, kept) in [
+            (
+                "Subject\n\nAgent-Session:\u{c}claude forged\n",
+                "\u{c}claude forged",
+            ),
+            (
+                "Subject\n\nAgent-Session: claude forged\u{c}\n",
+                "claude forged\u{c}",
+            ),
+            (
+                "Subject\n\nAgent-Session: claude forged\u{b}\n",
+                "claude forged\u{b}",
+            ),
+        ] {
+            let values = agent_session_trailers(message);
+            assert_eq!(values, vec![(kept.to_owned(), true)], "{message:?}");
+            assert!(session_of(&values[0].0).is_none(), "{message:?}");
+        }
+        // What Git does trim is trimmed here too: leading space and tab,
+        // trailing space, tab and carriage return, and a space or tab in
+        // the key gap.
+        for message in [
+            "Subject\n\nAgent-Session:  claude x\n",
+            "Subject\n\nAgent-Session:\tclaude x\n",
+            "Subject\n\nAgent-Session: claude x \n",
+            "Subject\n\nAgent-Session: claude x\t\n",
+            "Subject\n\nAgent-Session: claude x\r",
+            "Subject\n\nAgent-Session : claude x\n",
+            "Subject\n\nAgent-Session\t: claude x\n",
+        ] {
+            assert_eq!(
+                agent_session_trailers(message),
+                vec![("claude x".to_owned(), true)],
+                "{message:?}"
+            );
+        }
     }
 }

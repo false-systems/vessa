@@ -906,6 +906,26 @@ fn a_trailer_shaped_line_outside_gits_block_names_no_session() {
     let out = world.vessa(&widget, &["hook", "post-commit"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!widget.join(".git/false/occurrences").exists());
+    // A trailer value ending in a form feed is not trimmed into a valid
+    // one either: Git preserves the form feed in the value (ninth
+    // independent review, blocking). Verbatim cleanup, so the byte
+    // reaches the recorded message.
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--cleanup=verbatim",
+            "-m",
+            "Subject",
+            "-m",
+            "Agent-Session: claude in-repo\u{c}",
+        ],
+    );
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!widget.join(".git/false/occurrences").exists());
 }
 
 /// Git's `unfold` trailer option must not turn two raw fragments into a new
