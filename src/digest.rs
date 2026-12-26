@@ -2996,7 +2996,14 @@ mod tests {
             })
         };
         let mut reads = 0;
+        // Bounded, so a writer that panics fails this test instead of
+        // hanging it forever (second independent review, look).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the writer did not finish; the reader would hang"
+            );
             // A read that fails is a failure of the guarantee, not a skip:
             // atomic rename means the path always resolves to old or new.
             let text = std::fs::read_to_string(&target)
