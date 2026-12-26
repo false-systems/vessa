@@ -352,7 +352,7 @@ fn run(cli: Cli) -> Result<i32> {
         .count();
     let incomplete = source_warnings > 0 || limited > 0;
     // Scrub imported fields before rendering them as text or JSON.
-    let found = scrub::report(&mut report);
+    let mut found = scrub::report(&mut report);
     // Imported names are untrusted terminal content, on stderr too.
     use render::escape as clean;
     for warning in &report.warnings {
@@ -368,12 +368,16 @@ fn run(cli: Cli) -> Result<i32> {
         }))?;
     } else {
         for s in &report.sessions {
+            // Each untrusted field is scrubbed as it is printed, after it
+            // was read; the JSON form above stays data-only (third
+            // independent review, blocking: escape alone left a vendor key
+            // embedded in a cwd printed raw).
             println!(
                 "{} {} · started {} · {}",
-                clean(&s.agent),
-                clean(&s.id),
-                clean(s.started_at.as_deref().unwrap_or("unknown")),
-                clean(&s.cwd)
+                clean(&found.text(&s.agent)),
+                clean(&found.text(&s.id)),
+                clean(&found.text(s.started_at.as_deref().unwrap_or("unknown"))),
+                clean(&found.text(&s.cwd))
             );
         }
     }
@@ -381,8 +385,8 @@ fn run(cli: Cli) -> Result<i32> {
         for limitation in &s.limitations {
             eprintln!(
                 "vessa: {} {}: {}",
-                clean(&s.agent),
-                clean(&s.id),
+                clean(&found.text(&s.agent)),
+                clean(&found.text(&s.id)),
                 clean(limitation)
             );
         }
@@ -655,15 +659,25 @@ impl<W: Write> Document<W> {
 /// One message in the plain form: where it was said, then its text,
 /// scrubbed of secrets into `found` unless `--raw` (None). The reply and
 /// question are not printed here, so not counted.
+/// `text` scrubbed when a redactor is threaded, as written under `--raw`
+/// (None) — the notice there says nothing is redacted.
+fn scrubbed_field(found: &mut Option<&mut scrub::Redactions>, text: &str) -> String {
+    match found.as_deref_mut() {
+        Some(found) => found.text(text),
+        None => text.to_owned(),
+    }
+}
+
 fn plain(
     out: &mut impl Write,
     m: &model::Message,
-    found: Option<&mut scrub::Redactions>,
+    mut found: Option<&mut scrub::Redactions>,
 ) -> Result<()> {
-    let text = match found {
-        Some(found) => std::borrow::Cow::Owned(found.text(&m.text)),
-        None => std::borrow::Cow::Borrowed(m.text.as_str()),
-    };
+    // Each untrusted field is scrubbed as it is printed, after it was read:
+    // the words, and the header's agent, session, time, cwd and source
+    // (third independent review, blocking: escape alone left a vendor key
+    // embedded in a cwd printed raw).
+    let text = scrubbed_field(&mut found, &m.text);
     let mut notes = String::new();
     if m.kind != "message" {
         notes.push_str(" · ");
@@ -677,11 +691,14 @@ fn plain(
     writeln!(
         out,
         "{} {} · {} · {} · {}:{}{notes}",
-        clean(&m.agent),
-        clean(&m.session),
-        clean(m.at.as_deref().unwrap_or("undated")),
-        clean(&m.cwd),
-        clean(&m.source),
+        clean(&scrubbed_field(&mut found, &m.agent)),
+        clean(&scrubbed_field(&mut found, &m.session)),
+        clean(&scrubbed_field(
+            &mut found,
+            m.at.as_deref().unwrap_or("undated")
+        )),
+        clean(&scrubbed_field(&mut found, &m.cwd)),
+        clean(&scrubbed_field(&mut found, &m.source)),
         m.line,
     )?;
     for line in text.lines() {

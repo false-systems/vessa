@@ -440,6 +440,17 @@ pub(crate) fn writable_id(s: &model::Session) -> bool {
     if parent.is_some_and(|parent| !crate::session_id::ordinary(parent)) {
         return false;
     }
+    // A referenced parent identity must itself be ordinary. A Codex fork's
+    // `forked_from_id` or a pi `parentSession` is exposed as `parent` in
+    // session headers and message JSON, while `subagent_of()` names only
+    // the root — so the parent field needs its own check (third independent
+    // review, blocking). The unavailable marker is a said gap, not an
+    // identity, and is never validated as one.
+    if s.parent.as_deref().is_some_and(|parent| {
+        parent != model::Session::PARENT_UNAVAILABLE && !crate::session_id::ordinary(parent)
+    }) {
+        return false;
+    }
     crate::session_id::parse(&s.agent, &s.id, parent)
         .is_some_and(|parsed| parsed.version == crate::session_id::VERSION)
 }
@@ -1916,6 +1927,20 @@ mod tests {
         assert!(!writable_id(&session("pi", r"notes\plan", None)));
         let key = ["gh", "p_", "Ab3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5"].concat();
         assert!(!writable_id(&session("claude", &key, None)));
+        // A referenced parent identity must itself be ordinary: a Codex
+        // fork's `forked_from_id` or a pi `parentSession` is exposed as
+        // `parent`, and `subagent_of()` names only the root (third
+        // independent review, blocking).
+        assert!(!writable_id(&session("codex", "fork-1", Some(&key))));
+        assert!(!writable_id(&session("pi", "pi-1", Some(&key))));
+        assert!(writable_id(&session("codex", "fork-1", Some("root-1"))));
+        assert!(writable_id(&session("pi", "pi-1", Some("root-1"))));
+        // The unavailable marker is a said gap, not an identity claim.
+        assert!(writable_id(&session(
+            "codex",
+            "codex-sub",
+            Some(crate::model::Session::PARENT_UNAVAILABLE)
+        )));
     }
 
     #[test]

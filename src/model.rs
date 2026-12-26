@@ -105,6 +105,11 @@ impl Session {
         }
     }
 
+    /// The marker a Codex subagent's `parent` carries when its source says
+    /// it is one but no parent id was found: a said gap, deliberately not
+    /// id-shaped, so it can never be mistaken for an identity.
+    pub const PARENT_UNAVAILABLE: &str = "parent identity unavailable (subagent source)";
+
     /// The session a subagent belongs to. Claude Code writes each subagent
     /// to its own transcript under the parent's session id; Vessa names it
     /// `parent/agentId`. A Codex subagent, or another thread a session

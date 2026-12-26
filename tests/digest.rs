@@ -3736,3 +3736,78 @@ fn a_new_collect_must_not_enter_while_the_lock_holder_is_still_inside() {
         seen.c_exit
     );
 }
+
+/// Third independent review, look: the recovery vectors released each
+/// holder normally, so none exercised recovery after abrupt process death,
+/// when `Lock::drop` cannot run. A holder killed with SIGKILL inside the
+/// critical section leaves the kernel to release the OS lock, and the next
+/// collect acquires it — the lock file may remain as a rendezvous, but
+/// ownership is the descriptor, never the path's existence.
+#[cfg(unix)]
+#[test]
+fn a_killed_holders_lock_is_recovered_by_the_os() {
+    use std::process::Stdio;
+    let root = temp("killed-holder");
+    let mut collects = Collects {
+        root: root.clone(),
+        children: Vec::new(),
+    };
+    let state = root.join("state");
+    let given = root.join("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    session_in(&given, "s", &given);
+    let marker = |kind: &str, who: &str| root.join(format!("{kind}-{who}"));
+    let helper = lock_stub_helper();
+    let stub = |who: &str| -> PathBuf {
+        let bin = root.join(format!("bin-{who}"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&helper, bin.join("git")).unwrap();
+        bin
+    };
+    let spawn = |who: &str, collects: &mut Collects| -> usize {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vessa"));
+        command
+            .args(["collect", "--input"])
+            .arg(&given)
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", stub(who))
+            .env("VESSA_LOCK_STUB_WHO", who)
+            .env("VESSA_LOCK_STUB_ROOT", &root)
+            .env_remove("HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        collects.children.push(command.spawn().unwrap());
+        collects.children.len() - 1
+    };
+
+    // A takes the lock and is killed inside the critical section: no drop,
+    // no explicit unlock, no release file — only the kernel's release on
+    // process death remains.
+    let a = spawn("a", &mut collects);
+    assert!(
+        wait_marker(&marker("entered", "a"), &mut collects.children[a]),
+        "A never entered the critical section"
+    );
+    collects.children[a].kill().unwrap();
+    let _ = wait_exit(&mut collects.children[a]);
+    assert!(
+        !marker("left", "a").exists(),
+        "the killed holder must not have left normally"
+    );
+
+    // B must acquire the lock the kernel released, inside the same stubbed
+    // critical section, and finish it.
+    let b = spawn("b", &mut collects);
+    assert!(
+        wait_marker(&marker("entered", "b"), &mut collects.children[b]),
+        "the successor never entered: the dead holder's lock was not recovered"
+    );
+    std::fs::write(marker("go", "b"), b"").unwrap();
+    let _ = wait_exit(&mut collects.children[b]);
+    assert!(
+        marker("left", "b").exists(),
+        "the successor never finished its critical section"
+    );
+}

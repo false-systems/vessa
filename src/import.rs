@@ -1100,7 +1100,7 @@ impl Scan {
             id = format!("{id}/{child}");
         }
         if agent == "codex" && opening.subagent_source && parent.is_none() {
-            parent = Some("parent identity unavailable (subagent source)".into());
+            parent = Some(Session::PARENT_UNAVAILABLE.into());
         }
         // A Codex subagent, or any thread another spawned, counts to the
         // session at its root, as a Claude subagent counts to its session.

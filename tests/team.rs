@@ -922,6 +922,58 @@ fn a_session_whose_id_cannot_be_shared_is_left_out_and_said() {
     assert_eq!(world.git(&alice, &["rev-list", "--count", &reference]), "1");
 }
 
+/// A Codex fork's `forked_from_id` is exposed as `parent` in session
+/// headers and message JSON, while `subagent_of()` names only the root — so
+/// `writable_id` must check the parent field itself (third independent
+/// review, blocking). A fork whose parent holds a secret-looking id is
+/// withheld from sharing and quarantined from `sessions`, exactly like a
+/// session whose own id is unsafe; the ordinary session beside it is
+/// shared as it is.
+#[test]
+fn a_codex_fork_with_an_unsafe_parent_is_withheld_and_quarantined() {
+    let world = World::new("fork-parent");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let key = ["gh", "p_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+    let folder = world.sessions(
+        "sessions",
+        &[
+            ("plain.jsonl", claude("plain", &alice, None, 100)),
+            (
+                "fork.jsonl",
+                format!(
+                    "{}\n{}\n",
+                    json!({"type":"session_meta","timestamp":"2026-10-01T10:00:00Z","payload":{
+                        "id":"fork-1","cwd":text(&alice),"model_provider":"openai","source":"cli",
+                        "originator":"codex","timestamp":"2026-10-01T10:00:00Z",
+                        "session_id":"root-safe","forked_from_id":key,
+                        "git":{"branch":"main","commit_hash":"0123456789abcdef",
+                               "repository_url":"git@git.example.net:team/widget.git"}}}),
+                    json!({"type":"turn_context","payload":{"model":"demo-codex","cwd":text(&alice)}}),
+                ),
+            ),
+        ],
+    );
+
+    // sessions: the fork's family is quarantined, no identity formatted.
+    let out = world.vessa(&alice, &["sessions", "--input", text(&folder)]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let said = stderr(&out);
+    assert!(said.contains("quarantined"), "{said}");
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), said);
+    assert!(!printed.contains("fork-1"), "{printed:?}");
+    assert!(!printed.contains(&key), "{printed:?}");
+    assert!(printed.contains("plain"), "{printed:?}");
+
+    // share: the fork is withheld, the ordinary session is shared as it is.
+    let out = world.share(&alice, &folder, &["--json", "--no-push"]);
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let v = record(&out);
+    assert_eq!(ids(&v), ["plain"].map(String::from).into());
+    let said = stderr(&out);
+    assert!(said.contains("unsafe session id"), "{said}");
+    assert!(!said.contains(&key), "{said}");
+}
+
 /// A Codex session that recorded `cwd`, made `calls` (response items), and
 /// counted `tokens` input tokens.
 fn codex_calls(id: &str, cwd: &Path, calls: &[Value], tokens: u64) -> String {

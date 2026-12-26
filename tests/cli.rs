@@ -2756,6 +2756,55 @@ fn messages_redact_secret_looking_tokens_by_default() {
 }
 
 #[test]
+fn text_paths_redact_secret_looking_fields_not_only_words() {
+    // Third independent review, blocking: escape alone left a vendor key
+    // embedded in a cwd printed raw by `sessions` and by the `messages`
+    // header. The text forms now scrub each untrusted field as it is
+    // printed; the JSON forms stay data-only per the documented owner
+    // decision (tracked by the data-only JSON safeguard follow-up).
+    let key = fake_github();
+    let cwd = format!("/work/{key}");
+    let row = |uuid: &str, minute: u32| {
+        serde_json::json!({"type":"user","uuid":uuid,"sessionId":"claude-demo","cwd":cwd,
+            "entrypoint":"cli","isSidechain":false,
+            "timestamp":format!("2026-09-30T09:{minute:02}:00Z"),
+            "message":{"role":"user","content":"hi"}})
+    };
+    let path = transcript("fields.jsonl", &[row("u1", 0), row("u2", 1)]);
+    let input = path.to_str().unwrap();
+
+    // sessions: the cwd is redacted in the text form and the redaction said.
+    let out = cli(&["sessions", "--input", input]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // The scrub judges a path as one token run, so the whole cwd is
+    // replaced — more redaction than a piece-wise cut, never less.
+    assert!(stdout.contains("[redacted]"), "{stdout}");
+    assert!(!stdout.contains(&key), "{stdout}");
+    assert!(!stderr.contains(&key), "{stderr}");
+    assert!(stderr.contains("redacted"), "{stderr}");
+
+    // messages: the header's cwd is redacted too.
+    let out = cli(&["messages", "--input", input]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stdout.contains("[redacted]"), "{stdout}");
+    assert!(!stdout.contains(&key), "{stdout}");
+    assert!(!stderr.contains(&key), "{stderr}");
+
+    // --raw still prints as written, and says so.
+    let out = cli(&["messages", "--raw", "--input", input]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stdout.contains(&cwd), "{stdout}");
+    assert!(stderr.contains("--raw"), "{stderr}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn raw_prints_secrets_as_written_and_says_so() {
     let (zai, github) = (fake_zai(), fake_github());
     let said = format!("Use {zai} and {github}.");

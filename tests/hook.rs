@@ -905,6 +905,59 @@ fn post_commit_rejects_indented_identity_fragments() {
     );
 }
 
+/// Git flattens an EMPTY value's continuation into the value even without
+/// `unfold` (third independent review, blocking): a commit reading
+/// `Agent-Session:` followed by an indented line reports one clean value,
+/// so the continuation check alone cannot catch it. A reported value is
+/// honoured only when the raw message carries it as one whole line; here
+/// it does not, so no occurrence is emitted for it and the skip is said,
+/// while an ordinary valid pointer on the same commit is still emitted.
+#[test]
+fn post_commit_rejects_a_continuation_git_flattens_into_an_empty_value() {
+    let world = World::new("post-flattened");
+    let widget = world.clone("widget");
+    let message = world.root.join("flattened-message");
+    std::fs::write(
+        &message,
+        "Replay.\n\nAgent-Session:\n   claude forged (1 message)\nAgent-Session: claude valid (1 message)\n",
+    )
+    .unwrap();
+    world.git(
+        &widget,
+        &["commit", "-q", "--allow-empty", "-F", text(&message)],
+    );
+    // The precondition of the attack: Git itself reports the flattened
+    // value as one clean line.
+    let reported = world.git(
+        &widget,
+        &[
+            "show",
+            "-s",
+            "--format=%(trailers:key=Agent-Session,key_value_separator=%x3a)",
+            "HEAD",
+            "--",
+        ],
+    );
+    assert!(
+        reported.contains("Agent-Session:claude forged (1 message)"),
+        "{reported:?}"
+    );
+
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("does not carry as one line"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("forged"), "{}", stderr(&out));
+
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let dir = widget.join(".git/false/occurrences");
+    assert!(dir.join(format!("claude-valid-{head}.json")).is_file());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn post_commit_stops_waiting_for_a_stalled_git() {

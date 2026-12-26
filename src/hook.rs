@@ -292,17 +292,32 @@ pub fn post_commit() -> Result<i32> {
     // Read the ID and trailers from the same commit, in one Git invocation.
     // Keep the key so even a trailer with an empty value is visible. Do not
     // ask Git to unfold continuations: two untrusted fragments must never be
-    // flattened into one valid-looking identity.
-    let format = format!("--format=%H%n%(trailers:key={KEY},key_value_separator=%x3a)");
+    // flattened into one valid-looking identity. The raw message rides along
+    // behind a NUL — a commit message cannot contain one — because Git
+    // flattens an empty value's continuation into the value even without
+    // `unfold`, and only the message itself shows whether a value was
+    // written as one line (third independent review, blocking).
+    let format = format!("--format=%H%n%B%x00%(trailers:key={KEY},key_value_separator=%x3a)");
     let message = git(&["show", "-s", &format, "HEAD", "--"])?;
-    let (head, raw) = message
+    let (head_and_message, raw) = message
+        .split_once('\0')
+        .context("git named no commit, message and trailer output")?;
+    let (head, written) = head_and_message
         .split_once('\n')
-        .context("git named no commit and trailer output")?;
+        .context("git named no commit and message")?;
     let values = trailer_values(raw);
     let mut sessions = values
         .iter()
         .filter_map(|value| {
             let session = session_of(value);
+            if session.is_some() && !written_as_one_line(written, value) {
+                // Well-formed, but Git flattened a continuation into it: the
+                // message does not carry it as one line.
+                eprintln!(
+                    "vessa: skipping a {KEY} trailer value the commit message does not carry as one line"
+                );
+                return None;
+            }
             if session.is_none() {
                 eprintln!("vessa: skipping invalid or malformed {KEY} trailer");
             }
@@ -637,8 +652,15 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
             .filter(|sha| sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
             .collect();
         let mut withheld = 0;
-        for value in trailers_of(&squashed)? {
-            if let Some(session) = session_of(&value) {
+        for (value, whole) in trailers_of(&squashed)? {
+            let session = session_of(&value);
+            if session.is_some() && !whole {
+                // Well-formed, but Git flattened a continuation into it: the
+                // commit message does not carry it as one line.
+                withheld += 1;
+                continue;
+            }
+            if let Some(session) = session {
                 named.insert(session);
                 if !values.contains(&value) {
                     values.push(value);
@@ -1040,16 +1062,49 @@ fn trailer_values(raw: &str) -> Vec<String> {
     values
 }
 
+/// Whether the raw commit message carries `value` as one whole `Agent-Session`
+/// trailer line. Git's %(trailers) formatter flattens an empty value's
+/// continuation into the value even without `unfold` — a commit reading
+/// `Agent-Session:` followed by an indented line reports one clean value —
+/// so a reported value is honoured only when the message itself wrote it as
+/// a single line (third independent review, blocking). Git trims the
+/// value's surrounding whitespace, so the raw line's remainder is trimmed
+/// the same way before the comparison.
+fn written_as_one_line(message: &str, value: &str) -> bool {
+    message.lines().any(|line| {
+        line.find(':').is_some_and(|colon| {
+            line[..colon].trim().eq_ignore_ascii_case(KEY) && line[colon + 1..].trim() == value
+        })
+    })
+}
+
 /// The values of the `Agent-Session` trailers of `commits`, as git reads
-/// them, without unfolding their continuations.
-fn trailers_of(commits: &[&str]) -> Result<Vec<String>> {
+/// them, each with whether its commit's raw message carries it as one whole
+/// line — the formatter's word alone cannot vouch for a value (see
+/// [`written_as_one_line`]).
+fn trailers_of(commits: &[&str]) -> Result<Vec<(String, bool)>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    let format = format!("--format=%(trailers:key={KEY},key_value_separator=%x3a)");
+    // One NUL-delimited triple per commit — id, raw message, trailer output —
+    // with Git's newline between commits riding on the next id. A commit
+    // message cannot contain a NUL, so the triples parse unambiguously.
+    let format = format!("--format=%H%x00%B%x00%(trailers:key={KEY},key_value_separator=%x3a)%x00");
     let mut args = vec!["show", "-s", &format, "--end-of-options"];
     args.extend(commits);
-    Ok(trailer_values(&raw_git(&args)?))
+    let said = raw_git(&args)?;
+    let chunks: Vec<&str> = said.split('\0').collect();
+    let mut values = Vec::new();
+    let mut at = 0;
+    while at + 2 < chunks.len() {
+        let written = chunks[at + 1];
+        for value in trailer_values(chunks[at + 2]) {
+            let whole = written_as_one_line(written, &value);
+            values.push((value, whole));
+        }
+        at += 3;
+    }
+    Ok(values)
 }
 
 /// A commit, as `vessa messages --commit` reads it.
@@ -1069,11 +1124,13 @@ pub struct Commit {
 
 /// The commit `rev` names, with its pointers.
 pub fn commit(rev: &str) -> Result<Commit> {
-    let format = format!("--format=%H%n%ct%n%P%n%(trailers:key={KEY},key_value_separator=%x3a)");
+    let format =
+        format!("--format=%H%n%ct%n%P%n%B%x00%(trailers:key={KEY},key_value_separator=%x3a)");
     let commit = format!("{rev}^{{commit}}");
     let said = raw_git(&["show", "-s", &format, "--end-of-options", &commit])?;
-    // Keep the fourth part whole: it is raw trailer output, not a sequence
-    // of lines to trim or unfold into identities.
+    // Keep the parts after the parents whole: the raw message behind a NUL,
+    // then the raw trailer output, neither trimmed nor unfolded into
+    // identities.
     let mut lines = said.splitn(4, '\n');
     let id = lines.next().context("git named no commit")?.to_owned();
     let until = lines
@@ -1092,10 +1149,23 @@ pub fn commit(rev: &str) -> Result<Commit> {
         Some(at) => at,
         None => until - chrono::TimeDelta::seconds(RECENT),
     };
-    let trailers = trailer_values(lines.next().unwrap_or_default())
+    let (written, raw) = lines
+        .next()
+        .unwrap_or_default()
+        .split_once('\0')
+        .context("git gave no message and trailer output")?;
+    let trailers = trailer_values(raw)
         .into_iter()
         .map(|value| {
             let session = session_of(&value);
+            // A well-formed value Git flattened from a continuation names no
+            // session: the message does not carry it as one line (see
+            // [`written_as_one_line`]).
+            let session = if session.is_some() && !written_as_one_line(written, &value) {
+                None
+            } else {
+                session
+            };
             let shown = if session.is_some() {
                 value
             } else {
