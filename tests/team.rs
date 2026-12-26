@@ -1563,6 +1563,71 @@ fn legacy_unsafe_share_families_are_quarantined_without_rewriting_history() {
     assert_eq!(world.record_at(&alice, &reference), stored);
 }
 
+/// First independent review, look: the tombstone check tested only
+/// top-level keys, so a child tombstoned with its quarantined family could
+/// reappear nested under a different, older parent. The tombstone set holds
+/// every key a quarantined family occupies, subagents included.
+#[test]
+fn a_tombstoned_child_does_not_reappear_nested_under_an_older_parent() {
+    let world = World::new("v1-tombstoned-child");
+    let alice = world.clone("alice", "Ada Lovelace", "ada@example.org");
+    let folder = world.root.join("sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("safe.jsonl"), claude("safe", &alice, None, 100)).unwrap();
+    let out = world.share(&alice, &folder, &["--no-push"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reference = world.usage_ref(&alice);
+    let base = world.git(&alice, &["rev-parse", &reference]);
+    let shared: Value = serde_json::from_str(&world.record_at(&alice, &base)).unwrap();
+
+    // Commit `record` as a child of `parent`, returning the new commit id.
+    let commit_record = |record: &Value, parent: &str, name: &str| -> String {
+        let mut bytes = serde_json::to_vec_pretty(record).unwrap();
+        bytes.push(b'\n');
+        let file = world.root.join(format!("record-{name}.json"));
+        std::fs::write(&file, bytes).unwrap();
+        let blob = world.git(&alice, &["hash-object", "-w", text(&file)]);
+        let tree = world.git_in(
+            &alice,
+            &["mktree"],
+            &format!("100644 blob {blob}\ttraces.json\n"),
+        );
+        world.git(&alice, &["commit-tree", &tree, "-p", parent, "-m", name])
+    };
+
+    // The older record: the same safe family, now with the child nested.
+    let mut older = shared.clone();
+    older["sessions"][0]["subagents"] = serde_json::json!([{"id": "child-0001", "ended_at": null}]);
+    let older_commit = commit_record(&older, &base, "older safe family with child");
+
+    // The newer record: the family's own id is unsafe, so the whole family
+    // is quarantined and every key it occupies — the child's included — is
+    // tombstoned.
+    let mut newer = older.clone();
+    newer["sessions"][0]["id"] = serde_json::json!("unsafe\u{202e}identity");
+    let newer_commit = commit_record(&newer, &older_commit, "newer unsafe family");
+    world.git(&alice, &["update-ref", &reference, &newer_commit, &base]);
+
+    let out = world.vessa(&alice, &["team", "--json", "--no-fetch"]);
+    let report = record(&out);
+    // The unsafe family is left out with its warning…
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("unsafe session id"))),
+        "{report}"
+    );
+    // …and the tombstoned child does not reappear nested under the older,
+    // safe parent. Before the fix the insertion check tested only
+    // top-level keys and the child came back under it.
+    let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(!printed.contains("child-0001"), "{printed:?}");
+}
+
 /// A legacy share's agent name is output metadata, not a new identity to
 /// validate by rewriting it. A secret-looking name remains in the immutable
 /// record but is visibly redacted in every team projection, including group

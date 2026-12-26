@@ -1024,12 +1024,16 @@ fn trailer_values(raw: &str) -> Vec<String> {
                 continue;
             }
         }
-        let value = line
-            .strip_prefix(KEY)
-            .and_then(|line| line.strip_prefix(':'))
+        // Git matches trailer keys case-insensitively, so the prefix removal
+        // must too: a lowercase `agent-session:` trailer is the same trailer
+        // and must not lose its occurrences (first independent review,
+        // blocking).
+        let value = match line.find(':') {
+            Some(colon) if line[..colon].eq_ignore_ascii_case(KEY) => &line[colon + 1..],
             // Unexpected or orphan-continuation output is retained as an
             // invalid value, never trimmed into an identity or silenced.
-            .unwrap_or(line);
+            _ => line,
+        };
         values.push(value.to_owned());
         current = Some(values.len() - 1);
     }
@@ -1108,4 +1112,27 @@ pub fn commit(rev: &str) -> Result<Commit> {
         until,
         trailers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// First independent review, blocking: Git matches trailer keys
+    /// case-insensitively, so the prefix removal must too — a lowercase
+    /// `agent-session:` trailer yields its value, not the whole line.
+    #[test]
+    fn trailer_keys_are_matched_case_insensitively() {
+        let raw = "Agent-Session: claude upper\nagent-session: claude lower\nAGENT-SESSION: claude caps\n";
+        let values = trailer_values(raw);
+        assert_eq!(
+            values,
+            vec![" claude upper", " claude lower", " claude caps"],
+            "{values:?}"
+        );
+        // A line whose key is not the trailer key is retained whole, as
+        // before: unexpected output is never trimmed into an identity.
+        let raw = "Signed-off-by: someone\n";
+        assert_eq!(trailer_values(raw), vec!["Signed-off-by: someone"]);
+    }
 }

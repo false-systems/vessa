@@ -182,6 +182,9 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
             }
         }
     }
+    for family in latest.values_mut() {
+        drop_tombstoned_subagents(family, &quarantined_before);
+    }
     if legacy_withheld > 0 {
         // Report a gap, but do not add a new warning record forever for the
         // same immutable history.  `team` independently reports the old
@@ -545,6 +548,19 @@ fn quarantined_keys(families: &[Shared]) -> HashSet<(String, String)> {
             )
         })
         .collect()
+}
+
+/// Drop a family's tombstoned subagents. The tombstone set holds every key
+/// a quarantined family occupies, including its subagents, but the
+/// insertion check tests only top-level keys, so a quarantined child could
+/// otherwise reappear nested under a different, older parent (first
+/// independent review, look). Called after the whole history walk, so
+/// tombstones that arrived after the family was inserted are caught too.
+fn drop_tombstoned_subagents(family: &mut Shared, quarantined: &HashSet<(String, String)>) {
+    let agent = family.agent.clone();
+    family
+        .subagents
+        .retain(|sub| !quarantined.contains(&(agent.clone(), sub.id.clone())));
 }
 
 /// The path-like rule shared by provider/model names and session ids; a
@@ -1404,6 +1420,9 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
                 )),
                 None => {}
             }
+        }
+        for (_, family) in latest.values_mut() {
+            drop_tombstoned_subagents(family, &quarantined_before);
         }
         let Some((person, shared_at, source_warnings)) = newest else {
             continue;

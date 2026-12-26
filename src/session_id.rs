@@ -97,9 +97,13 @@ pub(crate) fn agent_name(agent: &str) -> bool {
     component(agent) && !path_like(agent)
 }
 
-/// Whether an ordinary native id is safe to write unchanged.
+/// Whether an ordinary native id is safe to write unchanged. Besides the
+/// component syntax, the id must survive scrubbing unchanged: the
+/// projections keep ids raw for identity, so quarantine refuses any id a
+/// scrub would change (first independent review, blocking: the compound
+/// `safe/ghp_…` passed component syntax while a scrub redacts its child).
 pub(crate) fn ordinary(id: &str) -> bool {
-    component(id) && !path_like(id)
+    component(id) && !path_like(id) && !crate::scrub::would_change(id)
 }
 
 /// One ASCII component.  Restricting the grammar to this alphabet rejects
@@ -222,5 +226,27 @@ mod tests {
         }
         assert!(parse("claude", "safe\u{202e}/agent", Some("safe")).is_none());
         assert!(parse("claude", "safe/agent\nforged", Some("safe")).is_none());
+    }
+
+    /// First independent review, blocking: the grammar checked component
+    /// syntax without checking each component for secrets, so the compound
+    /// `safe/ghp_…` was accepted while a scrub redacts its child — breaking
+    /// the invariant that quarantine refuses any id a scrub would change.
+    #[test]
+    fn a_component_a_scrub_would_change_is_refused() {
+        // Assembled at run time so no key-shaped literal sits in the source.
+        let key = ["ghp_", "0123456789", "abcdefghijklmnopqrstuvwxyz"].concat();
+        // The compound whose child looks like a key is not a native id.
+        let compound = format!("safe/{key}");
+        assert!(parse("claude", &compound, Some("safe")).is_none());
+        assert!(parse_shared("claude", &compound).is_none());
+        // An ordinary id that looks like a key is refused too.
+        assert!(parse("claude", &key, None).is_none());
+        assert!(parse_shared("claude", &key).is_none());
+        // Ordinary ids and safe compounds keep working.
+        let session = "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e";
+        let agent = "9f86d081884c7d659a2feaa0c55ad015";
+        assert!(parse("claude", &format!("{session}/{agent}"), Some(session)).is_some());
+        assert!(parse("claude", "a1b2c3d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d", None).is_some());
     }
 }

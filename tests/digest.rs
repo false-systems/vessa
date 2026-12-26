@@ -3445,7 +3445,6 @@ fn wait_outcome(marker: &std::path::Path, child: &mut std::process::Child) -> (b
 /// releases and reaps every child on any exit path.
 #[cfg(unix)]
 fn collect_lock_takeover(name: &str) -> Takeover {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -3463,45 +3462,34 @@ fn collect_lock_takeover(name: &str) -> Takeover {
     let lock = state.join("vessa/collect.lock");
     let marker = |kind: &str, who: &str| root.join(format!("{kind}-{who}"));
 
-    // A git stub per collect, on a PATH of its own: it marks its entry into
-    // the critical section, waits for its release file (bounded, and only
-    // while this test harness lives), marks its leave, and answers that the
+    // A git stub per collect, on a PATH of its own: a symlink to the Rust
+    // helper `examples/lock_stub.rs` (AGENTS.md rules this repository Rust
+    // only; the previous generated shell script carried the wait's polling,
+    // arithmetic and process-liveness logic — first independent review,
+    // blocking). The helper marks its entry into the critical section, waits
+    // bounded for its release file, marks its leave, and answers that the
     // folder is in no repository. Absolute paths only: the stub's folder is
-    // the whole PATH.
-    //
-    // The wait loop's liveness check is `kill -0 <pid>` with the harness's
-    // numeric PID embedded as a literal, not `$PPID`: `$PPID` is a bash/ksh
-    // extension that POSIX sh such as dash may leave unset, and an unset
-    // `$PPID` would make the loop never run, collapsing the scenario into a
-    // vacuous pass or a wrong-precondition failure. `kill -0 <pid>` is
-    // POSIX. The harness's PID rather than the collect's: the [`Collects`]
-    // guard already writes every release file before reaping a collect, so
-    // collect death is covered by the release files; the death nothing else
-    // covers is the harness's own, and then no stub may keep waiting. If
-    // the PID were ever recycled within the wait window, the iteration
-    // bound still ends the wait.
-    let harness = std::process::id();
-    // The test runner selects the stub's actual interpreter, rather than
-    // merely setting an environment variable while a fixed `#!/bin/sh`
-    // shebang continues to choose the shell. The default is POSIX sh.
-    let shell = std::env::var("VESSA_TEST_LOCK_SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    assert!(
-        shell.starts_with('/') && !shell.contains(['\n', '\r']),
-        "invalid test shell {shell:?}"
-    );
+    // the whole PATH. The iteration bound, not a liveness probe, is the
+    // safety net against a dead harness: the [`Collects`] guard writes every
+    // release file on any normal or panic exit, and a harness killed
+    // outright leaves each stub waiting at most the bound before it exits on
+    // its own.
     let stub = |who: &str| -> PathBuf {
         let bin = root.join(format!("bin-{who}"));
         std::fs::create_dir_all(&bin).unwrap();
-        let script = format!(
-            "#!{shell}\necho x > '{}'\nn=0\nwhile [ ! -f '{}' ] && [ $n -lt 6000 ] && kill -0 {} 2>/dev/null; do /bin/sleep 0.02; n=$((n+1)); done\necho x > '{}'\necho 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128\n",
-            marker("entered", who).display(),
-            marker("go", who).display(),
-            harness,
-            marker("left", who).display()
+        // The helper is built as an example beside this test binary:
+        // <target>/debug/examples/lock_stub, whatever the target dir is.
+        let exe = std::env::current_exe().unwrap();
+        let helper = exe
+            .parent()
+            .and_then(|deps| deps.parent())
+            .map(|target| target.join("examples").join("lock_stub"))
+            .unwrap();
+        assert!(
+            helper.exists(),
+            "run the full `cargo test` (a filtered run builds no examples): {helper:?}"
         );
-        let git = bin.join("git");
-        std::fs::write(&git, script).unwrap();
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&helper, bin.join("git")).unwrap();
         bin
     };
     // `vessa collect` as a person's shell runs it, with only the stub on
@@ -3513,6 +3501,8 @@ fn collect_lock_takeover(name: &str) -> Takeover {
             .arg(&given)
             .env("XDG_STATE_HOME", &state)
             .env("PATH", stub(who))
+            .env("VESSA_LOCK_STUB_WHO", who)
+            .env("VESSA_LOCK_STUB_ROOT", &root)
             .env_remove("HOME")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
