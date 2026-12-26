@@ -289,36 +289,23 @@ pub fn post_commit() -> Result<i32> {
         }
         Ok(String::from_utf8(out.stdout)?)
     };
-    // Read the ID and trailers from the same commit, in one Git invocation.
-    // Keep the key so even a trailer with an empty value is visible. Do not
-    // ask Git to unfold continuations: two untrusted fragments must never be
-    // flattened into one valid-looking identity. The raw message rides along
-    // behind a NUL — a commit message cannot contain one — because Git
-    // flattens an empty value's continuation into the value even without
-    // `unfold`, and only the message itself shows whether a value was
-    // written as one trailer line (third and fourth independent reviews,
-    // blocking).
-    let format = format!("--format=%H%n%B%x00%(trailers:key={KEY},key_value_separator=%x3a)");
-    let message = git(&["show", "-s", &format, "HEAD", "--"])?;
-    let (head_and_message, raw) = message
-        .split_once('\0')
-        .context("git named no commit, message and trailer output")?;
-    let (head, written) = head_and_message
+    // Read the ID and the raw message from the same commit, in one Git
+    // invocation, and parse the trailers from the message itself. Git's
+    // %(trailers) formatter flattens an empty value's continuation into
+    // the value even without `unfold`, and matching its reported values
+    // back against message lines let one trailer's opening line validate
+    // another's flattened value (third, fourth and fifth independent
+    // reviews, blocking). One representation, read positionally, has no
+    // such seam; a multi-line or malformed value is skipped and said.
+    let message = git(&["show", "-s", "--format=%H%n%B", "HEAD", "--"])?;
+    let (head, written) = message
         .split_once('\n')
         .context("git named no commit and message")?;
-    let values = trailer_values(raw);
+    let values = agent_session_trailers(written);
     let mut sessions = values
         .iter()
-        .filter_map(|value| {
-            let session = session_of(value);
-            if session.is_some() && !written_as_one_line(written, value) {
-                // Well-formed, but Git flattened a continuation into it: the
-                // message does not carry it as one trailer line.
-                eprintln!(
-                    "vessa: skipping a {KEY} trailer value the commit message does not carry as one line"
-                );
-                return None;
-            }
+        .filter_map(|(value, whole)| {
+            let session = if *whole { session_of(value) } else { None };
             if session.is_none() {
                 eprintln!("vessa: skipping invalid or malformed {KEY} trailer");
             }
@@ -654,13 +641,7 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
             .collect();
         let mut withheld = 0;
         for (value, whole) in trailers_of(&squashed)? {
-            let session = session_of(&value);
-            if session.is_some() && !whole {
-                // Well-formed, but Git flattened a continuation into it: the
-                // commit message does not carry it as one line.
-                withheld += 1;
-                continue;
-            }
+            let session = if whole { session_of(&value) } else { None };
             if let Some(session) = session {
                 named.insert(session);
                 if !values.contains(&value) {
@@ -1026,92 +1007,84 @@ fn raw_git(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-/// Raw values from Git's key-filtered trailer output. A continuation stays
-/// attached to its value with its original newline and indentation, so
-/// [`session_of`] rejects the whole value rather than accepting a flattened
-/// fragment. Blank lines separate Git's commit output and end a continuation.
-/// Splitting only on `\n` preserves a raw `\r` for validation to reject.
-fn trailer_values(raw: &str) -> Vec<String> {
-    let mut values: Vec<String> = Vec::new();
-    let mut current: Option<usize> = None;
-    for line in raw.split_terminator('\n') {
-        if line.is_empty() {
-            current = None;
-            continue;
-        }
-        if line.starts_with([' ', '\t']) {
-            if let Some(index) = current {
-                let value = &mut values[index];
-                value.push('\n');
-                value.push_str(line);
-                continue;
-            }
-        }
-        // Git matches trailer keys case-insensitively, so the prefix removal
-        // must too: a lowercase `agent-session:` trailer is the same trailer
-        // and must not lose its occurrences (first independent review,
-        // blocking).
-        let value = match line.find(':') {
-            Some(colon) if line[..colon].eq_ignore_ascii_case(KEY) => &line[colon + 1..],
-            // Unexpected or orphan-continuation output is retained as an
-            // invalid value, never trimmed into an identity or silenced.
-            _ => line,
-        };
-        values.push(value.to_owned());
-        current = Some(values.len() - 1);
-    }
-    values
-}
-
-/// Whether the raw commit message carries `value` as one whole
-/// `Agent-Session` trailer line of its trailer block — the lines after the
-/// last blank line, where Git itself reads trailers. Git's %(trailers)
-/// formatter flattens an empty value's continuation into the value even
-/// without `unfold`, so a reported value is honoured only when the message
-/// itself wrote it as a single trailer line at the column: an indented
-/// example quoting the value, in the body or in the block, is a
-/// continuation and never matches (third and fourth independent reviews,
-/// blocking). Git trims the value's surrounding whitespace, so the raw
-/// line's remainder is trimmed the same way before the comparison.
-fn written_as_one_line(message: &str, value: &str) -> bool {
+/// The `Agent-Session` trailers of a raw commit message, parsed from the
+/// message itself rather than from Git's %(trailers) formatter. Git
+/// flattens an empty value's continuation into the value even without
+/// `unfold`, and matching its reported values back against message lines
+/// let one trailer's opening line validate another's flattened value
+/// (third, fourth and fifth independent reviews, blocking). One
+/// representation, read positionally, has no such seam: the trailer block
+/// — the lines after the last blank line, trailing blank lines ignored —
+/// and within it only column-0 `Agent-Session:` lines open a trailer. An
+/// indented line continuing one marks it multi-line, and a multi-line
+/// value is never an identity. Each value is trimmed of its surrounding
+/// whitespace, as Git's formatter trims it; the bool says whether the
+/// value was written as one line.
+fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = message.lines().collect();
-    let start = lines
+    // Trailing blank lines are not part of the block Git reads.
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let start = lines[..end]
         .iter()
         .rposition(|line| line.trim().is_empty())
         .map_or(0, |i| i + 1);
-    lines[start..].iter().any(|line| {
-        !line.starts_with([' ', '\t'])
-            && line.find(':').is_some_and(|colon| {
-                line[..colon].eq_ignore_ascii_case(KEY) && line[colon + 1..].trim() == value
-            })
-    })
+    let mut trailers: Vec<(String, bool)> = Vec::new();
+    let mut open: Option<usize> = None;
+    for line in &lines[start..end] {
+        if line.starts_with([' ', '\t']) {
+            // A continuation of the open trailer, if it is ours: the value
+            // is multi-line and never an identity.
+            if let Some(i) = open {
+                let (value, whole) = &mut trailers[i];
+                if *whole {
+                    *whole = false;
+                    value.push('\n');
+                    value.push_str(line);
+                }
+            }
+            continue;
+        }
+        // Any other column-0 line closes the open trailer: an indented
+        // line after it continues that line, not ours.
+        open = None;
+        // Git matches trailer keys case-insensitively, so the parser must
+        // too: a lowercase `agent-session:` trailer is the same trailer
+        // (first independent review, blocking).
+        if let Some(colon) = line.find(':') {
+            if line[..colon].eq_ignore_ascii_case(KEY) {
+                // Git's formatter trims the value's surrounding whitespace;
+                // the parser normalizes the same way, so constructed
+                // messages and parsed values agree.
+                trailers.push((line[colon + 1..].trim().to_owned(), true));
+                open = Some(trailers.len() - 1);
+            }
+        }
+    }
+    trailers
 }
 
-/// The values of the `Agent-Session` trailers of `commits`, as git reads
-/// them, each with whether its commit's raw message carries it as one whole
-/// trailer line — the formatter's word alone cannot vouch for a value (see
-/// [`written_as_one_line`]).
+/// The `Agent-Session` trailers of `commits`, each with whether its value
+/// was written as one line — parsed from each raw message itself (see
+/// [`agent_session_trailers`]).
 fn trailers_of(commits: &[&str]) -> Result<Vec<(String, bool)>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    // One NUL-delimited triple per commit — id, raw message, trailer output —
-    // with Git's newline between commits riding on the next id. A commit
-    // message cannot contain a NUL, so the triples parse unambiguously.
-    let format = format!("--format=%H%x00%B%x00%(trailers:key={KEY},key_value_separator=%x3a)%x00");
-    let mut args = vec!["show", "-s", &format, "--end-of-options"];
+    // One NUL-delimited pair per commit — id, raw message — with Git's
+    // newline between commits riding on the next id. A commit message
+    // cannot contain a NUL, so the pairs parse unambiguously, and each
+    // message's trailers are parsed from the message itself (see
+    // [`agent_session_trailers`]).
+    let mut args = vec!["show", "-s", "--format=%H%x00%B%x00", "--end-of-options"];
     args.extend(commits);
     let said = raw_git(&args)?;
     let chunks: Vec<&str> = said.split('\0').collect();
     let mut values = Vec::new();
-    let mut at = 0;
-    while at + 2 < chunks.len() {
-        let written = chunks[at + 1];
-        for value in trailer_values(chunks[at + 2]) {
-            let whole = written_as_one_line(written, &value);
-            values.push((value, whole));
-        }
-        at += 3;
+    for message in chunks.iter().skip(1).step_by(2) {
+        values.extend(agent_session_trailers(message));
     }
     Ok(values)
 }
@@ -1133,13 +1106,16 @@ pub struct Commit {
 
 /// The commit `rev` names, with its pointers.
 pub fn commit(rev: &str) -> Result<Commit> {
-    let format =
-        format!("--format=%H%n%ct%n%P%n%B%x00%(trailers:key={KEY},key_value_separator=%x3a)");
     let commit = format!("{rev}^{{commit}}");
-    let said = raw_git(&["show", "-s", &format, "--end-of-options", &commit])?;
-    // Keep the parts after the parents whole: the raw message behind a NUL,
-    // then the raw trailer output, neither trimmed nor unfolded into
-    // identities.
+    let said = raw_git(&[
+        "show",
+        "-s",
+        "--format=%H%n%ct%n%P%n%B",
+        "--end-of-options",
+        &commit,
+    ])?;
+    // The message is the fourth part, whole: it may contain any newlines,
+    // and its trailers are parsed from it (see [`agent_session_trailers`]).
     let mut lines = said.splitn(4, '\n');
     let id = lines.next().context("git named no commit")?.to_owned();
     let until = lines
@@ -1158,23 +1134,12 @@ pub fn commit(rev: &str) -> Result<Commit> {
         Some(at) => at,
         None => until - chrono::TimeDelta::seconds(RECENT),
     };
-    let (written, raw) = lines
-        .next()
-        .unwrap_or_default()
-        .split_once('\0')
-        .context("git gave no message and trailer output")?;
-    let trailers = trailer_values(raw)
+    let written = lines.next().unwrap_or_default();
+    let trailers = agent_session_trailers(written)
         .into_iter()
-        .map(|value| {
-            let session = session_of(&value);
-            // A well-formed value Git flattened from a continuation names no
-            // session: the message does not carry it as one trailer line
-            // (see [`written_as_one_line`]).
-            let session = if session.is_some() && !written_as_one_line(written, &value) {
-                None
-            } else {
-                session
-            };
+        .map(|(value, whole)| {
+            // A multi-line value names no session, whatever its shape.
+            let session = if whole { session_of(&value) } else { None };
             let shown = if session.is_some() {
                 value
             } else {
@@ -1197,21 +1162,55 @@ pub fn commit(rev: &str) -> Result<Commit> {
 mod tests {
     use super::*;
 
-    /// First independent review, blocking: Git matches trailer keys
-    /// case-insensitively, so the prefix removal must too — a lowercase
-    /// `agent-session:` trailer yields its value, not the whole line.
+    /// First independent review, blocking: trailer keys match
+    /// case-insensitively, so the parser must too — a lowercase
+    /// `agent-session:` trailer yields its value.
     #[test]
     fn trailer_keys_are_matched_case_insensitively() {
-        let raw = "Agent-Session: claude upper\nagent-session: claude lower\nAGENT-SESSION: claude caps\n";
-        let values = trailer_values(raw);
+        let message =
+            "Agent-Session: claude upper\nagent-session: claude lower\nAGENT-SESSION: claude caps\n";
+        let values = agent_session_trailers(message);
         assert_eq!(
             values,
-            vec![" claude upper", " claude lower", " claude caps"],
+            vec![
+                ("claude upper".to_owned(), true),
+                ("claude lower".to_owned(), true),
+                ("claude caps".to_owned(), true)
+            ],
             "{values:?}"
         );
-        // A line whose key is not the trailer key is retained whole, as
-        // before: unexpected output is never trimmed into an identity.
-        let raw = "Signed-off-by: someone\n";
-        assert_eq!(trailer_values(raw), vec!["Signed-off-by: someone"]);
+        // A line whose key is not the trailer key opens no trailer.
+        assert!(agent_session_trailers("Signed-off-by: someone\n").is_empty());
+    }
+
+    /// The parser reads one representation positionally, so the flattening
+    /// attacks Git's formatter enables have no seam to exploit (third,
+    /// fourth and fifth independent reviews, blocking).
+    #[test]
+    fn trailers_are_parsed_from_the_message_positionally() {
+        // A continuation marks its trailer multi-line, never an identity.
+        let values = agent_session_trailers("Agent-Session: claude\n   forged\n");
+        assert_eq!(values, vec![("claude\n   forged".to_owned(), false)]);
+        // An empty value's continuation — the shape Git flattens — stays
+        // visibly multi-line instead of becoming one clean value.
+        let values = agent_session_trailers("Agent-Session:\n   claude forged\n");
+        assert_eq!(values, vec![("\n   claude forged".to_owned(), false)]);
+        // One trailer's opening line never validates another's value.
+        let values = agent_session_trailers(
+            "Agent-Session: claude forged\n   extra\nAgent-Session:\n   claude forged\n",
+        );
+        assert!(values.iter().all(|(_, whole)| !whole), "{values:?}");
+        assert!(
+            values.iter().all(|(value, _)| session_of(value).is_none()),
+            "{values:?}"
+        );
+        // Trailing blank lines do not hide a legitimate trailer block.
+        let values = agent_session_trailers("Subject\n\nAgent-Session: claude x\n\n\n");
+        assert_eq!(values, vec![("claude x".to_owned(), true)]);
+        // A quoted example above the block is not a trailer.
+        let values = agent_session_trailers(
+            "Subject\n\nSee:\n   Agent-Session: claude quoted\n\nAgent-Session: claude real\n",
+        );
+        assert_eq!(values, vec![("claude real".to_owned(), true)]);
     }
 }

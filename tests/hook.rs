@@ -949,7 +949,7 @@ fn post_commit_rejects_a_continuation_git_flattens_into_an_empty_value() {
     let out = world.vessa(&widget, &["hook", "post-commit"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("does not carry as one line"),
+        stderr(&out).contains("invalid or malformed Agent-Session"),
         "{}",
         stderr(&out)
     );
