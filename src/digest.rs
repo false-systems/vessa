@@ -31,10 +31,11 @@
 //! read, 4 something could not (it says what), or nothing was collected.
 
 use std::io::IsTerminal as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::line;
@@ -613,6 +614,9 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         .as_ref()
         .is_some_and(|unfinished| !matches!(unfinished, Unfinished::Running));
     let Some(collected) = collected else {
+        // Written through an explicit writer, as every render is: a failure
+        // is said, never a panic (D-16).
+        let mut out = std::io::stdout().lock();
         if json {
             let record = serde_json::json!({
                 "schema": "vessa-digest.v2",
@@ -620,12 +624,18 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
                 "collect_pending": pending,
                 "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
             });
-            println!("{}", serde_json::to_string_pretty(&record)?);
+            write_json_digest(&mut out, &record)
+                .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
         } else {
-            println!("vessa digest: nothing was collected yet; run vessa collect");
+            let mut line =
+                "vessa digest: nothing was collected yet; run vessa collect\n".to_owned();
             if let Some(unfinished) = &unfinished {
-                println!("{}", clean(&unfinished.said()));
+                line.push_str(&clean(&unfinished.said()));
+                line.push('\n');
             }
+            out.write_all(line.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
         }
         return Ok(4);
     };
@@ -798,26 +808,38 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         // This record is data for declared machine consumers, including
         // Toimija. JSON encoding preserves the exact evidence strings; raw
         // JSON is not terminal-safe text and is not recursively rewritten.
-        println!("{}", serde_json::to_string_pretty(&record)?);
+        // Written through an explicit writer: a failed render is said,
+        // never a panic (D-16).
+        let mut out = std::io::stdout().lock();
+        write_json_digest(&mut out, &record)
+            .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
         return Ok(if gaps.is_empty() { 0 } else { 4 });
     }
-    println!("what happened since {} UTC", from.format("%Y-%m-%d %H:%M"));
-    print!("{text}");
     // The cursor moves only when a person at a terminal catches up, not for
-    // a question asked with --since, and not in an agent's shell.
-    if since.is_none()
+    // a question asked with --since, and not in an agent's shell — and only
+    // after the digest actually reached the terminal: a render failure is
+    // said and leaves the cursor where it was (WP-07B, LOCK-004).
+    let cursor = (since.is_none()
         && std::io::stdout().is_terminal()
-        && line::person_watching(|name: &str| std::env::var_os(name))
-    {
-        write(
-            &dir.join("digest.json"),
-            &serde_json::to_vec(&Cursor {
-                schema: CURSOR_SCHEMA.to_owned(),
-                at: now.to_rfc3339(),
-                shown_at: now.to_rfc3339(),
-            })?,
-        )?;
-    }
+        && line::person_watching(|name: &str| std::env::var_os(name)))
+    .then(|| {
+        serde_json::to_vec(&Cursor {
+            schema: CURSOR_SCHEMA.to_owned(),
+            at: now.to_rfc3339(),
+            shown_at: now.to_rfc3339(),
+        })
+    })
+    .transpose()?;
+    let cursor_path = dir.join("digest.json");
+    let mut out = std::io::stdout().lock();
+    emit_text_digest(
+        &mut out,
+        &format!("what happened since {} UTC", from.format("%Y-%m-%d %H:%M")),
+        &text,
+        cursor
+            .as_deref()
+            .map(|bytes| (cursor_path.as_path(), bytes)),
+    )?;
     Ok(if gaps.is_empty() { 0 } else { 4 })
 }
 
@@ -1970,25 +1992,118 @@ fn read(dir: &Path) -> Option<Collected> {
 }
 
 /// `path` holds `bytes` in place of what it held, or, should anything fail,
-/// still what it held: written beside it, then renamed over it. A reader — a
+/// still what it held. Publication is unique, no-follow and atomic
+/// (WP-07B, LOCK-004, vessa#75; D-09 ratified 2026-12-26): the bytes go to
+/// a temporary beside the target created with `create_new`, so an existing
+/// name — a pre-planted symlink included — is refused, never followed; the
+/// temporary is synced, then renamed over the target, and a rename replaces
+/// a destination symlink itself rather than following it. A reader — a
 /// digest reading while a collect writes — never sees a partial file, which
 /// would read as an empty snapshot and report the digest as having collected
-/// nothing.
+/// nothing. The temporary's name carries the pid and an attempt counter, so
+/// concurrent writers never share one and cannot clobber each other's.
+/// Leftover temporaries from a writer that did not finish are inert —
+/// readers ignore them and `create_new` refuses them — so they are said on
+/// stderr and left in place: a name alone cannot prove its writer dead, and
+/// vessa says, never guesses.
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(format!(".tmp-{}", std::process::id()));
-    let beside = PathBuf::from(beside);
-    let written = (|| -> std::io::Result<()> {
-        std::fs::write(&beside, bytes)?;
-        if let Ok(old) = std::fs::metadata(path) {
-            std::fs::set_permissions(&beside, old.permissions())?;
+    // Say what already lies beside the target before adding to it.
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(parent) = path.parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            let mut leftovers: Vec<String> = entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|candidate| candidate.starts_with(&format!("{name}.tmp-")))
+                .collect();
+            leftovers.sort();
+            for leftover in leftovers {
+                eprintln!(
+                    "vessa: publication temporary {leftover} beside {} is not this writer's; \
+                     readers ignore it and new writers refuse it — left in place, removed by \
+                     hand once its writer has exited",
+                    path.display()
+                );
+            }
         }
-        std::fs::rename(&beside, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&beside);
     }
-    written.with_context(|| format!("{} cannot be written", path.display()))
+    for attempt in 0..100u32 {
+        let mut beside = path.as_os_str().to_owned();
+        beside.push(format!(".tmp-{}-{attempt}", std::process::id()));
+        let beside = PathBuf::from(beside);
+        // create_new is O_CREAT|O_EXCL: an existing name, a symlink
+        // included, is refused rather than followed.
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&beside)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("{} cannot be written", path.display()))
+            }
+        };
+        let written = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            if let Ok(old) = std::fs::metadata(path) {
+                std::fs::set_permissions(&beside, old.permissions())?;
+            }
+            Ok(())
+        })();
+        // Closed before the rename, as Windows requires.
+        drop(file);
+        let written = written.and_then(|()| std::fs::rename(&beside, path));
+        match written {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&beside);
+                return Err(error).with_context(|| format!("{} cannot be written", path.display()));
+            }
+        }
+    }
+    Err(anyhow!(
+        "{} cannot be written: every temporary name beside it is taken",
+        path.display()
+    ))
+}
+
+/// The text digest written to `out`, and only then — when a cursor was
+/// passed — the cursor published. A render failure is returned as an error
+/// naming the cursor standing still, never a panic, and the cursor never
+/// advances past a digest the person did not receive (WP-07B, LOCK-004;
+/// D-16: a panic is never a safe outcome).
+fn emit_text_digest(
+    out: &mut dyn std::io::Write,
+    header: &str,
+    text: &str,
+    cursor: Option<(&Path, &[u8])>,
+) -> Result<()> {
+    let rendered = writeln!(out, "{header}")
+        .and_then(|()| out.write_all(text.as_bytes()))
+        .and_then(|()| out.flush());
+    if let Err(error) = rendered {
+        return Err(anyhow!(
+            "the digest could not be written to the terminal ({error}); the cursor did not move"
+        ));
+    }
+    if let Some((path, bytes)) = cursor {
+        write(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// The JSON digest written to `out` whole, or an error returned: a failed
+/// render is said, never a panic (D-16).
+fn write_json_digest(out: &mut dyn std::io::Write, record: &serde_json::Value) -> Result<()> {
+    serde_json::to_writer_pretty(&mut *out, record)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
 }
 
 fn cursor(dir: &Path) -> Option<Cursor> {
@@ -2749,5 +2864,199 @@ mod tests {
         assert_eq!(gap_line(&gap), "record rcpt-0001.json: cannot be read");
         gap.record = None;
         assert_eq!(gap_line(&gap), "cannot be read");
+    }
+
+    /// WP-07B, LOCK-004: publication is no-follow. A pre-planted symlink at
+    /// the temporary's name is refused, never followed, and the write goes
+    /// to the next attempt; the victim behind the symlink is untouched.
+    /// Planted at both the previous publication's name and the first
+    /// attempt's name now, so the previous code fails this test by writing
+    /// through its symlink into the victim.
+    #[cfg(unix)]
+    #[test]
+    fn publication_refuses_a_planted_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-publish-symlink-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("collected.json");
+        std::fs::write(&target, b"{\"old\":true}").unwrap();
+        let victim_old_name = root.join("victim-old");
+        let victim_new_name = root.join("victim-new");
+        std::fs::write(&victim_old_name, b"keep-old").unwrap();
+        std::fs::write(&victim_new_name, b"keep-new").unwrap();
+        let pid = std::process::id();
+        std::os::unix::fs::symlink(
+            &victim_old_name,
+            root.join(format!("collected.json.tmp-{pid}")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &victim_new_name,
+            root.join(format!("collected.json.tmp-{pid}-0")),
+        )
+        .unwrap();
+        write(&target, b"{\"new\":true}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":true}");
+        assert_eq!(std::fs::read(&victim_old_name).unwrap(), b"keep-old");
+        assert_eq!(std::fs::read(&victim_new_name).unwrap(), b"keep-new");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WP-07B, LOCK-004: concurrent writers never share a temporary name,
+    /// so neither clobbers the other's; every publication completes, the
+    /// final content is one whole document, and no temporary is left. The
+    /// previous code named the temporary by pid alone, so two threads of one
+    /// process shared it and failed this test.
+    #[test]
+    fn concurrent_writers_do_not_clobber_siblings() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-publish-concurrent-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("digest.json");
+        std::fs::write(&target, b"{\"v\":-1}").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for writer in 0..2u8 {
+            let barrier = barrier.clone();
+            let target = target.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut results = Vec::new();
+                for i in 0..25 {
+                    // Different lengths per writer, so an interleaved
+                    // temporary would show as a mixture.
+                    let payload = format!(
+                        "{{\"writer\":{writer},\"i\":{i},\"pad\":\"{}\"}}",
+                        "x".repeat(20 + writer as usize * 40)
+                    );
+                    results.push(write(&target, payload.as_bytes()).is_ok());
+                }
+                results
+            }));
+        }
+        let mut all_ok = true;
+        for handle in handles {
+            all_ok &= handle.join().unwrap().into_iter().all(|ok| ok);
+        }
+        assert!(all_ok, "a concurrent publication failed");
+        let final_text = std::fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&final_text).unwrap_or_else(|_| panic!("mixture: {final_text}"));
+        assert!(parsed["writer"].is_u64(), "mixture: {final_text}");
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WP-07B, LOCK-004: a reader never sees a partial file — every read
+    /// during repeated publication is one complete document, old or new.
+    #[test]
+    fn readers_see_old_or_new_complete_content() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-publish-readers-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("collected.json");
+        std::fs::write(&target, b"{\"v\":0}").unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let done = done.clone();
+            let target = target.clone();
+            std::thread::spawn(move || {
+                for v in 1..60 {
+                    write(&target, format!("{{\"v\":{v}}}").as_bytes()).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let mut reads = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(text) = std::fs::read_to_string(&target) {
+                let parsed: serde_json::Value = serde_json::from_str(&text)
+                    .unwrap_or_else(|_| panic!("partial read: {text:?}"));
+                assert!(parsed["v"].is_u64(), "mixture: {text}");
+                reads += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert!(reads > 0, "the reader never read during publication");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WP-07B, LOCK-004 with D-16: a render failure is an error naming the
+    /// cursor standing still — never a panic — and no cursor file appears;
+    /// a successful render publishes it.
+    #[test]
+    fn a_render_failure_leaves_the_cursor_untouched() {
+        struct Failing;
+        impl std::io::Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "vessa-publish-cursor-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let cursor = root.join("digest.json");
+        let error =
+            emit_text_digest(&mut Failing, "header", "text", Some((&cursor, b"{}"))).unwrap_err();
+        assert!(error.to_string().contains("cursor did not move"), "{error}");
+        assert!(
+            !cursor.exists(),
+            "the cursor must not advance past a failed render"
+        );
+        let mut out = Vec::new();
+        emit_text_digest(&mut out, "header", "text", Some((&cursor, b"{}"))).unwrap();
+        assert_eq!(std::fs::read(&cursor).unwrap(), b"{}");
+        assert!(String::from_utf8(out).unwrap().contains("header"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-16: a JSON render failure is an error returned, never a panic.
+    #[test]
+    fn a_json_render_failure_is_an_error_not_a_panic() {
+        struct Failing;
+        impl std::io::Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let result = write_json_digest(&mut Failing, &serde_json::json!({"a": 1}));
+        assert!(result.is_err(), "a failed JSON render must be an error");
     }
 }

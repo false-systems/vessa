@@ -3819,3 +3819,107 @@ fn a_killed_holders_lock_is_recovered_by_the_os() {
         "the successor published no snapshot"
     );
 }
+
+/// WP-07B, LOCK-004: a publication temporary left by a writer that did not
+/// finish is said on stderr and left in place — never silently guessed at
+/// and deleted — while the snapshot still publishes completely beside it.
+/// The previous code said nothing about leftovers, so it fails this test.
+#[test]
+fn a_publication_leftover_is_said_and_left_in_place() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    let vessa_dir = state.join("vessa");
+    std::fs::create_dir_all(&vessa_dir).unwrap();
+    let leftover = vessa_dir.join("collected.json.tmp-99999");
+    std::fs::write(&leftover, b"interrupted").unwrap();
+    // One session, so the collect itself is complete (exit 0) and the
+    // assertion below is about the publication, not a partial collect.
+    transcript(&given, "fresh", 1, 1_400_000, 302_000);
+    let out = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("collected.json.tmp-99999"), "{err}");
+    assert!(
+        leftover.exists(),
+        "the leftover must be left in place, not guessed at and deleted"
+    );
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vessa_dir.join("collected.json")).unwrap())
+            .unwrap();
+    assert_eq!(snapshot["schema"], "vessa-collected.v3");
+}
+
+/// WP-07B, LOCK-004 with D-16: a render that cannot reach its output is
+/// said and exits 1, never a panic — the previous code printed through
+/// `print!`, which panics on a failed write (exit 101), so it fails this
+/// test. stdout is a unix socket whose peer is already closed, so every
+/// write fails EPIPE deterministically (a read-only file cannot be used:
+/// Rust's runtime replaces an unwritable fd 1 with /dev/null at startup).
+#[cfg(unix)]
+#[test]
+fn a_broken_stdout_is_said_and_never_a_panic() {
+    let state = temp("state");
+    let given = temp("given");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&given).unwrap();
+    // A snapshot must exist, or the digest takes its early one-liner path
+    // and never reaches the full render this test exercises.
+    transcript(&given, "fresh", 1, 1_400_000, 302_000);
+    let collected = vessa(&["collect"], &state, given.to_str().unwrap());
+    assert!(
+        collected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&collected.stderr)
+    );
+    let (child_end, parent_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(parent_end);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vessa"));
+    command
+        .args(["digest", "--no-collect", "--input"])
+        .arg(&given)
+        .env("XDG_STATE_HOME", &state)
+        .env_remove("HOME")
+        .stdout(std::process::Stdio::from(std::os::fd::OwnedFd::from(
+            child_end,
+        )))
+        .stderr(std::process::Stdio::piped());
+    for marker in [
+        "TOIMIJA_SESSION",
+        "TOIMIJA_RUN",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_SANDBOX_NETWORK_DISABLED",
+        "CODEX_MANAGED_BY_NPM",
+        "PI_SESSION_ID",
+        "PI_CODING_AGENT",
+        "OPENCODE",
+        "OPENCODE_SESSION_ID",
+        "AI_AGENT",
+    ] {
+        command.env_remove(marker);
+    }
+    // spawn, not output(): output() would capture stdout and override the
+    // read-only file configured here, and the write would never fail.
+    let child = command.spawn().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a failed render exits 1 said, never a panic: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cursor did not move"), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+}
