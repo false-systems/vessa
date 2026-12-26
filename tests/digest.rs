@@ -3430,13 +3430,14 @@ fn wait_outcome(marker: &std::path::Path, child: &mut std::process::Child) -> (b
 /// The built `examples/lock_stub.rs` helper binary, wherever cargo put it:
 /// `<target>/debug/examples/lock_stub`, or a metadata-hashed
 /// `lock_stub-<hash>` beside it — the gate's own test target dir receives
-/// only the hashed name, so the plain path cannot be assumed. Prefers the
-/// plain name, then the most recently built hashed one; ignores
-/// non-executables (`.d`, `.o`, `.rmeta`). A filtered `cargo test` builds
-/// no example at all, and the panic says so; a filtered run in an existing
-/// target dir can also leave an older helper beside a newer source, which
-/// is caught by the mtime check and said just as loudly (second
-/// independent review, look).
+/// only the hashed name, so the plain path cannot be assumed. Prefers a
+/// helper that is not older than its source (the plain name first, then
+/// the most recently built hashed one); ignores non-executables (`.d`,
+/// `.o`, `.rmeta`). A filtered `cargo test` builds no example at all, and
+/// the panic says so; a filtered run in an existing target dir can also
+/// leave only stale helpers beside a newer source, which is caught by the
+/// mtime check and said just as loudly (second and third independent
+/// reviews, look).
 #[cfg(unix)]
 fn lock_stub_helper() -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -3469,30 +3470,30 @@ fn lock_stub_helper() -> PathBuf {
             .cmp(&plain(a))
             .then_with(|| modified(b).cmp(&modified(a)))
     });
-    let chosen = candidates.into_iter().next().unwrap_or_else(|| {
-        panic!(
-            "no built lock_stub example under {examples:?}; run the full \
-             `cargo test --workspace --locked` (a filtered run builds no examples)"
-        )
-    });
     // A filtered run in an existing target dir can leave an older helper
-    // beside a newer source: say so instead of testing against a stale stub.
+    // beside a newer source: prefer a candidate that is not older than the
+    // source — the plain name first, then the most recently built — so a
+    // stale plain-name alias never shadows a freshly built hashed helper,
+    // and say so loudly when none is usable (third independent review,
+    // look).
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples")
         .join("lock_stub.rs");
-    if let (Ok(binary_meta), Ok(source_meta)) =
-        (std::fs::metadata(&chosen), std::fs::metadata(&source))
-    {
-        if let (Ok(built), Ok(edited)) = (binary_meta.modified(), source_meta.modified()) {
-            if built < edited {
-                panic!(
-                    "the lock_stub helper {chosen:?} is older than its source {source:?}; \
-                     run the full `cargo test --workspace --locked` to rebuild it"
-                );
-            }
-        }
+    let edited = std::fs::metadata(&source).and_then(|m| m.modified()).ok();
+    let usable = |path: &PathBuf| edited.is_none_or(|s| modified(path) >= s);
+    if let Some(chosen) = candidates.iter().find(|path| usable(path)) {
+        return chosen.clone();
     }
-    chosen
+    if candidates.is_empty() {
+        panic!(
+            "no built lock_stub example under {examples:?}; run the full \
+             `cargo test --workspace --locked` (a filtered run builds no examples)"
+        );
+    }
+    panic!(
+        "every lock_stub helper under {examples:?} is older than its source {source:?}; \
+         run the full `cargo test --workspace --locked` to rebuild it"
+    )
 }
 
 /// WP-00 finding V3's scenario, deterministic and bounded under D-18: A
