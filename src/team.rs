@@ -35,6 +35,7 @@ const TEAM: &str = "vessa-team.v2";
 const RECORD_READ_CAP: usize = 1 << 20; // bytes per record file (1 MiB)
 const RECORD_FIELD_CAP: usize = 4096; // characters per string field
 const RECORD_HEADER_CAP: usize = 4096; // bytes per cat-file header line
+const STDERR_CAP: usize = 64 * 1024; // bytes of git stderr kept for a message
 /// The record's one file in each commit.
 const FILE: &str = "traces.json";
 /// Where each person's share is kept, by key.
@@ -229,6 +230,12 @@ pub fn share(paths: &[PathBuf], not_installed: Vec<String>, asked: Share) -> Res
     };
     let mut bytes = serde_json::to_vec_pretty(&record)?;
     bytes.push(b'\n');
+    // Review round 1 (blocking): the write side obeys the read bounds — a
+    // record over a bound is refused, said, and nothing is written, so no
+    // ref ever holds a record that `team` must omit and that every later
+    // share would abort reading.
+    record_within_bounds(&record, &bytes)
+        .map_err(|why| anyhow!("not shared: {}; nothing was written", clean(&why)))?;
 
     let partial: Vec<&Shared> = current.iter().filter(|s| s.partial).collect();
     let reported_warnings = source_warnings + usize::from(legacy_withheld > 0);
@@ -1055,6 +1062,18 @@ fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
     let mut stdin = child.stdin.take().context("git's stdin is piped")?;
     // Written beside the read: git may answer before it has read it all.
     let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+    let mut stderr = child.stderr.take().context("git's stderr is piped")?;
+    // Drained concurrently and bounded: a stderr pipe left unread until the
+    // stdout records arrive fills, git blocks writing it, and both sides
+    // deadlock (review round 1, blocking).
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr
+            .by_ref()
+            .take(STDERR_CAP as u64 + 1)
+            .read_to_end(&mut buf);
+        buf
+    });
     let mut stdout = child.stdout.take().context("git's stdout is piped")?;
     let mut read = Vec::new();
     for _ in commits {
@@ -1062,11 +1081,26 @@ fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
     }
     drop(stdout);
     let out = child.wait_with_output().context("git did not finish")?;
+    let err_bytes = err_reader
+        .join()
+        .map_err(|_| anyhow!("reading git's stderr panicked"))?;
     let written = writer
         .join()
         .map_err(|_| anyhow!("writing to git panicked"))?;
     if !out.status.success() {
-        return Err(failed(&["cat-file", "--batch"], &out));
+        let said = if err_bytes.len() > STDERR_CAP {
+            format!("{}…", String::from_utf8_lossy(&err_bytes[..STDERR_CAP]))
+        } else {
+            String::from_utf8_lossy(&err_bytes).into_owned()
+        };
+        return Err(failed(
+            &["cat-file", "--batch"],
+            &Output {
+                status: out.status,
+                stdout: Vec::new(),
+                stderr: said.into_bytes(),
+            },
+        ));
     }
     written.context("writing to git's stdin")?;
     Ok(read)
@@ -1087,6 +1121,9 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
             Ok(_) => {
                 header.push(byte[0]);
                 if header.len() > RECORD_HEADER_CAP {
+                    // Keep the stream aligned for the records that follow:
+                    // drain to the newline within a bound (review round 1).
+                    drain_to_newline(stdout, RECORD_READ_CAP)?;
                     return Err(format!(
                         "its cat-file header is over the {RECORD_HEADER_CAP} byte bound"
                     ));
@@ -1121,10 +1158,13 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
                 .map_err(|_| "git cat-file ended early".to_owned())?;
             let record =
                 serde_json::from_slice::<Record>(&body).map_err(|error| error.to_string())?;
+            // Fields are bounded before the schema is quoted, so an over-long
+            // schema is a said gap, never a near-cap string carried into a
+            // warning (review round 1, look).
+            bounded_fields(&record)?;
             if record.schema != RECORD {
                 return Err(format!("its schema is {:?}", record.schema));
             }
-            bounded_fields(&record)?;
             Ok(record)
         }
         [.., "missing"] => Err(format!("it holds no {FILE}")),
@@ -1148,6 +1188,7 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
 /// this bound is about what is read and carried, not what is written.
 fn bounded_fields(record: &Record) -> Result<(), String> {
     let mut fields: Vec<(&str, &String)> = vec![
+        ("schema", &record.schema),
         ("person.name", &record.person.name),
         ("person.email", &record.person.email),
         ("shared_at", &record.shared_at),
@@ -1182,6 +1223,34 @@ fn bounded_fields(record: &Record) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Drain to the next newline or EOF within `bound` bytes, so an over-cap
+/// header does not misalign the records that follow it (review round 1).
+fn drain_to_newline(reader: &mut impl std::io::Read, bound: usize) -> Result<(), String> {
+    let mut byte = [0u8; 1];
+    for _ in 0..bound {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(()),
+            Ok(_) if byte[0] == b'\n' => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(format!("draining git cat-file: {error}")),
+        }
+    }
+    Err("git cat-file stream is broken past the drain bound".into())
+}
+
+/// Review round 1 (blocking): the write side obeys the same bounds as the
+/// read — a record over a bound is refused, said, and nothing is written,
+/// so no ref ever holds a record that `team` must omit and that later
+/// shares would abort reading.
+fn record_within_bounds(record: &Record, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > RECORD_READ_CAP {
+        return Err(format!(
+            "the record is over the {RECORD_READ_CAP} byte read bound"
+        ));
+    }
+    bounded_fields(record)
 }
 
 fn is_ancestor(ancestor: &str, descendant: &str) -> Result<bool> {
@@ -1484,6 +1553,10 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
             remote,
             &refspec,
         ];
+        // Warnings are scrubbed where they are displayed — team's warning
+        // loop cleans each one — not only through main's global handler;
+        // the construction sites interpolate external text raw on purpose
+        // so it is scrubbed exactly once (review round 1, look).
         match output(&args, None, &[]) {
             Ok(out) if out.status.success() => was_fetched = true,
             Ok(out) => warnings.push(format!(
@@ -1580,6 +1653,7 @@ pub fn team(remote: &str, fetch: bool, by: Option<By>, json: bool) -> Result<i32
                     count += 1;
                 }
                 Some(Err(why)) => warnings.push(format!(
+                    // Scrubbed at the display site (team's warning loop), once.
                     "the share {commit} under {key} cannot be read, so it is left out: {why}"
                 )),
                 None => {}
@@ -2217,5 +2291,54 @@ mod tests {
             "raw control character in: {error:?}"
         );
         assert!(error.contains("git push origin"), "{error}");
+    }
+
+    /// Review round 1 (blocking): the write side obeys the read bounds, so a
+    /// record share would publish over a bound is refused. The helper's
+    /// checks removed, this test goes red.
+    #[test]
+    fn a_record_over_a_bound_is_refused_on_the_write_side() {
+        let record = serde_json::from_str::<Record>(&record_json("ada")).unwrap();
+        let ok = record_json("ada").into_bytes();
+        assert!(record_within_bounds(&record, &ok).is_ok());
+        let big = vec![b'x'; RECORD_READ_CAP + 1];
+        let error = record_within_bounds(&record, &big).unwrap_err();
+        assert!(error.contains("read bound"), "{error}");
+        let over_field =
+            serde_json::from_str::<Record>(&record_json(&"x".repeat(RECORD_FIELD_CAP + 1)))
+                .unwrap();
+        let error = record_within_bounds(&over_field, &ok).unwrap_err();
+        assert!(error.contains("character read bound"), "{error}");
+    }
+
+    /// Review round 1 (look): an over-cap header is drained to its newline,
+    /// so the record after it still parses — the stream stays aligned. The
+    /// drain removed, the second read misaligns and this test goes red.
+    #[test]
+    fn an_over_cap_header_keeps_the_stream_aligned() {
+        let mut stream = vec![b'x'; RECORD_HEADER_CAP + 2];
+        stream.push(b'\n');
+        stream.extend_from_slice(&cat_file_stream(&[record_json("ada")]));
+        let mut cursor = std::io::Cursor::new(stream);
+        let error = read_record(&mut cursor).unwrap_err();
+        assert!(error.contains("header"), "{error}");
+        let record = read_record(&mut cursor).unwrap();
+        assert_eq!(record.person.name, "ada");
+    }
+
+    /// Review round 1 (look): an over-long schema is a said field-bound gap,
+    /// never a near-cap string quoted into a warning. The schema removed
+    /// from the bounded field list, this test goes red.
+    #[test]
+    fn an_over_long_schema_is_a_said_gap_not_a_quoted_string() {
+        let mut record = record_json("ada");
+        record = record.replace(RECORD, &"s".repeat(RECORD_FIELD_CAP + 1));
+        let stream = cat_file_stream(&[record]);
+        let error = read_record(&mut std::io::Cursor::new(stream)).unwrap_err();
+        assert!(error.contains("character read bound"), "{error}");
+        assert!(
+            !error.contains(&"s".repeat(100)),
+            "raw schema quoted: {error}"
+        );
     }
 }
