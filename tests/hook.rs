@@ -867,6 +867,47 @@ fn post_commit_skips_invalid_pointers_but_keeps_valid_ones() {
     assert!(!stderr(&out).contains(".invalid"));
 }
 
+/// Eighth independent review, blocking: the parser read trailers out of
+/// messages Git does not recognize as carrying any, and trimmed Unicode
+/// whitespace into a valid-looking identity. A commit whose whole message
+/// is a trailer-shaped line, whose one paragraph holds a trailer-shaped
+/// line among prose, or whose trailer value ends in a NO-BREAK SPACE
+/// names no session — as Git itself reads no valid pointer there.
+#[test]
+fn a_trailer_shaped_line_outside_gits_block_names_no_session() {
+    let world = World::new("subject-trailer");
+    let widget = world.clone("widget");
+    for message in [
+        "Agent-Session: claude in-repo",
+        "See the example below\nAgent-Session: claude in-repo",
+    ] {
+        world.git(&widget, &["commit", "-q", "--allow-empty", "-m", message]);
+        let out = world.vessa(&widget, &["hook", "post-commit"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(
+            !widget.join(".git/false/occurrences").exists(),
+            "a message Git reads no trailer in named a session: {message:?}"
+        );
+    }
+    // A trailer value whose raw identity ends in a NO-BREAK SPACE is not
+    // trimmed into a valid one.
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Subject",
+            "-m",
+            "Agent-Session: claude in-repo\u{a0}",
+        ],
+    );
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!widget.join(".git/false/occurrences").exists());
+}
+
 /// Git's `unfold` trailer option must not turn two raw fragments into a new
 /// valid-looking identity. The continuation remains part of the untrusted
 /// value and quarantines it; an ordinary valid pointer on the same commit is

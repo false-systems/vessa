@@ -1013,28 +1013,58 @@ fn raw_git(args: &[&str]) -> Result<String> {
 /// `unfold`, and matching its reported values back against message lines
 /// let one trailer's opening line validate another's flattened value
 /// (third, fourth and fifth independent reviews, blocking). One
-/// representation, read positionally, has no such seam: the trailer block
-/// — the lines after the last blank line, trailing blank lines ignored —
-/// and within it only column-0 `Agent-Session:` lines open a trailer. An
-/// indented line continuing one marks it multi-line, and a multi-line
-/// value is never an identity. Each value is trimmed of its surrounding
-/// whitespace, as Git's formatter trims it; the bool says whether the
-/// value was written as one line.
+/// representation, read positionally, has no such seam.
+///
+/// The block read is a strict subset of the one Git recognizes (eighth
+/// independent review, blocking): Git reads a trailer block only at the
+/// end of the message, after a blank line, with a non-blank line above
+/// that blank — a message that is nothing but trailers, a subject line
+/// shaped like a trailer, or a prose paragraph holding a trailer-shaped
+/// line names no trailer to Git, and this parser names none either.
+/// Within the block Git tolerates some prose; this parser never does —
+/// every column-0 line must be trailer-shaped, and an indented line
+/// before any trailer line invalidates the block — so it never names a
+/// trailer Git would not. The compatibility note: a hand-written block
+/// mixing prose and trailers loses its pointers here, where Git would
+/// still read them; vessa's own hook never writes such a block. An
+/// indented line continuing a trailer marks it multi-line, and a
+/// multi-line value is never an identity. Blank lines are Git's: ASCII
+/// whitespace only (`trim_ascii`, a subset of C's `isspace`, so a line
+/// Git calls blank but this parser does not only ever widens the block —
+/// the fail-closed direction); Unicode whitespace is blank to neither.
+/// Values are trimmed of surrounding ASCII whitespace as Git's formatter
+/// trims them, never of Unicode whitespace: it survives to `session_of`,
+/// which rejects it, so an invalid raw identity is never repaired into a
+/// valid one (eighth independent review, blocking). The bool says whether
+/// the value was written as one line.
 fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = message.lines().collect();
+    let blank = |line: &str| line.trim_ascii().is_empty();
     // Trailing blank lines are not part of the block Git reads.
     let mut end = lines.len();
-    while end > 0 && lines[end - 1].trim().is_empty() {
+    while end > 0 && blank(lines[end - 1]) {
         end -= 1;
     }
-    let start = lines[..end]
-        .iter()
-        .rposition(|line| line.trim().is_empty())
-        .map_or(0, |i| i + 1);
+    // No blank line means no trailer block: Git reads none in a message
+    // that is one paragraph, whatever its lines look like.
+    let Some(separator) = lines[..end].iter().rposition(|line| blank(line)) else {
+        return Vec::new();
+    };
+    // The blank must sit below a non-blank line — the subject. A message
+    // that opens with blank lines names no trailer to Git.
+    if !lines[..separator].iter().any(|line| !blank(line)) {
+        return Vec::new();
+    }
     let mut trailers: Vec<(String, bool)> = Vec::new();
+    let mut opened = false;
     let mut open: Option<usize> = None;
-    for line in &lines[start..end] {
+    for line in &lines[separator + 1..end] {
         if line.starts_with([' ', '\t']) {
+            // A continuation of the trailer line above it; before any
+            // trailer line it continues nothing, and Git reads no block.
+            if !opened {
+                return Vec::new();
+            }
             // A continuation of the open trailer, if it is ours: the value
             // is multi-line and never an identity.
             if let Some(i) = open {
@@ -1050,17 +1080,28 @@ fn agent_session_trailers(message: &str) -> Vec<(String, bool)> {
         // Any other column-0 line closes the open trailer: an indented
         // line after it continues that line, not ours.
         open = None;
+        // A column-0 line that is not trailer-shaped makes the block prose
+        // to this parser: the strict subset, so a trailer Git would not
+        // recognize is never named (eighth independent review, blocking).
+        let Some(colon) = line.find(':') else {
+            return Vec::new();
+        };
+        let key = line[..colon].trim_ascii();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Vec::new();
+        }
+        opened = true;
         // Git matches trailer keys case-insensitively, so the parser must
         // too: a lowercase `agent-session:` trailer is the same trailer
         // (first independent review, blocking).
-        if let Some(colon) = line.find(':') {
-            if line[..colon].eq_ignore_ascii_case(KEY) {
-                // Git's formatter trims the value's surrounding whitespace;
-                // the parser normalizes the same way, so constructed
-                // messages and parsed values agree.
-                trailers.push((line[colon + 1..].trim().to_owned(), true));
-                open = Some(trailers.len() - 1);
-            }
+        if key.eq_ignore_ascii_case(KEY) {
+            // Git's formatter trims the value's surrounding ASCII
+            // whitespace; the parser normalizes the same way, so
+            // constructed messages and parsed values agree. Unicode
+            // whitespace is not trimmed: it survives to `session_of`,
+            // which rejects it — no repair into a valid identity.
+            trailers.push((line[colon + 1..].trim_ascii().to_owned(), true));
+            open = Some(trailers.len() - 1);
         }
     }
     trailers
@@ -1167,8 +1208,7 @@ mod tests {
     /// `agent-session:` trailer yields its value.
     #[test]
     fn trailer_keys_are_matched_case_insensitively() {
-        let message =
-            "Agent-Session: claude upper\nagent-session: claude lower\nAGENT-SESSION: claude caps\n";
+        let message = "Subject\n\nAgent-Session: claude upper\nagent-session: claude lower\nAGENT-SESSION: claude caps\n";
         let values = agent_session_trailers(message);
         assert_eq!(
             values,
@@ -1179,8 +1219,8 @@ mod tests {
             ],
             "{values:?}"
         );
-        // A line whose key is not the trailer key opens no trailer.
-        assert!(agent_session_trailers("Signed-off-by: someone\n").is_empty());
+        // A trailer line whose key is not the trailer key opens no trailer.
+        assert!(agent_session_trailers("Subject\n\nSigned-off-by: someone\n").is_empty());
     }
 
     /// The parser reads one representation positionally, so the flattening
@@ -1189,15 +1229,15 @@ mod tests {
     #[test]
     fn trailers_are_parsed_from_the_message_positionally() {
         // A continuation marks its trailer multi-line, never an identity.
-        let values = agent_session_trailers("Agent-Session: claude\n   forged\n");
+        let values = agent_session_trailers("Subject\n\nAgent-Session: claude\n   forged\n");
         assert_eq!(values, vec![("claude\n   forged".to_owned(), false)]);
         // An empty value's continuation — the shape Git flattens — stays
         // visibly multi-line instead of becoming one clean value.
-        let values = agent_session_trailers("Agent-Session:\n   claude forged\n");
+        let values = agent_session_trailers("Subject\n\nAgent-Session:\n   claude forged\n");
         assert_eq!(values, vec![("\n   claude forged".to_owned(), false)]);
         // One trailer's opening line never validates another's value.
         let values = agent_session_trailers(
-            "Agent-Session: claude forged\n   extra\nAgent-Session:\n   claude forged\n",
+            "Subject\n\nAgent-Session: claude forged\n   extra\nAgent-Session:\n   claude forged\n",
         );
         assert!(values.iter().all(|(_, whole)| !whole), "{values:?}");
         assert!(
@@ -1212,5 +1252,73 @@ mod tests {
             "Subject\n\nSee:\n   Agent-Session: claude quoted\n\nAgent-Session: claude real\n",
         );
         assert_eq!(values, vec![("claude real".to_owned(), true)]);
+    }
+
+    /// Eighth independent review, blocking: the parser accepted trailer
+    /// shapes Git does not recognize — a subject line shaped like a
+    /// trailer, a prose paragraph holding a trailer-shaped line — and so
+    /// created occurrences for examples Git reads no trailer in. The
+    /// parser now reads a strict subset of Git's block. Every shape below
+    /// was checked against Git 2.54's own %(trailers) formatter.
+    #[test]
+    fn trailer_blocks_are_a_strict_subset_of_gits_own() {
+        // A message that is nothing but trailers: Git reads no block
+        // without a blank line above one.
+        assert!(agent_session_trailers("Agent-Session: claude forged\n").is_empty());
+        assert!(agent_session_trailers("Agent-Session: claude a\nSigned-off-by: b\n").is_empty());
+        // A prose paragraph with a trailer-shaped line in it, no blank.
+        assert!(agent_session_trailers(
+            "This is prose\nAgent-Session: claude forged\nmore prose\n"
+        )
+        .is_empty());
+        // A prose line inside the block, blank above it: Git reads no
+        // trailer from a block of one trailer and one prose line, and
+        // this parser reads none from any block holding prose.
+        assert!(
+            agent_session_trailers("Subject\n\nprose\nAgent-Session: claude forged\n").is_empty()
+        );
+        assert!(
+            agent_session_trailers("Subject\n\nAgent-Session: claude forged\nprose\n").is_empty()
+        );
+        // A block Git does read (two trailers around one prose line)
+        // loses its pointers here: the strict subset, said in the doc.
+        assert!(agent_session_trailers(
+            "Subject\n\nAgent-Session: claude real\nprose\nSigned-off-by: b\n"
+        )
+        .is_empty());
+        // Blank lines above the block with no subject above them.
+        assert!(agent_session_trailers("\nAgent-Session: claude x\n").is_empty());
+        assert!(agent_session_trailers(" \n\nAgent-Session: claude x\n").is_empty());
+        // An indented line before any trailer line continues nothing.
+        assert!(
+            agent_session_trailers("Subject\n\n  indented\nAgent-Session: claude x\n").is_empty()
+        );
+        // Whitespace-only separator lines are blank to Git and to this
+        // parser, and a CRLF message reads as Git reads it.
+        assert_eq!(
+            agent_session_trailers("Subject\n \nAgent-Session: claude x\n"),
+            vec![("claude x".to_owned(), true)]
+        );
+        assert_eq!(
+            agent_session_trailers("Subject\r\n\r\nAgent-Session: claude x\r\n"),
+            vec![("claude x".to_owned(), true)]
+        );
+    }
+
+    /// Eighth independent review, blocking: trimming Unicode whitespace
+    /// repaired invalid raw identities into valid ones. Only ASCII
+    /// whitespace is trimmed, as Git's formatter trims it; the rest
+    /// survives to `session_of`, which rejects it.
+    #[test]
+    fn unicode_whitespace_is_never_trimmed_into_an_identity() {
+        // A trailing NO-BREAK SPACE survives the parse, as it survives
+        // Git's own formatter, and names no session.
+        let values = agent_session_trailers("Subject\n\nAgent-Session: claude abc\u{a0}\n");
+        assert_eq!(values, vec![("claude abc\u{a0}".to_owned(), true)]);
+        assert!(session_of(&values[0].0).is_none());
+        // A leading one likewise.
+        let values = agent_session_trailers("Subject\n\nAgent-Session:\u{a0}claude abc\n");
+        assert_eq!(values, vec![("\u{a0}claude abc".to_owned(), true)]);
+        assert!(session_of(&values[0].0).is_none());
     }
 }

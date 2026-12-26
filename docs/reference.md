@@ -891,7 +891,15 @@ The post-commit hook gives Git three seconds in total to read the commit
 and locate its git directory. It skips trailers whose agent or session ID
 is missing, malformed or unsafe to store and reports the omission without
 printing the ID. Trailer values stay raw: an indented continuation is not
-unfolded and flattened into a valid-looking identity. If time runs out it
+unfolded and flattened into a valid-looking identity. Only a block Git
+itself would read is read: the lines after the last blank line, below a
+non-blank line, every column-0 line in the block trailer-shaped, and no
+indented line before the first trailer line. A trailer-shaped line in a
+subject or a prose paragraph names no session, as Git reads no trailer
+there; a hand-written block mixing prose and trailers, which Git would
+still read, is left unread rather than read loosely. Values are trimmed
+of ASCII whitespace only, as Git's formatter trims them; any other
+whitespace stays raw and names no session. If time runs out it
 stops starting new writes; the commit is already made. Every failure remains
 non-blocking exit 0, and the hook never rewrites the commit or its message.
 
@@ -901,7 +909,8 @@ written since the parent, and under 0.7 seconds with 409, read in parallel.
 
 ### `vessa messages --commit REV`
 
-`messages --commit REV` reads the commit's `Agent-Session` trailers and
+`messages --commit REV` reads the commit's `Agent-Session` trailers, by
+the post-commit hook's rule above, and
 lists, for each session they name, the messages people typed in it after
 the commit's parent and up to the commit, each with the reply it follows,
 scrubbed as `messages` always is. The window is the hook's: after the
