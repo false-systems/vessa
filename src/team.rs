@@ -978,21 +978,24 @@ fn output_program(
         let result = stdin.write_all(&bytes);
         let _ = tx.send(result);
     });
+    let started = std::time::Instant::now();
     let out = crate::digest::wait_bounded(child, program, waits, cap);
     // The child's own failure is said first, without waiting on the
-    // writer. On the answer path the writer is waited within the same
-    // bound, never joined unconditionally: a killed child hands it EPIPE,
-    // but a descendant that inherited stdin without reading it can hold
-    // the pipe open past the child's death, and an unconditional join
-    // would outlive the deadline (review round 1, look). A writer still
-    // blocked then is said, never waited out; the thread dies with the
-    // process.
+    // writer. On the answer path the writer is waited within the
+    // remainder of the same bound, never joined unconditionally and never
+    // given a fresh deadline: a killed child hands it EPIPE, but a
+    // descendant that inherited stdin without reading it can hold the
+    // pipe open past the child's death, and an unconditional join would
+    // outlive the deadline (review round 1, look; round 2, look). A
+    // writer still blocked then is said, never waited out; the thread
+    // dies with the process.
     let out = out.map_err(anyhow::Error::msg)?;
-    let written = match rx.recv_timeout(waits) {
+    let remaining = waits.saturating_sub(started.elapsed());
+    let written = match rx.recv_timeout(remaining) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             return Err(anyhow!(
-                "{program}'s input writer did not finish within {} s of the child stopping; the answer is not trusted",
+                "{program}'s input writer did not finish within the {} s bound; the answer is not trusted",
                 waits.as_secs_f64()
             ));
         }
@@ -2283,6 +2286,46 @@ mod tests {
             Ok(_) => panic!("the blocked writer was waited out whole"),
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// Review round 2 (look): the writer's wait is the remainder of the
+    /// same bound, not a fresh deadline — a child that exits near the
+    /// deadline with a descendant holding stdin cannot stretch the
+    /// operation to nearly twice the bound. A fresh `recv_timeout(waits)`
+    /// spliced back, this test goes red by taking the whole second wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_wait_is_the_remainder_of_the_bound_not_a_fresh_deadline() {
+        // The child exits at 0.7 s of a 1 s bound; its background sleep
+        // holds the stdin pipe open without reading, so the writer is
+        // still blocked when the child stops. Within the remainder the
+        // operation answers at about 1 s; a fresh 1 s wait would take
+        // about 1.7 s.
+        let input = vec![b'x'; 1 << 20];
+        let started = std::time::Instant::now();
+        let said = output_program(
+            "sh",
+            &[
+                "-c",
+                "exec 3<&0; sleep 6 <&3 >/dev/null 2>&1 & sleep 0.7; exit 0",
+            ],
+            Some(&input),
+            &[],
+            std::time::Duration::from_millis(1000),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(
+                why.to_string().contains("input writer did not finish"),
+                "{why}"
+            ),
+            Ok(_) => panic!("the blocked writer was waited out whole"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1350),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
