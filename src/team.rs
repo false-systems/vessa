@@ -920,9 +920,36 @@ fn common_dir(folder: &Path) -> Option<PathBuf> {
 
 // ---- git -----------------------------------------------------------------------
 
+/// The team Git child's deadline (WP-03B, ratified 2026-12-27): 10 s, with
+/// the shared 1 MiB per-stream cap (`crate::digest::OUTPUT_CAP`).
+const TEAM_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// git, run where vessa was started, saying what it says in one language.
 pub(crate) fn output(args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Result<Output> {
-    let mut command = Command::new("git");
+    output_program(
+        "git",
+        args,
+        input,
+        env,
+        TEAM_WAITS,
+        crate::digest::OUTPUT_CAP,
+    )
+}
+
+/// One team child, bounded (WP-03B, ratified 2026-12-27): within `waits`
+/// and `cap` per stream, on timeout or over-cap the child is killed and
+/// reaped and the failure is said — a visible gap, never a shorter answer
+/// taken as the whole. `program` is parameterized so the bounds can be
+/// vector-tested with a stub program.
+fn output_program(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+    waits: std::time::Duration,
+    cap: usize,
+) -> Result<Output> {
+    let mut command = Command::new(program);
     command
         .args(args)
         .env("LC_ALL", "C")
@@ -930,10 +957,11 @@ pub(crate) fn output(args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let Some(input) = input else {
-        return command
+        let child = command
             .stdin(Stdio::null())
-            .output()
-            .context("could not start git");
+            .spawn()
+            .context("could not start git")?;
+        return crate::digest::wait_bounded(child, program, waits, cap).map_err(anyhow::Error::msg);
     };
     let mut child = command
         .stdin(Stdio::piped())
@@ -943,10 +971,13 @@ pub(crate) fn output(args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) 
     let bytes = input.to_vec();
     // Written beside the wait: git may answer before it has read it all.
     let writer = std::thread::spawn(move || stdin.write_all(&bytes));
-    let out = child.wait_with_output().context("git did not finish")?;
+    let out = crate::digest::wait_bounded(child, program, waits, cap);
+    // Joined on every path: a killed child hands the writer EPIPE, and a
+    // writer left blocked would outlive the bound.
     let written = writer
         .join()
         .map_err(|_| anyhow!("writing to git panicked"))?;
+    let out = out.map_err(anyhow::Error::msg)?;
     if out.status.success() {
         written.with_context(|| format!("git {}", args.join(" ")))?;
     }
@@ -2024,6 +2055,64 @@ fn print_team(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP-03B (ratified 2026-12-27): the team child is bounded — a hanging
+    /// program is killed and said at the deadline, a flooding one stopped
+    /// at the cap, and the stdin path still writes beside the wait. The
+    /// bound removed (wait_with_output restored), the hang vector goes red.
+    #[cfg(unix)]
+    #[test]
+    fn the_team_child_is_bounded_by_deadline_and_cap() {
+        // A hanging program: killed and said at the deadline, promptly.
+        let started = std::time::Instant::now();
+        let said = output_program(
+            "sh",
+            &["-c", "sleep 5"],
+            None,
+            &[],
+            std::time::Duration::from_millis(200),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("did not answer"), "{why}"),
+            Ok(_) => panic!("the hang was waited out whole"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // A flooding program: stopped at the cap, said.
+        let said = output_program(
+            "sh",
+            &["-c", "yes x | head -c 2000000"],
+            None,
+            &[],
+            std::time::Duration::from_secs(30),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("wrote more than"), "{why}"),
+            Ok(out) => panic!("the flood was read whole: {} bytes", out.stdout.len()),
+        }
+        // The stdin path still writes beside the wait and answers whole.
+        let out = output_program(
+            "sh",
+            &["-c", "cat"],
+            Some(b"hello"),
+            &[],
+            std::time::Duration::from_secs(5),
+            crate::digest::OUTPUT_CAP,
+        )
+        .expect("cat answers");
+        assert_eq!(out.stdout, b"hello");
+        // A hanging program with input: the writer is joined, not left.
+        let said = output_program(
+            "sh",
+            &["-c", "sleep 5"],
+            Some(b"x"),
+            &[],
+            std::time::Duration::from_millis(200),
+            crate::digest::OUTPUT_CAP,
+        );
+        assert!(said.is_err(), "the hang with input is said");
+    }
 
     #[test]
     fn each_limitation_vessa_writes_has_its_kind() {
