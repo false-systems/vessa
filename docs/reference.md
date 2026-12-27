@@ -1070,7 +1070,13 @@ Records are read within bounds (follow-up #78): a `cat-file` header line
 over 4096 bytes, a record file over 1 MiB, or a string field over 4096
 characters is a said gap for that record — over-cap bytes are drained in
 bounded chunks, so memory stays bounded — never an unbounded parse or
-carry, and never a guess. Error messages that quote what git printed or
+carry, and never a guess. The `cat-file` child itself gets 10 s (WP-03B): one
+that does not answer in time is killed, reaped and said, and reading stops at
+the first record that cannot be resynchronised. These per-record bounds stay
+this child's cap rather than one total — a single maximal record already
+exceeds 1 MiB — by the owner's word of 2026-12-27 (review round 1). Its
+stderr is drained to EOF keeping the first 64 KiB, so a chatty git is never
+handed EPIPE mid-read; the deadline bounds how long that drain can run. Error messages that quote what git printed or
 what a record held are scrubbed where they are built, not only through
 the global handler (follow-up #77).
 
@@ -1112,10 +1118,14 @@ both histories then gives the sessions of both.
 `--remote NAME` names, into `refs/vessa/remotes/<remote>/traces/*`, and drops
 those the remote no longer has. It never fetches into `refs/vessa/traces/`,
 so a share kept in the clone is never replaced. `--no-fetch` reads only what
-the clone already has. Each git it runs, fetch included, gets 10 s and 1 MiB
-on each of stdout and stderr; one that does not answer in time or writes past
-the cap is killed and reaped, and the command fails saying so — it never hangs
-on a child, and a cut-short answer is never read as a whole one.
+the clone already has. Each git it runs, fetch included, gets 10 s and — but
+the history reader named above — 1 MiB on each of stdout and stderr; one that
+does not answer in time or writes past the cap is killed and reaped and said —
+it never hangs on a child, and a cut-short answer is never read as a whole
+one. Where a failure surfaces
+depends on the command: a fetch that fails is a warning, and the reading goes
+on with what the clone already has, exit 4; a share's push that fails fails
+the command, said, and the share stays in this clone.
 
 Of each person it reads the whole history of their ref, this clone's copy
 and the remote's together, every parent of a join included. Of each session
