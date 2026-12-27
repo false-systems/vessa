@@ -1080,7 +1080,54 @@ fn refs(patterns: &[&str]) -> Result<BTreeMap<String, String>> {
 /// drained to the sink in bounded chunks, so memory stays bounded even when
 /// git wrote more; git's own output capture is bounded by the same caps here
 /// rather than by `output`, which captures whole.
+/// Run `work` within `waits`, killing and reaping the shared child when it
+/// does not answer (WP-03B, ratified 2026-12-27): a stalled streaming child
+/// must not hold a share open forever. The worker polls `try_wait` in brief
+/// lock holdings, so the caller can always take the lock to kill; a worker
+/// left running after a timeout finishes against the killed child and its
+/// answer is dropped.
+fn within_deadline<T: Send + 'static>(
+    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    program: &str,
+    waits: std::time::Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = work();
+        let _ = send.send(result);
+    });
+    match receive.recv_timeout(waits) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(anyhow!(
+                "{program} did not answer within {} s",
+                waits.as_secs_f64()
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(anyhow!("{program}'s worker stopped without answering"))
+        }
+    }
+}
+
 fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
+    records_within(commits, TEAM_WAITS)
+}
+
+/// The records stream, within `waits` (WP-03B, ratified 2026-12-27). The
+/// output keeps the #78 per-record caps (ratified separately) rather than a
+/// single total cap — flagged in the PR for the owner's word.
+fn records_within(
+    commits: &[String],
+    waits: std::time::Duration,
+) -> Result<Vec<Result<Record, String>>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
@@ -1093,46 +1140,65 @@ fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
         .stderr(Stdio::piped())
         .spawn()
         .context("could not start git")?;
-    let mut stdin = child.stdin.take().context("git's stdin is piped")?;
-    // Written beside the read: git may answer before it has read it all.
-    let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+    let stdin = child.stdin.take().context("git's stdin is piped")?;
+    let stdout = child.stdout.take().context("git's stdout is piped")?;
     let stderr = child.stderr.take().context("git's stderr is piped")?;
-    // Drained concurrently to EOF, keeping a bounded head: a stderr pipe
-    // left unread until the stdout records arrive fills, git blocks writing
-    // it, and both sides deadlock (review round 1, blocking); a pipe closed
-    // at the cap while git still writes it hands git EPIPE and aborts an
-    // otherwise valid share (review round 2, blocking).
-    let err_reader = std::thread::spawn(move || {
-        let mut stderr = stderr;
-        drain_keeping_head(&mut stderr, STDERR_CAP).unwrap_or_default()
-    });
-    let mut stdout = child.stdout.take().context("git's stdout is piped")?;
-    let read = read_all(&mut stdout, commits.len());
-    drop(stdout);
-    let out = child.wait_with_output().context("git did not finish")?;
-    let err_bytes = err_reader
-        .join()
-        .map_err(|_| anyhow!("reading git's stderr panicked"))?;
-    let written = writer
-        .join()
-        .map_err(|_| anyhow!("writing to git panicked"))?;
-    if !out.status.success() {
-        let said = if err_bytes.len() > STDERR_CAP {
-            format!("{}…", String::from_utf8_lossy(&err_bytes[..STDERR_CAP]))
-        } else {
-            String::from_utf8_lossy(&err_bytes).into_owned()
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let worker_child = shared.clone();
+    let count = commits.len();
+    within_deadline(shared, "git", waits, move || {
+        let mut stdin = stdin;
+        // Written beside the read: git may answer before it has read it all.
+        let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+        // Drained concurrently to EOF, keeping a bounded head: a stderr pipe
+        // left unread until the stdout records arrive fills, git blocks
+        // writing it, and both sides deadlock (review round 1, blocking); a
+        // pipe closed at the cap while git still writes it hands git EPIPE
+        // and aborts an otherwise valid share (review round 2, blocking).
+        let err_reader = std::thread::spawn(move || {
+            let mut stderr = stderr;
+            drain_keeping_head(&mut stderr, STDERR_CAP).unwrap_or_default()
+        });
+        let mut stdout = stdout;
+        let read = read_all(&mut stdout, count);
+        drop(stdout);
+        // Polled in brief lock holdings so a timed-out caller can always
+        // take the lock to kill and reap.
+        let status = loop {
+            let mut guard = worker_child.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    drop(guard);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(anyhow!("git cannot be waited for: {error}")),
+            }
         };
-        return Err(failed(
-            &["cat-file", "--batch"],
-            &Output {
-                status: out.status,
-                stdout: Vec::new(),
-                stderr: said.into_bytes(),
-            },
-        ));
-    }
-    written.context("writing to git's stdin")?;
-    Ok(read)
+        let err_bytes = err_reader
+            .join()
+            .map_err(|_| anyhow!("reading git's stderr panicked"))?;
+        let written = writer
+            .join()
+            .map_err(|_| anyhow!("writing to git panicked"))?;
+        if !status.success() {
+            let said = if err_bytes.len() > STDERR_CAP {
+                format!("{}…", String::from_utf8_lossy(&err_bytes[..STDERR_CAP]))
+            } else {
+                String::from_utf8_lossy(&err_bytes).into_owned()
+            };
+            return Err(failed(
+                &["cat-file", "--batch"],
+                &Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: said.into_bytes(),
+                },
+            ));
+        }
+        written.context("writing to git's stdin")?;
+        Ok(read)
+    })
 }
 
 /// One record from git's `cat-file --batch` stream, bounded (see
@@ -2055,6 +2121,54 @@ fn print_team(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP-03B (ratified 2026-12-27): within_deadline kills and reaps a
+    /// child whose work does not answer in time, and says the gap; work
+    /// that answers in time passes through whole. The kill removed, the
+    /// hang vector goes red.
+    #[cfg(unix)]
+    #[test]
+    fn within_deadline_kills_and_reaps_a_child_that_does_not_answer() {
+        let spawn = || {
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 5"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("sh spawns")
+        };
+        // A worker that never answers in time: killed, reaped, said.
+        let child = std::sync::Arc::new(std::sync::Mutex::new(spawn()));
+        let started = std::time::Instant::now();
+        let said = within_deadline(
+            child.clone(),
+            "sh",
+            std::time::Duration::from_millis(200),
+            || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                Ok(())
+            },
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("did not answer"), "{why}"),
+            Ok(()) => panic!("the hang was waited out whole"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // Reaped: the shared child reports an exit status now.
+        let status = child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+            .expect("waited")
+            .expect("reaped");
+        assert!(!status.success(), "the killed child did not succeed");
+        // Work that answers in time passes through whole.
+        let child = std::sync::Arc::new(std::sync::Mutex::new(spawn()));
+        let out = within_deadline(child, "sh", std::time::Duration::from_secs(5), || Ok(42))
+            .expect("quick work passes");
+        assert_eq!(out, 42);
+    }
 
     /// WP-03B (ratified 2026-12-27): the team child is bounded — a hanging
     /// program is killed and said at the deadline, a flooding one stopped

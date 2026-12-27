@@ -279,7 +279,23 @@ fn message(row: &Value) -> Result<(usize, Value)> {
 /// nothing, which is an empty list. `-init <the null device>` keeps the person's
 /// `~/.sqliterc` (`.timer on`, `.echo on`) out of the output.
 fn query(store: &Path, sql: &str) -> Result<Vec<Value>> {
-    let output = Command::new("sqlite3")
+    query_within(store, sql, SQLITE_WAITS, crate::digest::OUTPUT_CAP)
+}
+
+/// The sqlite3 child's deadline (WP-03B, ratified 2026-12-27): 10 s, with
+/// the shared 1 MiB per-stream cap. The `.timeout 5000` below is SQLite's
+/// own busy timeout, not a process bound.
+const SQLITE_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn query_within(
+    store: &Path,
+    sql: &str,
+    waits: std::time::Duration,
+    cap: usize,
+) -> Result<Vec<Value>> {
+    // Spawned here rather than through output_within so a missing sqlite3
+    // keeps its own message (pinned by tests/cli.rs).
+    let child = Command::new("sqlite3")
         .args([
             "-init",
             // The null device: no start-up file is read.
@@ -293,13 +309,20 @@ fn query(store: &Path, sql: &str) -> Result<Vec<Value>> {
         .arg(store)
         .arg(sql)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
                 anyhow!("sqlite3 not found on PATH; Vessa reads opencode's store with it")
             }
             _ => anyhow!("sqlite3 could not run: {error}"),
         })?;
+    // WP-03B (ratified 2026-12-27): within `waits` and `cap` per stream; on
+    // timeout or over-cap the child is killed and reaped and the failure is
+    // said — a visible gap, never a shorter answer taken as the whole.
+    let output =
+        crate::digest::wait_bounded(child, "sqlite3", waits, cap).map_err(anyhow::Error::msg)?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         let said = said.lines().next().unwrap_or("no reason given").trim();
@@ -320,4 +343,72 @@ fn text(row: &Value, column: &str) -> Result<String> {
         .as_str()
         .map(str::to_owned)
         .with_context(|| format!("column {column} is not text"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WP-03B (ratified 2026-12-27): the sqlite3 child is bounded — an
+    /// answer past the cap is stopped and said, an answer within it reads
+    /// whole. The bound removed (wait_with_output restored), the over-cap
+    /// query is read whole and this goes red. Skipped where sqlite3 is
+    /// absent.
+    #[test]
+    fn the_sqlite_child_is_bounded_by_the_cap() {
+        if Command::new("sqlite3")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "vessa-wp03b-sqlite-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("store.db");
+        let made = Command::new("sqlite3")
+            .arg(&store)
+            .arg("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .stdin(Stdio::null())
+            .output()
+            .expect("sqlite3 runs");
+        assert!(made.status.success(), "{made:?}");
+        // Over the cap (zero): the row's JSON is refused, said.
+        let said = query_within(
+            &store,
+            "SELECT x FROM t",
+            std::time::Duration::from_secs(5),
+            0,
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("wrote more than"), "{why}"),
+            Ok(rows) => panic!("over-cap answer read whole: {rows:?}"),
+        }
+        // Within the cap: an empty answer passes as no rows, a real row
+        // reads whole.
+        let rows = query_within(
+            &store,
+            "SELECT x FROM t WHERE 0",
+            std::time::Duration::from_secs(5),
+            crate::digest::OUTPUT_CAP,
+        )
+        .expect("empty answer within the cap");
+        assert!(rows.is_empty());
+        let rows = query_within(
+            &store,
+            "SELECT x FROM t",
+            std::time::Duration::from_secs(5),
+            crate::digest::OUTPUT_CAP,
+        )
+        .expect("row within the cap");
+        assert_eq!(rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

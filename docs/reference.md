@@ -51,7 +51,10 @@ read.
 - a `.jsonl` transcript of Claude Code, Codex or pi;
 - a directory, which is searched for `.jsonl` transcripts and for files
   named `opencode.db`;
-- an opencode store: a SQLite database, or a file ending in `.db`;
+- an opencode store: a SQLite database, or a file ending in `.db`, read
+  through the `sqlite3` command, read-only, which gets 10 s and 1 MiB on each
+  of stdout and stderr — one that does not answer in time or writes past the
+  cap is stopped and said, and the store counts as unread, a gap;
 - an `ohjaa-sessions.v1` JSON export, given as a file (see
   [Linked session records](#linked-session-records)). A directory search
   does not pick up `.json` files, so an agent's own metadata is not mistaken
@@ -397,8 +400,10 @@ other rules and is not read: a digest collects anew, and `--no-collect`
 says nothing was collected. Its one network use is one `gh api
 search/issues` (open pull requests) for the GitHub owners of those repositories, read from
 each clone's `origin` by `git remote get-url origin` (one per repository;
-it applies `insteadOf` aliases, as a fetch does). Every program it asks gets 30 s; one that does not answer in
-time is stopped and said. git that cannot run, or fails in a folder for
+it applies `insteadOf` aliases, as a fetch does). Every program it asks gets 30 s and 1 MiB on
+each of stdout and stderr; one that does not answer in time or writes past
+the cap is stopped and said, and what it was asked for counts as unknown, a
+gap — an over-cap answer is refused, never truncated into a shorter truth. git that cannot run, or fails in a folder for
 another reason than "not a git repository", leaves that work, and so its
 owner, unknown (`the work: unknown (why)`), a gap. Exit codes: 0 all read;
 4 partial, said on stderr with each reason: a session read only in part
@@ -1107,7 +1112,10 @@ both histories then gives the sessions of both.
 `--remote NAME` names, into `refs/vessa/remotes/<remote>/traces/*`, and drops
 those the remote no longer has. It never fetches into `refs/vessa/traces/`,
 so a share kept in the clone is never replaced. `--no-fetch` reads only what
-the clone already has.
+the clone already has. Each git it runs, fetch included, gets 10 s and 1 MiB
+on each of stdout and stderr; one that does not answer in time or writes past
+the cap is killed and reaped, and the command fails saying so — it never hangs
+on a child, and a cut-short answer is never read as a whole one.
 
 Of each person it reads the whole history of their ref, this clone's copy
 and the remote's together, every parent of a join included. Of each session
