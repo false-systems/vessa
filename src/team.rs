@@ -36,6 +36,9 @@ const RECORD_READ_CAP: usize = 1 << 20; // bytes per record file (1 MiB)
 const RECORD_FIELD_CAP: usize = 4096; // characters per string field
 const RECORD_HEADER_CAP: usize = 4096; // bytes per cat-file header line
 const STDERR_CAP: usize = 64 * 1024; // bytes of git stderr kept for a message
+/// The mark of a cat-file stream that cannot be resynchronised: every
+/// record after it is unreadable, so `read_all` reads no further.
+const UNRESYNCABLE: &str = "git cat-file's stream cannot be resynchronised";
 /// The record's one file in each commit.
 const FILE: &str = "traces.json";
 /// Where each person's share is kept, by key.
@@ -1062,23 +1065,18 @@ fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
     let mut stdin = child.stdin.take().context("git's stdin is piped")?;
     // Written beside the read: git may answer before it has read it all.
     let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
-    let mut stderr = child.stderr.take().context("git's stderr is piped")?;
-    // Drained concurrently and bounded: a stderr pipe left unread until the
-    // stdout records arrive fills, git blocks writing it, and both sides
-    // deadlock (review round 1, blocking).
+    let stderr = child.stderr.take().context("git's stderr is piped")?;
+    // Drained concurrently to EOF, keeping a bounded head: a stderr pipe
+    // left unread until the stdout records arrive fills, git blocks writing
+    // it, and both sides deadlock (review round 1, blocking); a pipe closed
+    // at the cap while git still writes it hands git EPIPE and aborts an
+    // otherwise valid share (review round 2, blocking).
     let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr
-            .by_ref()
-            .take(STDERR_CAP as u64 + 1)
-            .read_to_end(&mut buf);
-        buf
+        let mut stderr = stderr;
+        drain_keeping_head(&mut stderr, STDERR_CAP).unwrap_or_default()
     });
     let mut stdout = child.stdout.take().context("git's stdout is piped")?;
-    let mut read = Vec::new();
-    for _ in commits {
-        read.push(read_record(&mut stdout));
-    }
+    let read = read_all(&mut stdout, commits.len());
     drop(stdout);
     let out = child.wait_with_output().context("git did not finish")?;
     let err_bytes = err_reader
@@ -1121,9 +1119,33 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
             Ok(_) => {
                 header.push(byte[0]);
                 if header.len() > RECORD_HEADER_CAP {
-                    // Keep the stream aligned for the records that follow:
-                    // drain to the newline within a bound (review round 1).
-                    drain_to_newline(stdout, RECORD_READ_CAP)?;
+                    // The rest of the line is drained, keeping the bytes
+                    // (bounded), and the body a sized header names is
+                    // drained too, so the next record still starts at its
+                    // own header (review round 1, round 2 look). A line
+                    // that names no size and is not "missing" leaves the
+                    // stream unresynchronisable: said, and nothing past it
+                    // is read.
+                    let rest = drain_to_newline(stdout, RECORD_READ_CAP)?;
+                    header.extend_from_slice(&rest);
+                    let line = String::from_utf8_lossy(&header).into_owned();
+                    let last = line.rsplit(' ').next().unwrap_or("");
+                    if last != "missing" {
+                        match last.parse::<usize>() {
+                            Ok(size) => {
+                                std::io::copy(
+                                    &mut stdout.by_ref().take((size as u64).saturating_add(1)),
+                                    &mut std::io::sink(),
+                                )
+                                .map_err(|error| format!("draining git cat-file: {error}"))?;
+                            }
+                            Err(_) => {
+                                return Err(format!(
+                                    "{UNRESYNCABLE}: its cat-file header is over the {RECORD_HEADER_CAP} byte bound and names no size"
+                                ));
+                            }
+                        }
+                    }
                     return Err(format!(
                         "its cat-file header is over the {RECORD_HEADER_CAP} byte bound"
                     ));
@@ -1140,7 +1162,7 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
             if size > RECORD_READ_CAP {
                 // Drained in bounded chunks; the record is a said gap.
                 std::io::copy(
-                    &mut stdout.by_ref().take(size as u64 + 1),
+                    &mut stdout.by_ref().take((size as u64).saturating_add(1)),
                     &mut std::io::sink(),
                 )
                 .map_err(|error| format!("draining git cat-file: {error}"))?;
@@ -1173,7 +1195,7 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
             // drained in bounded chunks like an over-cap record.
             if let Some(size) = fields.get(2).and_then(|s| s.parse::<usize>().ok()) {
                 std::io::copy(
-                    &mut stdout.by_ref().take(size as u64 + 1),
+                    &mut stdout.by_ref().take((size as u64).saturating_add(1)),
                     &mut std::io::sink(),
                 )
                 .map_err(|error| format!("draining git cat-file: {error}"))?;
@@ -1225,19 +1247,61 @@ fn bounded_fields(record: &Record) -> Result<(), String> {
     Ok(())
 }
 
-/// Drain to the next newline or EOF within `bound` bytes, so an over-cap
-/// header does not misalign the records that follow it (review round 1).
-fn drain_to_newline(reader: &mut impl std::io::Read, bound: usize) -> Result<(), String> {
+/// Drain to the next newline or EOF within `bound` bytes, returning the
+/// bytes drained (the newline excluded), so an over-cap header does not
+/// misalign the records that follow it and the body it names can be drained
+/// too (review round 1, round 2 look).
+fn drain_to_newline(reader: &mut impl std::io::Read, bound: usize) -> Result<Vec<u8>, String> {
+    let mut drained = Vec::new();
     let mut byte = [0u8; 1];
     for _ in 0..bound {
         match reader.read(&mut byte) {
-            Ok(0) => return Ok(()),
-            Ok(_) if byte[0] == b'\n' => return Ok(()),
-            Ok(_) => {}
+            Ok(0) => return Ok(drained),
+            Ok(_) if byte[0] == b'\n' => return Ok(drained),
+            Ok(_) => drained.push(byte[0]),
             Err(error) => return Err(format!("draining git cat-file: {error}")),
         }
     }
     Err("git cat-file stream is broken past the drain bound".into())
+}
+
+/// Read `reader` to EOF, keeping only the first `cap + 1` bytes for a
+/// diagnostic. The pipe is always drained fully: closing it at the cap
+/// while the writer still writes hands the writer EPIPE and aborts an
+/// otherwise valid operation (review round 2, blocking).
+fn drain_keeping_head(reader: &mut impl std::io::Read, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    {
+        let mut limited = reader.by_ref().take((cap as u64).saturating_add(1));
+        limited.read_to_end(&mut head)?;
+    }
+    std::io::copy(reader, &mut std::io::sink())?;
+    Ok(head)
+}
+
+/// The records of `count` asks, each or the reason it could not be read.
+/// Once the stream is unresynchronisable no further record is read: a
+/// misaligned read could attribute one commit's bytes to another (review
+/// round 2, look).
+fn read_all(stdout: &mut impl std::io::Read, count: usize) -> Vec<Result<Record, String>> {
+    let mut read = Vec::new();
+    let mut broken = false;
+    for _ in 0..count {
+        if broken {
+            read.push(Err(UNRESYNCABLE.to_owned()));
+            continue;
+        }
+        let result = read_record(stdout);
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.starts_with(UNRESYNCABLE))
+        {
+            broken = true;
+        }
+        read.push(result);
+    }
+    read
 }
 
 /// Review round 1 (blocking): the write side obeys the same bounds as the
@@ -2324,6 +2388,73 @@ mod tests {
         assert!(error.contains("header"), "{error}");
         let record = read_record(&mut cursor).unwrap();
         assert_eq!(record.person.name, "ada");
+    }
+
+    /// Review round 2 (look): an over-cap header that names a size has its
+    /// body drained too, so the record after it still parses. The body
+    /// drain removed, the second read misaligns and this test goes red.
+    #[test]
+    fn an_over_cap_sized_header_drains_its_body_too() {
+        let body = record_json("ada");
+        let mut stream = Vec::new();
+        stream.extend_from_slice(
+            format!("{} blob {}\n", "a".repeat(RECORD_HEADER_CAP), body.len()).as_bytes(),
+        );
+        stream.extend_from_slice(body.as_bytes());
+        stream.push(b'\n');
+        stream.extend_from_slice(&cat_file_stream(&[record_json("grace")]));
+        let mut cursor = std::io::Cursor::new(stream);
+        let error = read_record(&mut cursor).unwrap_err();
+        assert!(error.contains("header"), "{error}");
+        assert!(!error.starts_with(UNRESYNCABLE), "{error}");
+        let record = read_record(&mut cursor).unwrap();
+        assert_eq!(record.person.name, "grace");
+    }
+
+    /// Review round 2 (look): once a header leaves the stream
+    /// unresynchronisable, no further record is read — a misaligned read
+    /// could attribute one commit's bytes to another. The stop removed, the
+    /// records after it parse and this test goes red.
+    #[test]
+    fn an_unresynchronisable_stream_reads_no_further() {
+        let mut stream = vec![b'x'; RECORD_HEADER_CAP + 2];
+        stream.push(b'\n');
+        stream.extend_from_slice(&cat_file_stream(&[
+            record_json("ada"),
+            record_json("grace"),
+        ]));
+        let mut cursor = std::io::Cursor::new(stream);
+        let read = read_all(&mut cursor, 3);
+        assert_eq!(read.len(), 3);
+        assert!(read[0].as_ref().unwrap_err().starts_with(UNRESYNCABLE));
+        assert_eq!(read[1].as_ref().unwrap_err().as_str(), UNRESYNCABLE);
+        assert_eq!(read[2].as_ref().unwrap_err().as_str(), UNRESYNCABLE);
+    }
+
+    /// Review round 2 (blocking): git's stderr is drained to EOF, not
+    /// closed at the cap — a writer that out-writes the cap finishes
+    /// without EPIPE. The drain past the cap removed, the writer takes
+    /// EPIPE and this test goes red.
+    #[cfg(unix)]
+    #[test]
+    fn a_verbose_stderr_is_drained_to_eof_past_the_cap() {
+        use std::os::unix::net::UnixStream;
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let total = STDERR_CAP * 16;
+        let write = std::thread::spawn(move || {
+            let chunk = [b'x'; 4096];
+            let mut written = 0usize;
+            while written < total {
+                writer.write_all(&chunk).unwrap();
+                written += chunk.len();
+            }
+            written
+        });
+        let mut reader = reader;
+        let head = drain_keeping_head(&mut reader, STDERR_CAP).unwrap();
+        drop(reader);
+        assert_eq!(head.len(), STDERR_CAP + 1);
+        assert_eq!(write.join().unwrap(), total);
     }
 
     /// Review round 1 (look): an over-long schema is a said field-bound gap,
