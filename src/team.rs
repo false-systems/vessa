@@ -1125,8 +1125,12 @@ fn read_record(stdout: &mut impl std::io::Read) -> Result<Record, String> {
                     // own header (review round 1, round 2 look). A line
                     // that names no size and is not "missing" leaves the
                     // stream unresynchronisable: said, and nothing past it
-                    // is read.
-                    let rest = drain_to_newline(stdout, RECORD_READ_CAP)?;
+                    // is read. A drain that fails — the line runs past the
+                    // drain bound or the stream errors mid-line — leaves
+                    // the position inside the header, just as
+                    // unresynchronisable (review round 3, look).
+                    let rest = drain_to_newline(stdout, RECORD_READ_CAP)
+                        .map_err(|error| format!("{UNRESYNCABLE}: {error}"))?;
                     header.extend_from_slice(&rest);
                     let line = String::from_utf8_lossy(&header).into_owned();
                     let last = line.rsplit(' ').next().unwrap_or("");
@@ -2429,6 +2433,21 @@ mod tests {
         assert!(read[0].as_ref().unwrap_err().starts_with(UNRESYNCABLE));
         assert_eq!(read[1].as_ref().unwrap_err().as_str(), UNRESYNCABLE);
         assert_eq!(read[2].as_ref().unwrap_err().as_str(), UNRESYNCABLE);
+    }
+
+    /// Review round 3 (look): an over-cap header whose line runs past the
+    /// drain bound fails the drain inside the header, which is just as
+    /// unresynchronisable — no further record is read. The marker removed,
+    /// the next read misaligns into the following record and this test goes
+    /// red.
+    #[test]
+    fn a_header_past_the_drain_bound_reads_no_further() {
+        let mut stream = vec![b'x'; RECORD_HEADER_CAP + 2 + RECORD_READ_CAP + 1];
+        stream.extend_from_slice(&cat_file_stream(&[record_json("ada")]));
+        let mut cursor = std::io::Cursor::new(stream);
+        let read = read_all(&mut cursor, 2);
+        assert!(read[0].as_ref().unwrap_err().starts_with(UNRESYNCABLE));
+        assert_eq!(read[1].as_ref().unwrap_err().as_str(), UNRESYNCABLE);
     }
 
     /// Review round 2 (blocking): git's stderr is drained to EOF, not
