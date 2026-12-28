@@ -234,7 +234,11 @@ stdout. The global input, session, agent and JSON options do not apply.
 The first worktree named per Git clone (default: here) sets the current
 branch. Vessa asks `toimija sessions --json` for sessions and overlap
 notices, and `sykli status --json` for current and ahead branches against
-the last fetched base. It does not fetch. Failures, review and approval
+the last fetched base. The `toimija sessions --json` answer is dual-read
+(E-11, the owner's OQ-5 answer): the unversioned document toimija emits
+today, and the versioned one naming `"schema": "toimija-sessions.v1"`; a
+document naming any other schema is a said gap, never parsed field by
+field. It does not fetch. Failures, review and approval
 requests appear above branch details. Pending proposals come from
 `ohjaa review --list --json` **across the machine**, not just these clones.
 Nothing is reviewed, approved or run on your behalf.
@@ -355,7 +359,7 @@ vessa digest --json         # the vessa-digest.v2 record, nothing kept
 ```
 
 `collect` writes one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-(`vessa-collected.v3`): every session of the last seven days with its
+(`vessa-collected.v4`; a v3 snapshot is read as legacy, said): every session of the last seven days with its
 subagents and latest observed activity, plus source warnings and the number
 of sessions no record places in time. One
 collect runs at a time, under `collect.lock`. On supported Unix platforms,
@@ -622,7 +626,8 @@ prompt a program sent. `subagent` marks a Claude Code subagent.
 **`coverage`** says what was read and why each other user turn is not
 listed. `user_turns` equals `human` plus every count in `excluded` plus
 `earlier` and `undated` (with `--since`: a message at or before it, or with
-no time). Codex subagent transcripts are counted in `subagent_transcripts`
+no time), plus `later` with `--commit` (a message after the commit's
+window). Codex subagent transcripts are counted in `subagent_transcripts`
 and not read. With `--since`, transcripts last written before it are counted
 in `unmodified_transcripts` and not read; an opencode store holds every
 session, so its sessions are placed by their newest message instead. `gaps`
@@ -767,11 +772,20 @@ harness's words:
   The transcript does not say who wrote the task: a person who ran the
   launcher, or an agent that launched the session for one.
 
-The briefing in a launch prompt starts in one of two ways:
+The briefing in a launch prompt starts in one of three ways:
 
 - At the first line that, trimmed of whitespace, opens with
-  `<!-- ohjaa-briefing ` and closes with `-->`. The version in the line does
-  not matter. The same text inside a longer line does not count.
+  `<!-- ohjaa:knowledge begin` and closes with `-->` — the markers ohjaa
+  actually writes to open a block it owns (both `brief --write`'s and
+  `ohjaa apply`'s begin lines open so, ohjaa src/knowledge.rs
+  BLOCK_PREFIX; WP-12-V, the owner's OQ-4 answer). Only the first such
+  whole line counts: the same text inside a longer line, or quoted again
+  later in the briefing, does not.
+- Legacy dual-read: at the first line that opens with the old
+  `<!-- ohjaa-briefing ` and closes with `-->`, which no current ohjaa
+  emits but transcripts written against it still carry. The version in
+  the line does not matter. The same text inside a longer line does not
+  count.
 - Where there is no such line, at the first of these openings after a blank
   line: `FLAG: `, `Validation here (sykli's word, …`,
   `STILL RUNNING: session `, `ORPHANED: session `, `WARNING from `,
@@ -1227,3 +1241,10 @@ sensitive text has been removed.
 Use synthetic fixtures only. Run `cargo fmt --check`,
 `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`
 and `cargo run --locked -- sessions --input examples/pi.jsonl`.
+
+The versioned JSON contracts vessa emits are specified in `docs/contracts/`:
+[vessa-digest.v2](contracts/vessa-digest.v2.md),
+[vessa-digest-cursor.v2](contracts/vessa-digest-cursor.v2.md),
+[vessa-collected.v4](contracts/vessa-collected.v4.md),
+[vessa-team-trace.v1](contracts/vessa-team-trace.v1.md) and
+[vessa-messages.v1](contracts/vessa-messages.v1.md) (WP-12-V).

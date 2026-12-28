@@ -4,7 +4,8 @@
 //! The human view ohjaa once kept moved here with its 0.9.0 cut, as its
 //! step 5 names vessa the home. `collect` gathers what a digest wants into
 //! one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-//! (`vessa-collected.v3`), under `collect.lock`, one collect at a time: the
+//! (`vessa-collected.v4`; a v3 snapshot is read as legacy), under
+//! `collect.lock`, one collect at a time: the
 //! sessions of the last seven days, each with its subagents, its activity and
 //! the last time a record names, and the sources' warnings. Beyond the
 //! session folders every vessa command reads, it asks other programs for
@@ -24,7 +25,8 @@
 //! at most ten seconds, then shows the snapshot it has while the collect
 //! goes on. `--json` prints `vessa-digest.v2` and changes nothing.
 //!
-//! The digest's cursor (`vessa/digest.json`, `vessa-digest-cursor.v1`)
+//! The digest's cursor (`vessa/digest.json`, `vessa-digest-cursor.v2`; a
+//! v1 cursor imports as legacy)
 //! moves only when a person at a terminal reads a full digest: an agent's
 //! shell may run the command, and `--since` answers a question rather than
 //! catching up, so neither moves it. Exit codes: 0 everything could be

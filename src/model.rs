@@ -291,7 +291,8 @@ pub struct Coverage {
     pub subagent_transcripts: usize,
     /// Transcripts last modified before `since`, not read.
     pub unmodified_transcripts: usize,
-    /// User turns read: `human`, `excluded`, `earlier` and `undated` sum to it.
+    /// User turns read: `human`, `excluded`, `earlier`, `undated` and (with
+    /// `until`) `later` sum to it.
     pub user_turns: usize,
     /// Messages listed.
     pub human: usize,
