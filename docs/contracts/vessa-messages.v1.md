@@ -56,11 +56,11 @@ many it gave).
 
 `transcripts`, `subagent_transcripts` (Codex subagent transcripts, counted and not read),
 `unmodified_transcripts` (last written before `--since`, not read), `user_turns` (equals `human`
-plus every count in `excluded` plus `earlier` and `undated`), `human` (messages listed),
-`excluded` (`{ rule: count }` — why each other user turn is not listed), `since`, `until` and
-`later` (with `--commit`: the window's inclusive end and the messages after it), `undated`
-(messages with no time), `gaps` (sources vessa knows of and does not read — empty, because
-vessa reads every source it knows of) and `limitations`.
+plus every count in `excluded` plus `earlier`, `undated` and — with `--commit` — `later`),
+`human` (messages listed), `excluded` (`{ rule: count }` — why each other user turn is not
+listed), `since`, `until` and `later` (with `--commit`: the window's inclusive end and the
+messages after it), `undated` (messages with no time), `gaps` (sources vessa knows of and does
+not read — empty, because vessa reads every source it knows of) and `limitations`.
 
 ## The `task` kind and ohjaa's briefing markers (WP-12-V, the owner's OQ-4 answer)
 
@@ -82,11 +82,15 @@ the sentinel openers and closes `-->`, in this order of authority:
 
 ## Migration and legacy
 
-None registered for the document itself. `messages` reads no ohjaa export except an explicit
-`ohjaa-sessions.v1` file given via `--input`, which links session records by exact agent +
-session ID match only (register E-17; unmatched or unreadable records produce warnings, never
-guesses). Exit 4 means the list is partial (a source warning, a gap or a session limitation,
-each printed to stderr); a run that fails writes no partial document and exits 1.
+None registered for the document itself. An explicit `ohjaa-sessions.v1` file given via
+`--input` links session IDs by exact agent + session ID match only (register E-17; unmatched or
+unreadable records produce warnings, never guesses) — but `messages` reads no export: a `.json`
+file of linked records holds no messages and is skipped with a said warning (vessa
+`src/import.rs:1442-1448`). Exit 4 means the list is partial (a source warning, a gap or a
+session limitation, each printed to stderr). A run that fails exits 1 and never leaves a
+document that reads as complete: one that fails before its first message leaves stdout empty;
+one that fails after ends the document with `error` in place of `sessions`, `coverage` and
+`warnings`, so its messages are only those read before the failure.
 
 ## Reads (read scope — the owner's OQ-7 answer, WP-12-V)
 
@@ -98,7 +102,8 @@ each printed to stderr); a run that fails writes no partial document and exits 1
   or, for a session launched outside any repository, `TOIMIJA_STATE_DIR` (vessa
   `src/hook.rs:493-511`) — a cross-boundary read registered per the owner's OQ-7 answer; an
   unresolvable marker withholds the trailers, never invents them.
-- An explicit **`ohjaa-sessions.v1` export** given via `--input`, for linking only (above).
+- An explicit **`ohjaa-sessions.v1` export** given via `--input`, for session-ID linking only;
+  `messages` itself reads no export (above).
 
 ## Rules a consumer relies on
 

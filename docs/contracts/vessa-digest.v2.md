@@ -75,10 +75,12 @@ the verdict says. `traces` and `trace_warning` carry the clone's retained trace 
 ## `now`
 
 `owners` (the GitHub owners asked, from the repositories' `origin`; empty when no repository of
-the work has its origin on GitHub — then nothing is asked), `pull_requests` (latest change
-first: `repository` as `owner/name`, `number`, `author`, `draft`, `title`, `updated_at`, `url`;
-20 shown, the rest counted in `more`), `total` (GitHub's count; null when not read) and
-`warning` (why GitHub was not read). GitHub not read is a gap, exit 4 — never "none open".
+the work has its origin on GitHub — then nothing is asked), `pull_requests` (what one GitHub
+search page returned, up to 100, latest change first: `repository` as `owner/name`, `number`,
+`author`, `draft`, `title`, `updated_at`, `url` — the human-readable digest lists 20 of them and
+counts the rest, but that limit is the text view's, not the JSON's), `more` (GitHub had more
+than the page asked for), `total` (GitHub's count; null when not read) and `warning` (why
+GitHub was not read). GitHub not read is a gap, exit 4 — never "none open".
 
 ## Migration and legacy (ratified WP-10 record, 2026-12-28)
 
