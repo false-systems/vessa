@@ -239,6 +239,16 @@ impl Snapshot {
     }
 
     fn sessions(&mut self, repo: &str, v: &Value) -> Option<()> {
+        // E-11, the owner's OQ-5 answer (WP-12-V): `toimija sessions
+        // --json` is unversioned today; the versioned form names itself
+        // `"schema": "toimija-sessions.v1"`. Both are read; a document
+        // naming any other schema is one vessa cannot read — the caller
+        // says so as a gap, and no field is parsed from it.
+        if let Some(schema) = v.get("schema") {
+            if schema != "toimija-sessions.v1" {
+                return None;
+            }
+        }
         if v["coverage"]["status"] != "available" {
             let reason = v["coverage"]["reason"]
                 .as_str()
@@ -497,5 +507,32 @@ mod tests {
         assert_eq!(s.attention.len(), 3);
         assert!(s.attention[0].urgent);
         assert!(s.gaps.is_empty());
+    }
+
+    #[test]
+    fn sessions_dual_reads_the_unversioned_and_v1_documents() {
+        // E-11, the owner's OQ-5 answer (WP-12-V): the unversioned
+        // document toimija emits today and the versioned
+        // `toimija-sessions.v1` one are both read; any other schema
+        // name — or a schema that is not a string — is refused, never
+        // parsed field by field.
+        let row = || {
+            json!({"coverage":{"status":"available"},"warnings":[],
+            "sessions":[{"id":"100-42","liveness":"active","agent":["demo"]}]})
+        };
+        let mut s = Snapshot::default();
+        assert!(s.sessions("repo", &row()).is_some());
+        let mut versioned = row();
+        versioned["schema"] = json!("toimija-sessions.v1");
+        assert!(s.sessions("repo", &versioned).is_some());
+        assert_eq!(s.sessions.len(), 1);
+        assert!(s.gaps.is_empty());
+        for schema in [json!("toimija-sessions.v2"), json!("other"), json!(42)] {
+            let mut foreign = row();
+            foreign["schema"] = schema;
+            let mut s = Snapshot::default();
+            assert!(s.sessions("repo", &foreign).is_none());
+            assert!(s.sessions.is_empty() && s.gaps.is_empty());
+        }
     }
 }
