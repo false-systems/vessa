@@ -106,15 +106,16 @@ const LINE_SCHEMA: &str = "vessa-line.v2";
 /// How long a collect's word on what waits still rides the line.
 const WAITING_WITHIN: chrono::TimeDelta = chrono::TimeDelta::seconds(12 * 3_600);
 
-/// Now, as an RFC 3339 UTC time: the crate's clock-less chrono builds
-/// `now` from the system clock, as `--since` does.
-pub(crate) fn now() -> chrono::DateTime<chrono::Utc> {
+/// Now, as a UTC time, when the system clock can say one: the crate's
+/// clock-less chrono builds `now` from the system clock, as `--since` does.
+/// A clock before the epoch or out of range is unknown, never a panic —
+/// every caller says the gap instead (CUR-008).
+pub(crate) fn now() -> Option<chrono::DateTime<chrono::Utc>> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("the system clock is before the epoch")
+        .ok()?
         .as_secs();
-    chrono::DateTime::from_timestamp(i64::try_from(seconds).expect("the clock is in range"), 0)
-        .expect("the clock is in range")
+    chrono::DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0)
 }
 
 /// Run `vessa line`. Always exits 0: a line that cannot be worked out says
@@ -124,7 +125,15 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
         // An agent's shell gets no line, whatever it asks for.
         return Ok(0);
     }
-    let today = now().date_naive();
+    let Some(now) = now() else {
+        // The clock is unavailable: the line cannot be placed in a day, so
+        // it says so and shows nothing, and still exits 0 (CUR-008).
+        eprintln!(
+            "vessa line: the system clock is unavailable, so the line cannot be placed in time; nothing is shown"
+        );
+        return Ok(0);
+    };
+    let today = now.date_naive();
     let (of_the_day, read) = match of_the_day(paths, today) {
         Ok(found) => found,
         Err(error) => {
@@ -156,7 +165,7 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
     if !always && !std::io::stdout().is_terminal() {
         return Ok(0);
     }
-    let shown_at = now().to_rfc3339();
+    let shown_at = now.to_rfc3339();
     // What waits for the person rides the line, from the last collect: the
     // terminal opening is where the person actually looks. No process is
     // started here; a snapshot older than half a day says nothing, and the
@@ -168,7 +177,7 @@ pub fn run(paths: &[PathBuf], warnings: &[String], json: bool, always: bool) -> 
     if let Some(snapshot) = crate::digest::read_snapshot() {
         let fresh = chrono::DateTime::parse_from_rfc3339(&snapshot.at)
             .ok()
-            .is_some_and(|at| now() - at.with_timezone(&chrono::Utc) < WAITING_WITHIN);
+            .is_some_and(|at| now - at.with_timezone(&chrono::Utc) < WAITING_WITHIN);
         // Not all read is said, never read as nothing waiting: the count
         // of what was read is a floor.
         match (fresh, snapshot.waiting_unread.is_some(), snapshot.waiting) {
@@ -297,7 +306,10 @@ fn state_dir() -> Option<PathBuf> {
     }
 }
 
-/// The cursor, when there is one that says what it is.
+/// The cursor, when there is one that says what it is. A cursor that cannot
+/// be read, or whose schema is not this one's, is said and treated as
+/// absent — never silently (CUR-006) — and never fatal: a terminal opens
+/// whatever happened.
 fn cursor() -> Result<Option<Cursor>> {
     let Some(dir) = state_dir() else {
         return Ok(None);
@@ -312,8 +324,19 @@ fn cursor() -> Result<Option<Cursor>> {
     if read.is_empty() {
         return Ok(None);
     }
-    let cursor: Cursor = serde_json::from_str(&read)?;
+    let cursor: Cursor = match serde_json::from_str(&read) {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            eprintln!(
+                "vessa line: the cursor is unreadable ({error}); it is treated as absent, and the line is shown as due"
+            );
+            return Ok(None);
+        }
+    };
     if cursor.schema != CURSOR_SCHEMA {
+        eprintln!(
+            "vessa line: the cursor's schema is not {CURSOR_SCHEMA}; it is treated as absent, and the line is shown as due"
+        );
         return Ok(None);
     }
     Ok(Some(cursor))
@@ -335,12 +358,20 @@ fn keep(cursor: &Cursor) {
         eprintln!("vessa line: neither XDG_STATE_HOME nor HOME names a state directory; the line is not kept");
         return;
     };
-    if let Err(error) = std::fs::create_dir_all(&dir).and_then(|()| {
-        std::fs::write(
-            dir.join("line.json"),
-            serde_json::to_string_pretty(cursor).expect("the cursor serialises"),
-        )
-    }) {
+    // The cursor is published by the same atomic, no-follow write the
+    // snapshot and the digest cursor use: a reader never sees a partial
+    // file, which would read as a corrupt cursor (WP-10, CUR-006).
+    let bytes = match serde_json::to_vec_pretty(cursor) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("vessa line: the cursor does not serialise ({error}); it is not kept");
+            return;
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(&dir)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| crate::digest::write(&dir.join("line.json"), &bytes))
+    {
         eprintln!(
             "vessa line: the cursor is not kept ({}): {error}",
             dir.join("line.json").display()
@@ -353,6 +384,10 @@ fn keep(cursor: &Cursor) {
         "line": cursor.line,
     });
     use std::io::Write;
+    // The log stays one O_APPEND write per line: two terminals opening at
+    // once cannot interleave a line, which a read-concat-rename between them
+    // could lose. No program reads the log back, so a crash mid-write can at
+    // worst leave a partial last line for a person to see.
     let append = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
