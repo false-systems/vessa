@@ -490,12 +490,17 @@ record. A refresh that ended without a snapshot or could not start is a
 gap (exit 4, `not all read: no fresh snapshot`); one still running is
 not, and the snapshot's own gaps decide the exit. The cursor
 (`vessa/digest.json`, `vessa-digest-cursor.v2`) is a frontier, not a
-timestamp (WP-10, CUR-001..CUR-008): `shown` holds the stable identities
-(`<agent>/<id>`) of the sessions already rendered, and `high_water` is the
-snapshot time they were proven against — never the run's wall clock, which
-is what used to leave activity falling between windows and duplicate the
-overlap. Catch-up skips what the frontier already showed and says when
-nothing is new; a question asked with `--since` shows its whole window,
+timestamp (WP-10, CUR-001..CUR-008): `shown` maps each shown session's
+stable identity (`<agent>/<id>`) to the activity time it was shown at, and
+`high_water` is the snapshot time they were proven against — never the
+run's wall clock, which is what used to leave activity falling between
+windows and duplicate the overlap. Catch-up skips what the frontier
+already showed at that activity time or later — a session whose activity
+has advanced past it is new and shown again — looks back over the
+`LIVE_WITHIN` overlap so a session first appearing just before the
+high-water mark is not skipped, and says when nothing is new; activity
+older than the lookback that was never shown is said as such, never
+silently skipped. A question asked with `--since` shows its whole window,
 reads no cursor and moves none. The frontier moves only when a person at
 a terminal catches up over a complete digest, and only after the digest
 reached the terminal: a render that fails is said and leaves the cursor
@@ -507,13 +512,22 @@ v1 cursor imports as legacy with its limitation said (sessions before its
 time are not replayed); one ahead of the snapshot is a said gap, frozen,
 never blindly rewound. A corrupt or foreign-schema cursor or snapshot is
 unreadable, never absent: it is said, exits 4, and freezes the cursor,
-where the old code would have silently shrunk the window to a day. The
+where the old code would have silently shrunk the window to a day. An
+unreadable snapshot is never overwritten by an automatic collect — that
+would silently heal over the evidence — and the advancing path holds a
+lock (`digest.lock`) from before the cursor is read until after it is
+written, so two terminal digests cannot overwrite each other's frontier;
+one that cannot take the lock renders but moves nothing, and says so. The
 snapshot is `vessa-collected.v4`: each session carries its stable `key`,
 and `dropped_older` counts the sessions age dropped, so the snapshot's
 coverage is known; a v3 snapshot is read as legacy with what it did not
 count said. The JSON record keeps `since` and adds `already_shown`,
-`dropped_older` and `cursor_import`; catch-up JSON lists what the
-frontier has not shown, and `--since` JSON the whole window. `--agent` and
+`earlier_unshown`, `dropped_older` (null when a legacy snapshot did not
+count them — unknown, never zero), `cursor_import` and `cursor_gap`;
+catch-up JSON lists what the frontier has not shown, and `--since` JSON
+the whole window. Gap accounting covers the whole window, not only what
+is new: a session already shown that has become partially readable still
+makes the digest partial. `--agent` and
 `--session` are refused for `line`, `collect` and `digest` with a usage
 error (exit 2): those commands read every agent's folders, and a selector
 they would silently ignore is never accepted (CUR-007). `--input` stays
