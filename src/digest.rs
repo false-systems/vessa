@@ -255,6 +255,11 @@ struct Cursor {
     #[serde(default)]
     shown: std::collections::BTreeMap<String, String>,
     high_water: String,
+    /// The floor a legacy v1 import started from: the lookback overlap
+    /// never reaches before it, so importing never replays what the
+    /// migration promised not to replay.
+    #[serde(default)]
+    not_before: Option<String>,
 }
 
 /// What reading the cursor found. A corrupt or foreign-schema cursor is
@@ -746,18 +751,30 @@ fn digest_inner(
     let advancing_path = since.is_none() && tty && watching && !json;
     #[cfg(unix)]
     let (cursor_lock, cursor_lock_note): (Option<Lock>, Option<String>) = if advancing_path {
-        match Lock::take(&dir.join("digest.lock"), true) {
-            Ok(Some(lock)) => (Some(lock), None),
-            Ok(None) => (
-                None,
-                Some("another digest holds the cursor lock; this one moved nothing".to_owned()),
-            ),
+        // The state directory may not exist yet on a fresh installation;
+        // the lock's file is created inside it, so the directory is made
+        // first — the advancing path is a person catching up, and a collect
+        // would create it anyway.
+        match std::fs::create_dir_all(dir) {
             Err(error) => (
                 None,
                 Some(format!(
-                    "the cursor lock cannot be taken ({error:#}); this digest moved nothing"
+                    "the state directory cannot be made ({error:#}); this digest moved nothing"
                 )),
             ),
+            Ok(()) => match Lock::take(&dir.join("digest.lock"), true) {
+                Ok(Some(lock)) => (Some(lock), None),
+                Ok(None) => (
+                    None,
+                    Some("another digest holds the cursor lock; this one moved nothing".to_owned()),
+                ),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "the cursor lock cannot be taken ({error:#}); this digest moved nothing"
+                    )),
+                ),
+            },
         }
     } else {
         (None, None)
@@ -892,12 +909,14 @@ fn digest_inner(
     let mut frontier: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>> =
         std::collections::BTreeMap::new();
     let mut high_water: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut not_before: Option<String> = None;
     let from = match since.map(crate::since).transpose()? {
         Some(from) => from.with_timezone(&chrono::Utc),
         None => match read_cursor(dir) {
             CursorState::Absent => now - FIRST_WINDOW,
             CursorState::Current(cursor) => match parse(&cursor.high_water) {
                 Some(at) => {
+                    not_before = cursor.not_before.clone();
                     for (key, shown_at) in &cursor.shown {
                         match parse(shown_at) {
                             Some(shown_at) => {
@@ -916,7 +935,23 @@ fn digest_inner(
                     // mark (created during a collect's scan, resumed from an
                     // older file) is shown now, not skipped forever. What the
                     // frontier already showed there is deduplicated below.
-                    at - LIVE_WITHIN
+                    // The lookback never reaches before a legacy import's
+                    // floor, so the migration replays nothing it promised
+                    // not to.
+                    let lookback = at - LIVE_WITHIN;
+                    match &not_before {
+                        Some(floor) => match parse(floor) {
+                            Some(floor) => lookback.max(floor),
+                            None => {
+                                cursor_gap = Some(
+                                    "the cursor's import floor is unreadable; the cursor is frozen"
+                                        .to_owned(),
+                                );
+                                lookback
+                            }
+                        },
+                        None => lookback,
+                    }
                 }
                 None => {
                     cursor_gap = Some(
@@ -929,6 +964,7 @@ fn digest_inner(
             CursorState::Legacy(at) => match parse(&at) {
                 Some(at) => {
                     legacy_import = Some(at.to_rfc3339());
+                    not_before = Some(at.to_rfc3339());
                     high_water = Some(at);
                     at
                 }
@@ -1191,6 +1227,7 @@ fn digest_inner(
         "dropped_older": collected.dropped_older,
         "cursor_import": legacy_import,
         "cursor_gap": cursor_gap.as_deref(),
+        "gaps": gaps.as_str(),
         "sessions": candidates.iter().map(|(session, _)| serde_json::json!({
             "agent": session.agent, "id": session.id, "key": session.key,
             "started_at": session.started_at, "last_at": session.last_at,
@@ -1252,6 +1289,7 @@ fn digest_inner(
                 schema: CURSOR_SCHEMA.to_owned(),
                 shown,
                 high_water: as_of.to_rfc3339(),
+                not_before: not_before.clone(),
             })
         })
         .transpose()?;
@@ -4395,6 +4433,122 @@ mod cursor_tests {
         );
         assert!(cursor_file(&dir).is_none(), "the frontier did not move");
         drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: on a fresh installation the state directory does not
+    /// exist when the lock is taken; the advancing path makes it first, so
+    /// the first terminal digest after a collect can advance.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_state_directory_is_made_for_the_cursor_lock() {
+        let root = temp("review-fresh");
+        let dir = root.join("state");
+        assert!(!dir.exists());
+        let mut out = Vec::new();
+        // No snapshot yet: the digest says so and exits 4, but the advancing
+        // path has made the directory for its lock.
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the digest runs");
+        assert_eq!(code, 4);
+        assert!(
+            dir.exists(),
+            "the advancing path makes the state directory for its lock"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Review finding: a legacy import less than the lookback before the
+    /// snapshot must not replay sessions before the imported time on the
+    /// next catch-up; the cursor keeps the import floor.
+    #[test]
+    fn a_legacy_import_floor_survives_the_lookback() {
+        let dir = temp("review-floor");
+        // The snapshot is ten minutes after the legacy cursor: the lookback
+        // would reach before it without the floor.
+        snapshot(
+            &dir,
+            at(0),
+            &[
+                ("claude", "old", at(-20), "/work/old"),
+                ("claude", "new", at(-5), "/work/new"),
+            ],
+            0,
+        );
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-digest-cursor.v1", "at": at(-10).to_rfc3339(),
+                "shown_at": at(-10).to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // The import itself starts exactly at the legacy time.
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            !text.contains(
+                "old
+"
+            ),
+            "before the floor: {text}"
+        );
+        assert!(text.contains("new"), "{text}");
+        let cursor = cursor_file(&dir).unwrap();
+        assert_eq!(cursor["not_before"], at(-10).to_rfc3339());
+        // The next catch-up looks back, but not before the floor: the old
+        // session is not replayed.
+        let (code, text) = run(&dir, at(10), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            !text.contains(
+                "old
+"
+            ),
+            "the floor holds against the lookback: {text}"
+        );
+        assert!(text.contains("no new sessions"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: the JSON record carries the said gaps, so a partial
+    /// result is explained for machine consumers too.
+    #[test]
+    fn json_carries_the_said_gaps() {
+        let dir = temp("review-gaps");
+        snapshot(&dir, at(0), &[("claude", "a", at(-10), "/work/alpha")], 1);
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            false,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 4);
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            record["gaps"]
+                .as_str()
+                .is_some_and(|gaps| gaps.contains("not placed in time")),
+            "the record says why it is partial: {record}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

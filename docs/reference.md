@@ -517,7 +517,12 @@ unreadable snapshot is never overwritten by an automatic collect — that
 would silently heal over the evidence — and the advancing path holds a
 lock (`digest.lock`) from before the cursor is read until after it is
 written, so two terminal digests cannot overwrite each other's frontier;
-one that cannot take the lock renders but moves nothing, and says so. The
+one that cannot take the lock renders but moves nothing, and says so; the
+state directory is made first, so a fresh installation can advance. A
+legacy import's floor (not_before) is kept in the cursor, and the
+lookback never reaches before it, so the migration replays nothing it
+promised not to. The JSON record also carries gaps, the said gaps, so a
+partial result is explained for machine consumers. The
 snapshot is `vessa-collected.v4`: each session carries its stable `key`,
 and `dropped_older` counts the sessions age dropped, so the snapshot's
 coverage is known; a v3 snapshot is read as legacy with what it did not
