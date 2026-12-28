@@ -65,28 +65,30 @@ not read — empty, because vessa reads every source it knows of) and `limitatio
 ## The `task` kind and ohjaa's briefing markers (WP-12-V, the owner's OQ-4 answer)
 
 A launch prompt's `task` is what lies between the last `Task:` line and ohjaa's briefing. The
-briefing's start is marked by a **whole marker line** (after trimming) that opens with one of
-the sentinel openers and closes `-->`, in this order of authority:
+briefing's start is the **first whole marker line** (after trimming) that closes `-->` and
+opens with either sentinel opener, whichever comes first in the text:
 
-1. **ohjaa's actual block markers** — a line opening `<!-- ohjaa:knowledge begin` (ohjaa
-   `src/knowledge.rs` BLOCK_PREFIX: both `brief --write`'s BLOCK_BEGIN and the `ohjaa apply`
-   INSTRUCTIONS_BEGIN open so). Only the first whole marker line ends the task; a marker
-   quoted later in the briefing does not move the end, and a marker mentioned inside a line of
-   the task is the person's words.
-2. **Legacy dual-read** — the old `<!-- ohjaa-briefing … -->` opener, which no current ohjaa
-   emits, is still read, so a transcript written against it keeps its task cut.
-3. **No marker line** — the first of ohjaa's briefing part-openings after a blank line ends
-   the task (`FLAG: `, `Knowledge (ohjaa, knowledge-node.v1):`, `How this session works
-   (ohjaa):`, `System perimeter (derived by ohjaa …`, and the other registered openings, vessa
-   `src/import.rs` BRIEFING); a briefing with no marker can be the task line itself.
+- `<!-- ohjaa:knowledge begin` — **ohjaa's actual block markers** (ohjaa `src/knowledge.rs`
+  BLOCK_PREFIX: both `brief --write`'s BLOCK_BEGIN and the `ohjaa apply` INSTRUCTIONS_BEGIN
+  open so).
+- `<!-- ohjaa-briefing ` — the **legacy opener**, which no current ohjaa emits, still read as
+  dual-read so a transcript written against it keeps its task cut.
+
+Only the first whole marker line ends the task: a marker quoted again later in the briefing
+does not move the end, and a marker mentioned inside a line of the task is the person's words.
+Where there is no marker line at all, the first of ohjaa's briefing part-openings after a
+blank line ends the task instead (`FLAG: `, `Knowledge (ohjaa, knowledge-node.v1):`, `How this
+session works (ohjaa):`, `System perimeter (derived by ohjaa …`, and the other registered
+openings, vessa `src/import.rs` BRIEFING); a briefing with no marker can be the task line
+itself.
 
 ## Migration and legacy
 
-None registered for the document itself. An explicit `ohjaa-sessions.v1` file given via
-`--input` links session IDs by exact agent + session ID match only (register E-17; unmatched or
-unreadable records produce warnings, never guesses) — but `messages` reads no export: a `.json`
-file of linked records holds no messages and is skipped with a said warning (vessa
-`src/import.rs:1442-1448`). Exit 4 means the list is partial (a source warning, a gap or a
+None registered for the document itself. Linked session records (`ohjaa-sessions.v1`, register
+E-17) link session IDs by exact agent + session ID match only, in the commands that read them;
+unmatched or unreadable records produce warnings, never guesses. `messages` reads no export: a
+`.json` file of linked records given via `--input` holds no messages and is skipped with a said
+warning (vessa `src/import.rs:1442-1448`). Exit 4 means the list is partial (a source warning, a gap or a
 session limitation, each printed to stderr). A run that fails exits 1 and never leaves a
 document that reads as complete: one that fails before its first message leaves stdout empty;
 one that fails after ends the document with `error` in place of `sessions`, `coverage` and
@@ -102,8 +104,10 @@ one that fails after ends the document with `error` in place of `sessions`, `cov
   or, for a session launched outside any repository, `TOIMIJA_STATE_DIR` (vessa
   `src/hook.rs:493-511`) — a cross-boundary read registered per the owner's OQ-7 answer; an
   unresolvable marker withholds the trailers, never invents them.
-- An explicit **`ohjaa-sessions.v1` export** given via `--input`, for session-ID linking only;
-  `messages` itself reads no export (above).
+- A **`.json` file of linked session records** (`ohjaa-sessions.v1`) given via `--input` is
+  skipped with a said warning — `messages` reads no export and links no records from one (vessa
+  `src/import.rs:1442-1448`); the linking of linked records belongs to the session-listing
+  commands, not to this contract.
 
 ## Rules a consumer relies on
 
