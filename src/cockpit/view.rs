@@ -13,7 +13,11 @@ fn text(s: &str) -> String {
 }
 
 pub(super) fn html(s: &Snapshot) -> String {
-    let now = crate::line::now();
+    // The clock unavailable is said in the snapshot's own time slot, never
+    // a panic (CUR-008).
+    let now = crate::line::now()
+        .map(|now| now.format("%d %b %Y · %H:%M UTC").to_string())
+        .unwrap_or_else(|| "clock unavailable".to_owned());
     let mut h = format!(
         r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -33,7 +37,7 @@ pub(super) fn html(s: &Snapshot) -> String {
             (n, true) => format!("{n} items need attention"),
             (n, false) => format!("At least {} to check", crate::render::many(n, "item")),
         },
-        now.format("%d %b %Y · %H:%M UTC")
+        now
     );
     if !s.gaps.is_empty() {
         write!(

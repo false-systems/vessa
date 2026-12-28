@@ -3154,3 +3154,31 @@ fn legitimate_ordinary_and_compound_session_ids_are_listed_as_they_are() {
     assert!(!printed.contains("[redacted]"), "{printed}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// CUR-007 (WP-10): a global selector that line, collect and digest do not
+/// honor is refused with a usage error, never silently ignored; `--input`
+/// stays honored, as it names the transcripts to read.
+#[test]
+fn selectors_that_do_not_apply_are_refused_with_usage_exit_2() {
+    for args in [
+        &["digest", "--agent", "claude"][..],
+        &["digest", "--session", "abc"][..],
+        &["collect", "--agent", "claude"][..],
+        &["collect", "--session", "abc"][..],
+        &["line", "--agent", "claude"][..],
+        &["line", "--session", "abc"][..],
+    ] {
+        let out = cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("do not apply"),
+            "{args:?}: the refusal says why: {err}"
+        );
+    }
+}

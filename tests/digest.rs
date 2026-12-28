@@ -135,7 +135,7 @@ fn collect_writes_the_snapshot_and_digest_reads_it() {
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(state.join("vessa/collected.json")).unwrap())
             .unwrap();
-    assert_eq!(snapshot["schema"], "vessa-collected.v3");
+    assert_eq!(snapshot["schema"], "vessa-collected.v4");
     assert_eq!(snapshot["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(snapshot["unplaced"], 0);
     for session in snapshot["sessions"].as_array().unwrap() {
@@ -247,7 +247,7 @@ fn a_stale_snapshot_is_collected_by_the_digest_itself() {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v3",
+            "schema": "vessa-collected.v4",
             "at": chrono::DateTime::from_timestamp(now().timestamp() - 3_600, 0)
                 .unwrap()
                 .to_rfc3339(),
@@ -294,7 +294,7 @@ fn an_hour_old_snapshot(state: &std::path::Path) -> String {
     std::fs::write(
         state.join("vessa/collected.json"),
         serde_json::to_string(&serde_json::json!({
-            "schema": "vessa-collected.v3", "at": an_hour_ago,
+            "schema": "vessa-collected.v4", "at": an_hour_ago,
             "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0,
             "now": {"owners": [], "pull_requests": [], "more": false,
                     "total": null, "warning": null}
@@ -3103,7 +3103,7 @@ fn digest_text_escapes_hostile_cwd_and_warnings_while_json_preserves_data() {
     let warning = format!("source\u{1b}[31m\n\tFORGED-WARNING {key}");
     let at = now().to_rfc3339();
     let snapshot = serde_json::json!({
-        "schema": "vessa-collected.v3",
+        "schema": "vessa-collected.v4",
         "at": at,
         "sessions": [{
             "agent": "claude", "id": "safe", "started_at": at, "last_at": at,
@@ -3190,7 +3190,7 @@ fn legitimate_multiline_tab_and_unicode_survive_text_and_json_projections() {
         })
     };
     let snapshot = serde_json::json!({
-        "schema": "vessa-collected.v3",
+        "schema": "vessa-collected.v4",
         "at": at,
         "sessions": [session(ordinary, cwd), session(&compound, "/work/unicode-δ🙂")],
         "unplaced": 0,
@@ -3256,7 +3256,7 @@ fn legacy_unsafe_snapshot_ids_are_quarantined_without_rewriting_the_snapshot() {
         })
     };
     let snapshot = serde_json::json!({
-        "schema": "vessa-collected.v3",
+        "schema": "vessa-collected.v4",
         "at": at,
         "sessions": [
             session("safe"),
@@ -3852,7 +3852,7 @@ fn a_publication_leftover_is_said_and_left_in_place() {
     let snapshot: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(vessa_dir.join("collected.json")).unwrap())
             .unwrap();
-    assert_eq!(snapshot["schema"], "vessa-collected.v3");
+    assert_eq!(snapshot["schema"], "vessa-collected.v4");
 }
 
 /// WP-07B, LOCK-004 with D-16: a render that cannot reach its output is

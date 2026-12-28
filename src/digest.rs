@@ -44,9 +44,17 @@ use crate::scrub::for_terminal as clean;
 
 /// v2 since the work became one row per clone judged at the remote's
 /// default branch, and what waits unknown when not counted: a v1 snapshot
-/// followed other rules, so it is not read as this one.
-const COLLECTED_SCHEMA: &str = "vessa-collected.v3";
-const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
+/// followed other rules, so it is not read as this one. v4 since each
+/// session carries its stable identity and the snapshot says how many
+/// sessions age dropped: a v3 snapshot is read as legacy, with that said.
+const COLLECTED_SCHEMA: &str = "vessa-collected.v4";
+const LEGACY_COLLECTED_SCHEMA: &str = "vessa-collected.v3";
+/// v2 since the cursor became a frontier: the identities already shown and
+/// the snapshot time they were proven against, not a wall-clock guess. A
+/// v1 cursor imports as legacy, with its limitation said (WP-10, CUR-001..
+/// CUR-008, ratified 2026-12-28).
+const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v2";
+const LEGACY_CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
 /// A digest starts a collect past this age of the snapshot.
 const COLLECTS_AFTER_SECS: i64 = 5 * 60;
 /// How long a digest waits for a collect it started.
@@ -63,12 +71,26 @@ const FIRST_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(86_400);
 pub(crate) struct SnapSession {
     pub agent: String,
     pub id: String,
+    /// The stable identity the digest frontier deduplicates on:
+    /// `<agent>/<id>`, written by the collect that placed the session.
+    /// A legacy snapshot that lacks it has it derived at read time, so an
+    /// old snapshot and a new one agree on what a session is.
+    #[serde(default)]
+    pub key: String,
     pub started_at: Option<String>,
     /// Latest observed activity, independent of model metadata.
     pub last_at: Option<String>,
     pub subagents: usize,
     pub cwd: String,
     pub limitations: usize,
+}
+
+impl SnapSession {
+    /// The identity the frontier knows this session by, derived when a
+    /// legacy snapshot did not carry it.
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
 }
 
 /// The snapshot a collect writes and a digest reads.
@@ -80,6 +102,12 @@ pub(crate) struct Collected {
     /// Sessions read that no record places in time: not in the snapshot,
     /// not hidden either.
     pub unplaced: usize,
+    /// Sessions read but older than the snapshot keeps: not news, but said
+    /// as a count so the snapshot's coverage is known, never guessed.
+    /// `None` when the snapshot did not count them (a legacy v3 one): unknown,
+    /// never zero.
+    #[serde(default)]
+    pub dropped_older: Option<usize>,
     pub warnings: Vec<String>,
     /// The repositories the sessions worked in, each judged by the sykli
     /// of this machine. Absent in an older snapshot: none known then.
@@ -211,12 +239,79 @@ pub(crate) struct EvidenceGap {
     pub message: String,
 }
 
-/// The digest cursor: when a person last read a full digest.
+/// The digest cursor, v2: the frontier of what a person was already shown.
+/// `shown` holds the stable identities of the sessions already rendered;
+/// `high_water` is the snapshot time they were proven against — never the
+/// run's wall clock, which is what left activity falling between windows
+/// (CUR-003). The cursor never moves backwards and never past the snapshot
+/// it was proven against.
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     schema: String,
-    at: String,
-    shown_at: String,
+    /// What was already shown: each session's stable identity, mapped to
+    /// the activity time it was shown at. A session whose activity has
+    /// advanced past that time is new and is shown again — deduplicating
+    /// by identity alone would hide its later activity forever.
+    #[serde(default)]
+    shown: std::collections::BTreeMap<String, String>,
+    high_water: String,
+    /// The floor a legacy v1 import started from: the lookback overlap
+    /// never reaches before it, so importing never replays what the
+    /// migration promised not to replay.
+    #[serde(default)]
+    not_before: Option<String>,
+}
+
+/// What reading the cursor found. A corrupt or foreign-schema cursor is
+/// unreadable, never absent: collapsing it into absent would silently
+/// shrink the window to a day and say nothing (CUR-006).
+enum CursorState {
+    /// No cursor file: a first digest shows the first window.
+    Absent,
+    /// A v2 frontier.
+    Current(Cursor),
+    /// A v1 cursor, which held only a wall-clock time: it imports as a
+    /// window start with an empty frontier, and its limitation is said —
+    /// sessions before its time are not replayed, and a time that was the
+    /// run's clock, not proven coverage, may have skipped some (CUR-005).
+    Legacy(String),
+    /// The file exists but cannot be read as any cursor: said, exit 4,
+    /// frozen.
+    Unreadable(String),
+}
+
+/// Read the cursor, distinguishing absent from unreadable.
+fn read_cursor(dir: &Path) -> CursorState {
+    let path = dir.join("digest.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CursorState::Absent,
+        Err(error) => {
+            return CursorState::Unreadable(format!("{}: {error}", path.display()));
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            return CursorState::Unreadable(format!("{}: {error}", path.display()));
+        }
+    };
+    match value.get("schema").and_then(|schema| schema.as_str()) {
+        Some(CURSOR_SCHEMA) => match serde_json::from_value::<Cursor>(value) {
+            Ok(cursor) => CursorState::Current(cursor),
+            Err(error) => CursorState::Unreadable(format!("{}: {error}", path.display())),
+        },
+        Some(LEGACY_CURSOR_SCHEMA) => match value.get("at").and_then(|at| at.as_str()) {
+            Some(at) => CursorState::Legacy(at.to_owned()),
+            None => {
+                CursorState::Unreadable(format!("{}: a v1 cursor without a time", path.display()))
+            }
+        },
+        Some(other) => {
+            CursorState::Unreadable(format!("{}: unknown schema {other:?}", path.display()))
+        }
+        None => CursorState::Unreadable(format!("{}: no schema", path.display())),
+    }
 }
 
 /// `vessa collect`: gather the snapshot. One at a time; one started by
@@ -247,9 +342,20 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     };
     let mut warnings = warnings.to_vec();
     warnings.extend(report.warnings);
-    let now = line::now();
+    let Some(now) = line::now() else {
+        // The clock is unavailable: no session can be placed in time, so the
+        // collect says so and writes no snapshot, rather than panicking
+        // (CUR-008). A digest that started it reports the refresh failed.
+        if !background {
+            eprintln!(
+                "vessa collect: the system clock is unavailable, so no session can be placed in time; no snapshot was written"
+            );
+        }
+        return Ok(4);
+    };
     let mut sessions = Vec::new();
     let mut unplaced = 0;
+    let mut dropped_older = 0;
     // The folders the snapshot's sessions worked in, an unplaced one's
     // included: the work is theirs, not every transcript's on disk.
     let mut folders: Vec<PathBuf> = Vec::new();
@@ -276,19 +382,24 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             .or_else(|| family.main.started_at.clone())
             .and_then(|at| parse(&at));
         // Not placed in time, or older than the snapshot keeps: the first
-        // is a gap the collect reports; the second is not news.
+        // is a gap the collect reports; the second is not news, but it is
+        // counted, so the snapshot says what its coverage left out.
         match placed {
             None => {
                 unplaced += 1;
                 note(&family);
                 continue;
             }
-            Some(at) if now - at > KEPT => continue,
+            Some(at) if now - at > KEPT => {
+                dropped_older += 1;
+                continue;
+            }
             Some(_) => note(&family),
         }
         sessions.push(SnapSession {
             agent: family.main.agent.clone(),
             id: family.main.id.clone(),
+            key: format!("{}/{}", family.main.agent, family.main.id),
             started_at: family.main.started_at.clone(),
             last_at,
             subagents: family.subagents.len(),
@@ -448,6 +559,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         at: now.to_rfc3339(),
         sessions,
         unplaced,
+        dropped_older: Some(dropped_older),
         warnings,
         repos,
         work_unread,
@@ -464,10 +576,20 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             "vessa: collected {} in {:.1}s; {}",
             crate::render::many(collected.sessions.len(), "session"),
             started.elapsed().as_secs_f64(),
-            if collected.unplaced == 0 {
-                format!("the last {} days", KEPT.num_days())
-            } else {
-                format!("{} more could not be placed in time", collected.unplaced)
+            {
+                let coverage = if collected.unplaced == 0 {
+                    format!("the last {} days", KEPT.num_days())
+                } else {
+                    format!("{} more could not be placed in time", collected.unplaced)
+                };
+                if let Some(dropped) = collected.dropped_older.filter(|n| *n > 0) {
+                    format!(
+                        "{coverage}; {} older than that dropped",
+                        crate::render::many(dropped, "session")
+                    )
+                } else {
+                    coverage
+                }
             }
         );
         for warning in &collected.warnings {
@@ -565,22 +687,131 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     let Some(dir) = state_dir() else {
         anyhow::bail!("neither XDG_STATE_HOME nor HOME names a state directory");
     };
-    let now = line::now();
+    // The probes a test cannot fake are passed in: whether stdout is a
+    // terminal, whether a person (not an agent's shell) is watching, the
+    // clock, and the writer the digest renders to.
+    let tty = std::io::stdout().is_terminal();
+    let watching = line::person_watching(|name| std::env::var_os(name));
+    let mut out = std::io::stdout().lock();
+    digest_inner(
+        &dir,
+        paths,
+        since,
+        no_collect,
+        json,
+        tty,
+        watching,
+        line::now(),
+        &mut out,
+    )
+}
+
+/// The digest, with its environment probed by the caller: `tty` and
+/// `watching` decide whether the frontier may advance, `now` is the one
+/// clock reading the whole run reasons from (CUR-003), and `out` is what
+/// the render writes to — a render that fails leaves the cursor where it
+/// was (CUR-004).
+#[allow(clippy::too_many_arguments)]
+fn digest_inner(
+    dir: &Path,
+    paths: &[PathBuf],
+    since: Option<&str>,
+    no_collect: bool,
+    json: bool,
+    tty: bool,
+    watching: bool,
+    now: Option<chrono::DateTime<chrono::Utc>>,
+    out: &mut dyn std::io::Write,
+) -> Result<i32> {
+    let Some(now) = now else {
+        // The clock is unavailable: no window can be placed in time, so the
+        // digest says so and moves nothing, rather than panicking (CUR-008).
+        if json {
+            let record = serde_json::json!({
+                "schema": "vessa-digest.v2",
+                "collected": false,
+                "clock_unavailable": true,
+            });
+            write_json_digest(out, &record)
+                .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
+        } else {
+            out.write_all(
+                b"vessa digest: the system clock is unavailable, so nothing can be placed in time; the cursor did not move\n",
+            )
+            .and_then(|()| out.flush())
+            .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
+        }
+        return Ok(4);
+    };
+    // Review finding (look): two terminal digests advancing at once could
+    // overwrite each other's frontiers — atomic publication protects the
+    // file, not the read-modify-write sequence. The advancing path holds a
+    // lock from before the cursor is read until after it is written; a
+    // digest that cannot take it renders but moves nothing, and says so.
+    let advancing_path = since.is_none() && tty && watching && !json;
+    #[cfg(unix)]
+    let (cursor_lock, cursor_lock_note): (Option<Lock>, Option<String>) = if advancing_path {
+        // The state directory may not exist yet on a fresh installation;
+        // the lock's file is created inside it, so the directory is made
+        // first — the advancing path is a person catching up, and a collect
+        // would create it anyway.
+        match std::fs::create_dir_all(dir) {
+            Err(error) => (
+                None,
+                Some(format!(
+                    "the state directory cannot be made ({error:#}); this digest moved nothing"
+                )),
+            ),
+            Ok(()) => match Lock::take(&dir.join("digest.lock"), true) {
+                Ok(Some(lock)) => (Some(lock), None),
+                Ok(None) => (
+                    None,
+                    Some("another digest holds the cursor lock; this one moved nothing".to_owned()),
+                ),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "the cursor lock cannot be taken ({error:#}); this digest moved nothing"
+                    )),
+                ),
+            },
+        }
+    } else {
+        (None, None)
+    };
+    #[cfg(not(unix))]
+    let (cursor_lock, cursor_lock_note): (Option<Lock>, Option<String>) = if advancing_path {
+        (
+            None,
+            Some(
+                "the cursor lock is unsupported on this platform; this digest moved nothing"
+                    .to_owned(),
+            ),
+        )
+    } else {
+        (None, None)
+    };
     // What became of a collect this digest started, when its snapshot did
     // not come: none when it came or none was started.
     let mut unfinished: Option<Unfinished> = None;
-    let mut collected = read(&dir);
+    let mut collected = read(dir);
+    // An unreadable snapshot is never overwritten by an automatic collect:
+    // that would silently heal over evidence the digest promised to report
+    // (CUR-006). It is said below; a person runs `vessa collect` or removes
+    // the file.
+    let snapshot_unreadable = matches!(collected, SnapshotState::Unreadable(_));
     if !no_collect
-        && collected.as_ref().is_none_or(|c| {
-            now - parse(&c.at).unwrap_or(now) > chrono::TimeDelta::seconds(COLLECTS_AFTER_SECS)
+        && !snapshot_unreadable
+        && collected.at().is_none_or(|at| {
+            now - parse(at).unwrap_or(now) > chrono::TimeDelta::seconds(COLLECTS_AFTER_SECS)
         })
     {
-        let before = collected.as_ref().map(|c| c.at.clone());
+        let before = collected.at().map(str::to_owned);
         let mut started = start_collect(paths);
         let deadline = std::time::Instant::now() + WAITS;
         loop {
-            collected = read(&dir);
-            if collected.as_ref().map(|c| c.at.clone()) != before {
+            collected = read(dir);
+            if collected.at().map(str::to_owned) != before {
                 break;
             }
             let ended = match &mut started {
@@ -593,8 +824,8 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             // It ended: a snapshot it wrote just before is read once more;
             // else it ended without one.
             if ended {
-                collected = read(&dir);
-                if collected.as_ref().map(|c| c.at.clone()) == before {
+                collected = read(dir);
+                if collected.at().map(str::to_owned) == before {
                     unfinished = Some(Unfinished::Ended);
                 }
                 break;
@@ -613,48 +844,221 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     let refresh_failed = unfinished
         .as_ref()
         .is_some_and(|unfinished| !matches!(unfinished, Unfinished::Running));
-    let Some(collected) = collected else {
-        // Written through an explicit writer, as every render is: a failure
-        // is said, never a panic (D-16).
-        let mut out = std::io::stdout().lock();
-        if json {
-            let record = serde_json::json!({
-                "schema": "vessa-digest.v2",
-                "collected": false,
-                "collect_pending": pending,
-                "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
-            });
-            write_json_digest(&mut out, &record)
-                .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
-        } else {
-            let mut line =
-                "vessa digest: nothing was collected yet; run vessa collect\n".to_owned();
-            if let Some(unfinished) = &unfinished {
-                line.push_str(&clean(&unfinished.said()));
-                line.push('\n');
+    let (collected, legacy_snapshot) = match collected {
+        SnapshotState::Current(collected, legacy) => (collected, legacy),
+        SnapshotState::Absent => {
+            // Written through an explicit writer, as every render is: a
+            // failure is said, never a panic (D-16).
+            if json {
+                let record = serde_json::json!({
+                    "schema": "vessa-digest.v2",
+                    "collected": false,
+                    "collect_pending": pending,
+                    "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
+                });
+                write_json_digest(out, &record)
+                    .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
+            } else {
+                let mut line =
+                    "vessa digest: nothing was collected yet; run vessa collect\n".to_owned();
+                if let Some(unfinished) = &unfinished {
+                    line.push_str(&clean(&unfinished.said()));
+                    line.push('\n');
+                }
+                out.write_all(line.as_bytes())
+                    .and_then(|()| out.flush())
+                    .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
             }
-            out.write_all(line.as_bytes())
-                .and_then(|()| out.flush())
-                .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
+            return Ok(4);
         }
-        return Ok(4);
+        SnapshotState::Unreadable(why) => {
+            // CUR-006: a snapshot that exists but cannot be read is
+            // unreadable, never "nothing collected".
+            if json {
+                let record = serde_json::json!({
+                    "schema": "vessa-digest.v2",
+                    "collected": false,
+                    "snapshot_unreadable": why,
+                    "collect_pending": pending,
+                    "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
+                });
+                write_json_digest(out, &record)
+                    .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
+            } else {
+                let mut line = format!(
+                    "vessa digest: the snapshot is unreadable ({}); run vessa collect to write a fresh one\n",
+                    clean(&why)
+                );
+                if let Some(unfinished) = &unfinished {
+                    line.push_str(&clean(&unfinished.said()));
+                    line.push('\n');
+                }
+                out.write_all(line.as_bytes())
+                    .and_then(|()| out.flush())
+                    .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
+            }
+            return Ok(4);
+        }
     };
     // The window: a question asked with --since, or catch-up from the
-    // cursor, or the first day.
+    // cursor's frontier, or the first day. A question reads no cursor and
+    // moves none; catch-up reads the frontier of what was already shown.
+    let mut cursor_gap: Option<String> = None;
+    let mut legacy_import: Option<String> = None;
+    // The frontier: identity -> the activity time it was shown at.
+    let mut frontier: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>> =
+        std::collections::BTreeMap::new();
+    let mut high_water: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut not_before: Option<String> = None;
     let from = match since.map(crate::since).transpose()? {
         Some(from) => from.with_timezone(&chrono::Utc),
-        None => cursor(&dir)
-            .and_then(|cursor| parse(&cursor.at))
-            .unwrap_or(now - FIRST_WINDOW),
+        None => match read_cursor(dir) {
+            CursorState::Absent => now - FIRST_WINDOW,
+            CursorState::Current(cursor) => match parse(&cursor.high_water) {
+                Some(at) => {
+                    not_before = cursor.not_before.clone();
+                    for (key, shown_at) in &cursor.shown {
+                        match parse(shown_at) {
+                            Some(shown_at) => {
+                                frontier.insert(key.clone(), shown_at);
+                            }
+                            None => {
+                                cursor_gap = Some(format!(
+                                    "the cursor's shown time for {key:?} is unreadable; the cursor is frozen"
+                                ));
+                            }
+                        }
+                    }
+                    high_water = Some(at);
+                    // The window looks back over the overlap: a session that
+                    // first appears with activity just before the high-water
+                    // mark (created during a collect's scan, resumed from an
+                    // older file) is shown now, not skipped forever. What the
+                    // frontier already showed there is deduplicated below.
+                    // The lookback never reaches before a legacy import's
+                    // floor, so the migration replays nothing it promised
+                    // not to.
+                    let lookback = at - LIVE_WITHIN;
+                    match &not_before {
+                        Some(floor) => match parse(floor) {
+                            // A floor after the high-water mark is
+                            // inconsistent state, not a window: the cursor
+                            // is unreadable and frozen, never silently
+                            // excluding new activity (review look).
+                            Some(floor) if floor > at => {
+                                cursor_gap = Some(
+                                    "the cursor's import floor is after its high-water mark; the cursor is inconsistent and frozen"
+                                        .to_owned(),
+                                );
+                                lookback
+                            }
+                            Some(floor) => lookback.max(floor),
+                            None => {
+                                cursor_gap = Some(
+                                    "the cursor's import floor is unreadable; the cursor is frozen"
+                                        .to_owned(),
+                                );
+                                lookback
+                            }
+                        },
+                        None => lookback,
+                    }
+                }
+                None => {
+                    cursor_gap = Some(
+                        "the cursor's high-water time is unreadable; the first window is shown instead, and the cursor is frozen"
+                            .to_owned(),
+                    );
+                    now - FIRST_WINDOW
+                }
+            },
+            CursorState::Legacy(at) => match parse(&at) {
+                Some(at) => {
+                    legacy_import = Some(at.to_rfc3339());
+                    not_before = Some(at.to_rfc3339());
+                    high_water = Some(at);
+                    at
+                }
+                None => {
+                    cursor_gap = Some(
+                        "the legacy cursor's time is unreadable; the first window is shown instead, and the cursor is frozen"
+                            .to_owned(),
+                    );
+                    now - FIRST_WINDOW
+                }
+            },
+            CursorState::Unreadable(why) => {
+                cursor_gap = Some(format!(
+                    "the cursor is unreadable ({why}); the first window is shown instead, and the cursor is frozen"
+                ));
+                now - FIRST_WINDOW
+            }
+        },
     };
-    let as_of = parse(&collected.at).unwrap_or(now);
-    let in_window: Vec<&SnapSession> = collected
+    let as_of = match parse(&collected.at) {
+        Some(as_of) => as_of,
+        None => {
+            cursor_gap = Some(
+                "the snapshot's time is unreadable; the run's clock is used instead, and the cursor is frozen"
+                    .to_owned(),
+            );
+            now
+        }
+    };
+    // A cursor ahead of the snapshot has proven more than the snapshot
+    // holds: say the gap and freeze — never rewind the cursor blindly, and
+    // never preserve the gap silently (CUR-005). Because this is a gap, the
+    // frontier does not advance below.
+    if let Some(high_water) = high_water {
+        if high_water > as_of {
+            cursor_gap = Some(format!(
+                "the cursor ({}) is ahead of the snapshot ({}); nothing new is shown until a fresh collect passes it, and the cursor is frozen — run vessa collect, or remove {} to start over",
+                high_water.to_rfc3339(),
+                collected.at,
+                dir.join("digest.json").display()
+            ));
+        }
+    }
+    // The sessions in the window, each with its time. Catch-up skips what
+    // the frontier already showed — the overlap a wall-clock cursor
+    // duplicated (CUR-001, CUR-002); a question shows the whole window.
+    let in_window: Vec<(&SnapSession, chrono::DateTime<chrono::Utc>)> = collected
         .sessions
         .iter()
-        .filter(|session| {
-            time_of(session).is_some_and(|at| at >= from && at <= as_of + LIVE_WITHIN)
-        })
+        .filter_map(|session| time_of(session).map(|at| (session, at)))
+        .filter(|(_, at)| *at >= from && *at <= as_of + LIVE_WITHIN)
         .collect();
+    // Covered: the frontier showed this session at an activity time at
+    // least as late as its now. Activity advanced past that is new.
+    let covered = |session: &SnapSession, at: chrono::DateTime<chrono::Utc>| {
+        frontier
+            .get(session.key())
+            .is_some_and(|shown_at| *shown_at >= at)
+    };
+    let already_shown = if since.is_none() {
+        in_window
+            .iter()
+            .filter(|(session, at)| covered(session, *at))
+            .count()
+    } else {
+        0
+    };
+    let candidates: Vec<(&SnapSession, chrono::DateTime<chrono::Utc>)> = in_window
+        .iter()
+        .copied()
+        .filter(|(session, at)| since.is_some() || !covered(session, *at))
+        .collect();
+    // A session that first appears with activity before the window (beyond
+    // the lookback) would otherwise be skipped forever: said, never silent.
+    let earlier_unshown = if since.is_none() && high_water.is_some() {
+        collected
+            .sessions
+            .iter()
+            .filter(|session| time_of(session).is_some_and(|at| at < from && !covered(session, at)))
+            .count()
+    } else {
+        0
+    };
     let live: Vec<&SnapSession> = collected
         .sessions
         .iter()
@@ -668,8 +1072,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         .collect();
     let mut text = String::new();
     let mut day = String::new();
-    for session in in_window.iter().rev() {
-        let at = time_of(session).expect("the window filtered on a time");
+    for (session, at) in candidates.iter().rev() {
         let this_day = at.date_naive().to_string();
         if this_day != day {
             day = this_day;
@@ -688,10 +1091,39 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             clean(&session.agent)
         ));
     }
+    // Nothing new is said as that, never as an empty all-clear; a legacy
+    // cursor's import says what it cannot replay.
+    if since.is_none() && candidates.is_empty() && already_shown > 0 {
+        text.push_str(&format!(
+            "\nno new sessions: {} already shown by the last digest\n",
+            crate::render::many(already_shown, "session")
+        ));
+    }
+    if let Some(imported) = &legacy_import {
+        text.push_str(&format!(
+            "\ncursor imported from {LEGACY_CURSOR_SCHEMA}: sessions before {imported} are not replayed, and sessions no record places in time are never covered\n"
+        ));
+    }
+    if legacy_snapshot {
+        // Text mode shows the count of source warnings, not their text, so
+        // the legacy snapshot's limitation is said as its own line.
+        text.push_str(&format!(
+            "\nthe snapshot is legacy {LEGACY_COLLECTED_SCHEMA}: the sessions age dropped are not counted; run vessa collect to refresh it\n"
+        ));
+    }
+    if earlier_unshown > 0 {
+        text.push_str(&format!(
+            "\n{} with activity before this window were not shown before; `vessa sessions` lists them\n",
+            crate::render::many(earlier_unshown, "session")
+        ));
+    }
+    if let Some(note) = &cursor_lock_note {
+        text.push_str(&format!("\n{note}\n"));
+    }
     // Raw agent names are evidence and JSON data. Only the text projection
     // below redacts and escapes them; distinct raw identities are not merged.
     let mut by_agent = std::collections::BTreeMap::<String, usize>::new();
-    for session in &in_window {
+    for (session, _) in &candidates {
         *by_agent.entry(session.agent.clone()).or_default() += 1;
     }
     if !by_agent.is_empty() {
@@ -753,7 +1185,10 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
     }
     // The window's sessions read only in part are gaps too, as they are in
     // `vessa sessions` and the line.
-    let mut gaps = not_read(&collected, in_window.iter().copied());
+    // Gaps are accounted over the whole window, not only what is new: a
+    // session already shown that has become partially readable is still
+    // incomplete evidence, and the digest must not exit 0 over it.
+    let mut gaps = not_read(&collected, in_window.iter().map(|(session, _)| *session));
     if refresh_failed {
         let failed = "no fresh snapshot (said below)";
         gaps = if gaps.is_empty() {
@@ -762,13 +1197,25 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
             format!("{failed}; {gaps}")
         };
     }
+    // A cursor or snapshot anomaly is a gap like any other: said, exit 4,
+    // and — because the frontier advances only over an empty gaps — frozen.
+    if let Some(cursor_gap) = &cursor_gap {
+        gaps = if gaps.is_empty() {
+            cursor_gap.clone()
+        } else {
+            format!("{cursor_gap}; {gaps}")
+        };
+    }
     if !gaps.is_empty() {
         text.push_str(&format!("\nnot all read: {}\n", clean(&gaps)));
     }
     // How old the snapshot is, in whole seconds, by the clock read now,
-    // after any wait: its collect may have begun after `now`. Unknown when
-    // its time cannot be read; below zero only when the clock went back.
-    let age = parse(&collected.at).map(|at| (line::now() - at).num_seconds());
+    // after any wait: its collect may have begun after `now` and written
+    // during it, so this reading is fresh, not the run's first. Unknown
+    // when its time cannot be read or the clock is unavailable; below zero
+    // only when the clock went back.
+    let age =
+        parse(&collected.at).and_then(|at| line::now().map(|fresh| (fresh - at).num_seconds()));
     if let Some(unfinished) = &unfinished {
         text.push_str(&format!(
             "\n{}; this snapshot is from {}\n",
@@ -786,8 +1233,14 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         "snapshot_age_seconds": age,
         "collect_pending": pending,
         "collect_unfinished": unfinished.as_ref().map(Unfinished::said),
-        "sessions": in_window.iter().map(|session| serde_json::json!({
-            "agent": session.agent, "id": session.id,
+        "already_shown": already_shown,
+        "earlier_unshown": earlier_unshown,
+        "dropped_older": collected.dropped_older,
+        "cursor_import": legacy_import,
+        "cursor_gap": cursor_gap.as_deref(),
+        "gaps": gaps.as_str(),
+        "sessions": candidates.iter().map(|(session, _)| serde_json::json!({
+            "agent": session.agent, "id": session.id, "key": session.key,
             "started_at": session.started_at, "last_at": session.last_at,
             "subagents": session.subagents,
             "cwd": session.cwd, "limitations": session.limitations,
@@ -810,30 +1263,50 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         // JSON is not terminal-safe text and is not recursively rewritten.
         // Written through an explicit writer: a failed render is said,
         // never a panic (D-16).
-        let mut out = std::io::stdout().lock();
-        write_json_digest(&mut out, &record)
+        write_json_digest(out, &record)
             .map_err(|error| anyhow!("the digest could not be written ({error})"))?;
         return Ok(if gaps.is_empty() { 0 } else { 4 });
     }
-    // The cursor moves only when a person at a terminal catches up, not for
-    // a question asked with --since, and not in an agent's shell — and only
-    // after the digest actually reached the terminal: a render failure is
-    // said and leaves the cursor where it was (WP-07B, LOCK-004).
-    let cursor = (since.is_none()
-        && std::io::stdout().is_terminal()
-        && line::person_watching(|name: &str| std::env::var_os(name)))
-    .then(|| {
-        serde_json::to_vec(&Cursor {
-            schema: CURSOR_SCHEMA.to_owned(),
-            at: now.to_rfc3339(),
-            shown_at: now.to_rfc3339(),
+    // The frontier moves only when a person at a terminal catches up, not
+    // for a question asked with --since, and not in an agent's shell — and
+    // only over a complete digest, after the text actually reached the
+    // terminal: emit_text_digest writes the cursor after the render, so a
+    // render failure is said and leaves the cursor where it was (WP-07B,
+    // LOCK-004, CUR-004). A partial digest or a cursor or snapshot anomaly
+    // moves nothing (CUR-003..CUR-006), and the high-water mark is the
+    // snapshot's time, never the run's clock, so no activity falls between
+    // windows and the cursor never moves backwards (CUR-003).
+    let cursor = (since.is_none() && tty && watching && gaps.is_empty() && cursor_lock.is_some())
+        .then(|| {
+            // The frontier keeps only the identities this snapshot holds: a
+            // session that aged out can never be a candidate again, and the
+            // set stays bounded by the snapshot's own coverage.
+            let held: std::collections::HashSet<&str> = collected
+                .sessions
+                .iter()
+                .map(|session| session.key())
+                .collect();
+            let mut shown: std::collections::BTreeMap<String, String> = frontier
+                .iter()
+                .filter(|(key, _)| held.contains(key.as_str()))
+                .map(|(key, at)| (key.clone(), at.to_rfc3339()))
+                .collect();
+            for (session, at) in &candidates {
+                // Candidates are exactly what the frontier had not shown at
+                // this activity time, so this time is the later one.
+                shown.insert(session.key().to_owned(), at.to_rfc3339());
+            }
+            serde_json::to_vec(&Cursor {
+                schema: CURSOR_SCHEMA.to_owned(),
+                shown,
+                high_water: as_of.to_rfc3339(),
+                not_before: not_before.clone(),
+            })
         })
-    })
-    .transpose()?;
+        .transpose()?;
     let cursor_path = dir.join("digest.json");
-    let mut out = std::io::stdout().lock();
     emit_text_digest(
-        &mut out,
+        out,
         &format!("what happened since {} UTC", from.format("%Y-%m-%d %H:%M")),
         &text,
         cursor
@@ -1997,8 +2470,18 @@ fn state_dir() -> Option<PathBuf> {
 
 /// The last snapshot, wherever this command runs: what the line reads for
 /// what waits. Old snapshots parse too — their absent parts are defaults.
+/// An unreadable one is said, never silently treated as none (CUR-006).
 pub(crate) fn read_snapshot() -> Option<Collected> {
-    state_dir().and_then(|dir| read(&dir))
+    state_dir().and_then(|dir| match read(&dir) {
+        SnapshotState::Current(collected, _) => Some(*collected),
+        SnapshotState::Absent => None,
+        SnapshotState::Unreadable(why) => {
+            eprintln!(
+                "vessa line: the snapshot is unreadable ({why}); what waits cannot be said from it"
+            );
+            None
+        }
+    })
 }
 
 /// Whether a snapshot's main native id is safe to project.  Snapshot
@@ -2047,14 +2530,71 @@ fn quarantine_snapshot(collected: &mut Collected) {
     }
 }
 
-fn read(dir: &Path) -> Option<Collected> {
-    let text = std::fs::read_to_string(dir.join("collected.json")).ok()?;
-    let mut collected: Collected = serde_json::from_str(&text).ok()?;
-    if collected.schema != COLLECTED_SCHEMA {
-        return None;
+/// What reading the snapshot found. As with the cursor, a corrupt or
+/// foreign-schema snapshot is unreadable, never absent (CUR-006): a digest
+/// must not say "nothing collected" over a file it could not read, nor
+/// silently shrink its window.
+enum SnapshotState {
+    Absent,
+    /// A snapshot read whole; the flag says whether it is a legacy v3 one,
+    /// whose missing identities were derived and whose uncounted age-drops
+    /// are said.
+    Current(Box<Collected>, bool),
+    Unreadable(String),
+}
+
+impl SnapshotState {
+    /// The snapshot's time, when one was read: the refresh loop compares
+    /// these to see whether a collect wrote a new snapshot.
+    fn at(&self) -> Option<&str> {
+        match self {
+            SnapshotState::Current(collected, _) => Some(&collected.at),
+            _ => None,
+        }
+    }
+}
+
+fn read(dir: &Path) -> SnapshotState {
+    let path = dir.join("collected.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SnapshotState::Absent,
+        Err(error) => {
+            return SnapshotState::Unreadable(format!("{}: {error}", path.display()));
+        }
+    };
+    let mut collected: Collected = match serde_json::from_str(&text) {
+        Ok(collected) => collected,
+        Err(error) => {
+            return SnapshotState::Unreadable(format!("{}: {error}", path.display()));
+        }
+    };
+    let legacy = match collected.schema.as_str() {
+        COLLECTED_SCHEMA => false,
+        LEGACY_COLLECTED_SCHEMA => true,
+        other => {
+            return SnapshotState::Unreadable(format!(
+                "{}: unknown schema {other:?}",
+                path.display()
+            ));
+        }
+    };
+    // A session whose identity the snapshot did not carry — a legacy v3
+    // one, or a hand-written one — has it derived, so an old snapshot and
+    // a new one agree on what a session is.
+    for session in &mut collected.sessions {
+        if session.key.is_empty() {
+            session.key = format!("{}/{}", session.agent, session.id);
+        }
+    }
+    if legacy {
+        // Say what a v3 snapshot did not count.
+        collected.warnings.push(format!(
+            "the snapshot is legacy {LEGACY_COLLECTED_SCHEMA}: the sessions age dropped are not counted; run vessa collect to refresh it"
+        ));
     }
     quarantine_snapshot(&mut collected);
-    Some(collected)
+    SnapshotState::Current(Box::new(collected), legacy)
 }
 
 /// `path` holds `bytes` in place of what it held, or, should anything fail,
@@ -2071,8 +2611,9 @@ fn read(dir: &Path) -> Option<Collected> {
 /// Leftover temporaries from a writer that did not finish are inert —
 /// readers ignore them and `create_new` refuses them — so they are said on
 /// stderr and left in place: a name alone cannot prove its writer dead, and
-/// vessa says, never guesses.
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+/// vessa says, never guesses. Shared with `line`, whose cursor is published
+/// by the same rule.
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     // Say what already lies beside the target before adding to it.
     let name = path
         .file_name()
@@ -2180,12 +2721,6 @@ fn write_json_digest(out: &mut dyn std::io::Write, record: &serde_json::Value) -
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
-}
-
-fn cursor(dir: &Path) -> Option<Cursor> {
-    let text = std::fs::read_to_string(dir.join("digest.json")).ok()?;
-    let cursor: Cursor = serde_json::from_str(&text).ok()?;
-    (cursor.schema == CURSOR_SCHEMA).then_some(cursor)
 }
 
 /// What became of a collect a digest started when no new snapshot came.
@@ -3217,5 +3752,844 @@ mod tests {
             "the referent's permissions were copied through the symlink"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    //! WP-10's CUR-001..CUR-008 vectors, driven through `digest_inner` with
+    //! the terminal, the watcher, the clock and the writer injected, so the
+    //! frontier's advancing path — which a piped test process can never
+    //! reach — is tested end to end at the file level.
+    use super::*;
+
+    const T0: &str = "2026-12-28T12:00:00+00:00";
+
+    fn at(minutes: i64) -> chrono::DateTime<chrono::Utc> {
+        parse(T0).unwrap() + chrono::TimeDelta::minutes(minutes)
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vessa-wp10-{name}-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Write a v4 snapshot at `as_of` holding `sessions`, each
+    /// `(agent, id, last_at, cwd)`, into `dir`.
+    fn snapshot(
+        dir: &Path,
+        as_of: chrono::DateTime<chrono::Utc>,
+        sessions: &[(&str, &str, chrono::DateTime<chrono::Utc>, &str)],
+        unplaced: usize,
+    ) {
+        let sessions: Vec<serde_json::Value> = sessions
+            .iter()
+            .map(|(agent, id, last_at, cwd)| {
+                serde_json::json!({
+                    "agent": agent, "id": id, "key": format!("{agent}/{id}"),
+                    "started_at": null, "last_at": last_at.to_rfc3339(),
+                    "subagents": 0, "cwd": cwd, "limitations": 0,
+                })
+            })
+            .collect();
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-collected.v4", "at": as_of.to_rfc3339(),
+                "sessions": sessions, "unplaced": unplaced, "dropped_older": 0,
+                "warnings": [], "waiting": 0,
+                "now": {"owners": [], "pull_requests": [], "more": false,
+                        "total": null, "warning": null},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A catch-up digest at a terminal, with a person watching.
+    fn run(dir: &Path, now: chrono::DateTime<chrono::Utc>, tty: bool) -> (i32, String) {
+        let mut out = Vec::new();
+        let code = digest_inner(dir, &[], None, true, false, tty, true, Some(now), &mut out)
+            .expect("the digest runs");
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    fn cursor_file(dir: &Path) -> Option<serde_json::Value> {
+        std::fs::read_to_string(dir.join("digest.json"))
+            .ok()
+            .map(|text| serde_json::from_str(&text).unwrap())
+    }
+
+    /// CUR-001 and CUR-003: activity exactly at the snapshot's time is shown
+    /// once, and the high-water mark is the snapshot's time, never the run's
+    /// clock — so the next digest neither loses nor silently duplicates it.
+    #[test]
+    fn cur001_boundary_shown_once_and_cur003_high_water_is_the_snapshots_time() {
+        let dir = temp("cur001");
+        snapshot(&dir, at(0), &[("claude", "a", at(0), "/work/alpha")], 0);
+        // The run's clock is five minutes past the snapshot: the cursor must
+        // not advance to it.
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("alpha"), "{text}");
+        let cursor = cursor_file(&dir).expect("a terminal catch-up advances the frontier");
+        assert_eq!(cursor["schema"], "vessa-digest-cursor.v2");
+        assert_eq!(
+            cursor["high_water"],
+            at(0).to_rfc3339(),
+            "CUR-003: the high-water mark is the snapshot's time, never the run's clock"
+        );
+        assert_eq!(
+            cursor["shown"],
+            serde_json::json!({"claude/a": at(0).to_rfc3339()})
+        );
+        // The next digest over the same snapshot shows nothing new and does
+        // not duplicate the boundary session.
+        let (code, text) = run(&dir, at(10), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("no new sessions"), "{text}");
+        assert!(
+            !text.contains("alpha"),
+            "CUR-001: no silent duplicate: {text}"
+        );
+        assert!(!text.contains("by agent"), "{text}");
+        assert_eq!(
+            cursor_file(&dir).unwrap()["high_water"],
+            at(0).to_rfc3339(),
+            "the cursor never moves backwards"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// CUR-002: the LIVE_WITHIN overlap deduplicates by stable identity, and
+    /// simultaneous distinct records are all preserved; activity after the
+    /// last high-water mark is shown, never skipped (CUR-003).
+    #[test]
+    fn cur002_overlap_deduplicates_and_distinct_records_survive() {
+        let dir = temp("cur002");
+        // Snapshot one: A was active after its collect began, inside the
+        // overlap a wall-clock cursor used to duplicate.
+        snapshot(&dir, at(0), &[("claude", "a", at(20), "/work/alpha")], 0);
+        let (code, text) = run(&dir, at(25), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("alpha"), "{text}");
+        // Snapshot two, forty minutes later: A again, and B, C, D — C and D
+        // distinct records at the same minute.
+        snapshot(
+            &dir,
+            at(40),
+            &[
+                ("claude", "a", at(20), "/work/alpha"),
+                ("claude", "b", at(35), "/work/beta"),
+                ("codex", "c", at(35), "/work/gamma"),
+                ("codex", "d", at(35), "/work/delta"),
+            ],
+            0,
+        );
+        let (code, text) = run(&dir, at(45), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            !text.contains("alpha"),
+            "CUR-002: A is not re-shown: {text}"
+        );
+        for seen in ["beta", "gamma", "delta"] {
+            assert!(text.contains(seen), "CUR-003: no permanent skip: {text}");
+        }
+        let cursor = cursor_file(&dir).unwrap();
+        assert_eq!(cursor["high_water"], at(40).to_rfc3339());
+        assert_eq!(
+            cursor["shown"],
+            serde_json::json!({
+                "claude/a": at(20).to_rfc3339(),
+                "claude/b": at(35).to_rfc3339(),
+                "codex/c": at(35).to_rfc3339(),
+                "codex/d": at(35).to_rfc3339(),
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// CUR-004: a render that fails leaves the cursor where it was; a partial
+    /// digest and a run with no terminal advance nothing either.
+    #[test]
+    fn cur004_render_failure_and_partial_digest_move_no_cursor() {
+        let dir = temp("cur004");
+        snapshot(&dir, at(0), &[("claude", "a", at(0), "/work/alpha")], 0);
+        // A writer whose every write fails, as a closed terminal does.
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Closed;
+        let result = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            true,
+            Some(at(5)),
+            &mut out,
+        );
+        assert!(result.is_err(), "a failed render is said as an error");
+        assert!(
+            cursor_file(&dir).is_none(),
+            "CUR-004: the cursor did not move"
+        );
+        // A partial digest — a session no record places in time — exits 4
+        // and advances nothing, even at a terminal with a working render.
+        snapshot(&dir, at(0), &[("claude", "a", at(0), "/work/alpha")], 1);
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(
+            cursor_file(&dir).is_none(),
+            "a partial digest moves no cursor"
+        );
+        // A piped run — no terminal — advances nothing either.
+        snapshot(&dir, at(0), &[("claude", "a", at(0), "/work/alpha")], 0);
+        let (code, _) = run(&dir, at(5), false);
+        assert_eq!(code, 0);
+        assert!(cursor_file(&dir).is_none(), "no terminal, no advance");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// CUR-005: a legacy cursor imports with its limitation said; one ahead
+    /// of the snapshot is a said gap, frozen, never blindly rewound.
+    #[test]
+    fn cur005_legacy_cursor_imports_said_and_ahead_is_frozen() {
+        let dir = temp("cur005");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-digest-cursor.v1", "at": at(-180).to_rfc3339(),
+                "shown_at": at(-180).to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("cursor imported from vessa-digest-cursor.v1"),
+            "{text}"
+        );
+        assert!(text.contains("not replayed"), "{text}");
+        assert!(text.contains("alpha"), "{text}");
+        let cursor = cursor_file(&dir).unwrap();
+        assert_eq!(cursor["schema"], "vessa-digest-cursor.v2");
+        assert_eq!(cursor["high_water"], at(0).to_rfc3339());
+        assert_eq!(
+            cursor["shown"],
+            serde_json::json!({"claude/a": at(-60).to_rfc3339()})
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A legacy cursor AHEAD of the snapshot: said, exit 4, frozen.
+        let dir = temp("cur005-ahead");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        let ahead = serde_json::to_string(&serde_json::json!({
+            "schema": "vessa-digest-cursor.v1", "at": at(60).to_rfc3339(),
+            "shown_at": at(60).to_rfc3339(),
+        }))
+        .unwrap();
+        std::fs::write(dir.join("digest.json"), &ahead).unwrap();
+        let (code, text) = run(&dir, at(65), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("ahead of the snapshot"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("digest.json")).unwrap(),
+            ahead,
+            "frozen, never blindly rewound"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// CUR-006: corrupt or foreign-schema state is unreadable, never absent;
+    /// a question asked with --since reads no cursor at all.
+    #[test]
+    fn cur006_corrupt_state_is_said_not_absent() {
+        // A corrupt cursor.
+        let dir = temp("cur006-cursor");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        std::fs::write(dir.join("digest.json"), b"{not json").unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("the cursor is unreadable"), "{text}");
+        assert!(!text.contains("nothing was collected"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("digest.json")).unwrap(),
+            "{not json",
+            "frozen"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A foreign-schema cursor.
+        let dir = temp("cur006-foreign");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(&serde_json::json!({"schema": "other.v9"})).unwrap(),
+        )
+        .unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("the cursor is unreadable"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A question asked with --since reads no cursor: the corrupt one
+        // above does not touch it.
+        let dir = temp("cur006-question");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        std::fs::write(dir.join("digest.json"), b"{not json").unwrap();
+        let mut out = Vec::new();
+        let since = at(-120).to_rfc3339();
+        let code = digest_inner(
+            &dir,
+            &[],
+            Some(&since),
+            true,
+            false,
+            true,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the question runs");
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("alpha"),
+            "a question shows its window: {text}"
+        );
+        assert!(
+            !text.contains("unreadable"),
+            "a question reads no cursor: {text}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A corrupt snapshot.
+        let dir = temp("cur006-snapshot");
+        std::fs::write(dir.join("collected.json"), b"{not json").unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("the snapshot is unreadable"), "{text}");
+        assert!(!text.contains("nothing was collected yet"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A legacy v3 snapshot is read, with what it did not count said, and
+        // its sessions identified by derivation.
+        let dir = temp("cur006-legacy");
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-collected.v3", "at": at(0).to_rfc3339(),
+                "sessions": [{"agent": "claude", "id": "a", "started_at": null,
+                              "last_at": at(-60).to_rfc3339(), "subagents": 0,
+                              "cwd": "/work/alpha", "limitations": 0}],
+                "unplaced": 0, "warnings": [], "waiting": 0,
+                "now": {"owners": [], "pull_requests": [], "more": false,
+                        "total": null, "warning": null},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "the legacy warning is a said gap: {text}");
+        assert!(text.contains("legacy vessa-collected.v3"), "{text}");
+        assert!(
+            text.contains("alpha"),
+            "the session is read with its derived identity: {text}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// CUR-008: an unavailable clock is a said gap, never a panic.
+    #[test]
+    fn cur008_unavailable_clock_is_said() {
+        let dir = temp("cur008");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        let mut out = Vec::new();
+        let code = digest_inner(&dir, &[], None, true, false, true, true, None, &mut out)
+            .expect("no panic");
+        assert_eq!(code, 4);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("clock is unavailable"), "{text}");
+        assert!(cursor_file(&dir).is_none(), "the cursor did not move");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The frontier stays bounded by the snapshot's own coverage: identities
+    /// that aged out are pruned at the next advance.
+    #[test]
+    fn the_frontier_is_pruned_to_the_snapshots_coverage() {
+        let dir = temp("cur-prune");
+        snapshot(
+            &dir,
+            at(0),
+            &[
+                ("claude", "a", at(-60), "/work/alpha"),
+                ("claude", "b", at(-30), "/work/beta"),
+            ],
+            0,
+        );
+        let (code, _) = run(&dir, at(5), true);
+        assert_eq!(code, 0);
+        // The next snapshot no longer holds A: the advance prunes it, and
+        // the high-water mark moves to the new snapshot's time over a
+        // complete digest that showed nothing new.
+        snapshot(&dir, at(40), &[("claude", "b", at(-30), "/work/beta")], 0);
+        let (code, text) = run(&dir, at(45), true);
+        assert_eq!(code, 0, "{text}");
+        let cursor = cursor_file(&dir).unwrap();
+        assert_eq!(
+            cursor["shown"],
+            serde_json::json!({"claude/b": at(-30).to_rfc3339()})
+        );
+        assert_eq!(cursor["high_water"], at(40).to_rfc3339());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The JSON record carries the frontier's coverage — what was already
+    /// shown, what age dropped — and a JSON run moves no cursor.
+    #[test]
+    fn the_json_record_carries_the_frontiers_coverage() {
+        let dir = temp("cur-json");
+        // A was active inside the overlap, so it stays in the next window.
+        snapshot(&dir, at(0), &[("claude", "a", at(20), "/work/alpha")], 0);
+        let (code, _) = run(&dir, at(25), true);
+        assert_eq!(code, 0);
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            false,
+            true,
+            Some(at(30)),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record["schema"], "vessa-digest.v2");
+        assert_eq!(
+            record["since"],
+            (at(0) - LIVE_WITHIN).to_rfc3339(),
+            "the window looks back over the overlap: {record}"
+        );
+        assert_eq!(record["already_shown"], 1, "{record}");
+        assert!(record["cursor_gap"].is_null(), "{record}");
+        assert_eq!(
+            record["sessions"].as_array().unwrap().len(),
+            0,
+            "catch-up deduplicates: {record}"
+        );
+        assert_eq!(record["dropped_older"], 0, "{record}");
+        assert_eq!(
+            cursor_file(&dir).unwrap()["high_water"],
+            at(0).to_rfc3339(),
+            "a JSON run moves no cursor"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: deduplicating by identity alone would hide a shown
+    /// session's later activity forever. The frontier records the activity
+    /// time shown, so activity advanced past it is new and shown again.
+    #[test]
+    fn a_session_whose_activity_advanced_is_shown_again() {
+        let dir = temp("review-advanced");
+        snapshot(&dir, at(0), &[("claude", "a", at(-10), "/work/alpha")], 0);
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("alpha"), "{text}");
+        // The same session, active again past the time it was shown at.
+        snapshot(&dir, at(40), &[("claude", "a", at(30), "/work/alpha")], 0);
+        let (code, text) = run(&dir, at(45), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("alpha"),
+            "later activity in a shown session is new: {text}"
+        );
+        let cursor = cursor_file(&dir).unwrap();
+        assert_eq!(
+            cursor["shown"],
+            serde_json::json!({"claude/a": at(30).to_rfc3339()})
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: a session that first appears with activity before the
+    /// high-water mark (created during a collect's scan) is not skipped
+    /// forever — the lookback shows the recent ones, and the rest are said.
+    #[test]
+    fn a_late_appearing_session_is_shown_or_said_never_silently_skipped() {
+        let dir = temp("review-late");
+        snapshot(&dir, at(0), &[("claude", "a", at(-10), "/work/alpha")], 0);
+        let (code, _) = run(&dir, at(5), true);
+        assert_eq!(code, 0);
+        // The next snapshot first holds X, whose activity is before the
+        // high-water mark but inside the lookback: shown now.
+        snapshot(
+            &dir,
+            at(40),
+            &[
+                ("claude", "a", at(-10), "/work/alpha"),
+                ("codex", "x", at(-5), "/work/xi"),
+            ],
+            0,
+        );
+        let (code, text) = run(&dir, at(45), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("xi"), "inside the lookback: {text}");
+        // And one beyond the lookback is said, not silent.
+        snapshot(
+            &dir,
+            at(80),
+            &[
+                ("claude", "a", at(-10), "/work/alpha"),
+                ("codex", "x", at(-5), "/work/xi"),
+                ("pi", "y", at(-90), "/work/why"),
+            ],
+            0,
+        );
+        let (code, text) = run(&dir, at(85), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("not shown before"),
+            "beyond the lookback is said: {text}"
+        );
+        assert!(
+            !text.contains(
+                "why
+"
+            ),
+            "old news is not re-rendered: {text}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: gap accounting covers the whole window, so a session
+    /// already shown that has become partially readable still makes the
+    /// digest partial, and the frontier does not advance over it.
+    #[test]
+    fn a_shown_session_that_becomes_partial_is_still_a_gap() {
+        let dir = temp("review-partial");
+        snapshot(&dir, at(0), &[("claude", "a", at(-10), "/work/alpha")], 0);
+        let (code, _) = run(&dir, at(5), true);
+        assert_eq!(code, 0);
+        // The same session now reads only in part.
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-collected.v4", "at": at(40).to_rfc3339(),
+                "sessions": [{"agent": "claude", "id": "a", "key": "claude/a",
+                              "started_at": null, "last_at": at(-10).to_rfc3339(),
+                              "subagents": 0, "cwd": "/work/alpha", "limitations": 1}],
+                "unplaced": 0, "dropped_older": 0, "warnings": [], "waiting": 0,
+                "now": {"owners": [], "pull_requests": [], "more": false,
+                        "total": null, "warning": null},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join("digest.json")).unwrap();
+        let (code, text) = run(&dir, at(45), true);
+        assert_eq!(code, 4, "incomplete evidence is a gap: {text}");
+        assert!(text.contains("with limitations"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("digest.json")).unwrap(),
+            before,
+            "the frontier does not advance over a gap"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: an unreadable snapshot is never overwritten by an
+    /// automatic collect — it is said, and the file is left as it was.
+    #[test]
+    fn an_unreadable_snapshot_is_not_auto_collected_over() {
+        let dir = temp("review-unreadable");
+        std::fs::write(dir.join("collected.json"), b"{not json").unwrap();
+        let started = std::time::Instant::now();
+        let mut out = Vec::new();
+        // no_collect is false: an automatic collect would be started here if
+        // the unreadable state did not refuse it.
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            false,
+            false,
+            true,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the digest runs");
+        assert_eq!(code, 4, "{}", String::from_utf8_lossy(&out));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("the snapshot is unreadable"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("collected.json")).unwrap(),
+            "{not json",
+            "the corrupt file is left as it was"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "no collect was started and waited on"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: a legacy snapshot's dropped_older is unknown (null),
+    /// never zero; and a cursor error appears in the JSON record.
+    #[test]
+    fn json_says_unknown_counts_and_cursor_errors() {
+        // Legacy v3 snapshot: dropped_older is null, not 0.
+        let dir = temp("review-json-legacy");
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-collected.v3", "at": at(0).to_rfc3339(),
+                "sessions": [], "unplaced": 0, "warnings": [], "waiting": 0,
+                "now": {"owners": [], "pull_requests": [], "more": false,
+                        "total": null, "warning": null},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            false,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 4, "the legacy warning is a gap");
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            record["dropped_older"].is_null(),
+            "unknown, never zero: {record}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A corrupt cursor: the JSON record carries the error.
+        let dir = temp("review-json-cursor");
+        snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
+        std::fs::write(dir.join("digest.json"), b"{not json").unwrap();
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            false,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 4);
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            record["cursor_gap"]
+                .as_str()
+                .is_some_and(|gap| gap.contains("unreadable")),
+            "the record says why: {record}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding (look): a digest that cannot take the cursor lock
+    /// renders but moves nothing, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_digest_that_cannot_take_the_cursor_lock_moves_nothing() {
+        let dir = temp("review-lock");
+        snapshot(&dir, at(0), &[("claude", "a", at(-10), "/work/alpha")], 0);
+        let held = Lock::take(&dir.join("digest.lock"), true)
+            .unwrap()
+            .expect("the test holds the lock");
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("holds the cursor lock"),
+            "said, not silent: {text}"
+        );
+        assert!(cursor_file(&dir).is_none(), "the frontier did not move");
+        drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: on a fresh installation the state directory does not
+    /// exist when the lock is taken; the advancing path makes it first, so
+    /// the first terminal digest after a collect can advance.
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_state_directory_is_made_for_the_cursor_lock() {
+        let root = temp("review-fresh");
+        let dir = root.join("state");
+        assert!(!dir.exists());
+        let mut out = Vec::new();
+        // No snapshot yet: the digest says so and exits 4, but the advancing
+        // path has made the directory for its lock.
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the digest runs");
+        assert_eq!(code, 4);
+        assert!(
+            dir.exists(),
+            "the advancing path makes the state directory for its lock"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Review finding: a legacy import less than the lookback before the
+    /// snapshot must not replay sessions before the imported time on the
+    /// next catch-up; the cursor keeps the import floor.
+    #[test]
+    fn a_legacy_import_floor_survives_the_lookback() {
+        let dir = temp("review-floor");
+        // The snapshot is ten minutes after the legacy cursor: the lookback
+        // would reach before it without the floor.
+        snapshot(
+            &dir,
+            at(0),
+            &[
+                ("claude", "old", at(-20), "/work/old"),
+                ("claude", "new", at(-5), "/work/new"),
+            ],
+            0,
+        );
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-digest-cursor.v1", "at": at(-10).to_rfc3339(),
+                "shown_at": at(-10).to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // The import itself starts exactly at the legacy time.
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            !text.contains(
+                "old
+"
+            ),
+            "before the floor: {text}"
+        );
+        assert!(text.contains("new"), "{text}");
+        let cursor = cursor_file(&dir).unwrap();
+        assert_eq!(cursor["not_before"], at(-10).to_rfc3339());
+        // The next catch-up looks back, but not before the floor: the old
+        // session is not replayed.
+        let (code, text) = run(&dir, at(10), true);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            !text.contains(
+                "old
+"
+            ),
+            "the floor holds against the lookback: {text}"
+        );
+        assert!(text.contains("no new sessions"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review look: an import floor after the high-water mark is
+    /// inconsistent state — the cursor is unreadable and frozen, never
+    /// silently excluding new activity.
+    #[test]
+    fn an_import_floor_after_the_high_water_mark_is_inconsistent() {
+        let dir = temp("review-floor-inconsistent");
+        snapshot(&dir, at(0), &[("claude", "a", at(-5), "/work/alpha")], 0);
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-digest-cursor.v2",
+                "shown": {},
+                "high_water": at(0).to_rfc3339(),
+                "not_before": at(60).to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join("digest.json")).unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("inconsistent"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("digest.json")).unwrap(),
+            before,
+            "frozen"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review finding: the JSON record carries the said gaps, so a partial
+    /// result is explained for machine consumers too.
+    #[test]
+    fn json_carries_the_said_gaps() {
+        let dir = temp("review-gaps");
+        snapshot(&dir, at(0), &[("claude", "a", at(-10), "/work/alpha")], 1);
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            false,
+            true,
+            Some(at(5)),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 4);
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            record["gaps"]
+                .as_str()
+                .is_some_and(|gaps| gaps.contains("not placed in time")),
+            "the record says why it is partial: {record}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

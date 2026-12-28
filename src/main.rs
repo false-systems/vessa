@@ -109,13 +109,19 @@ enum Cmd {
     /// What happened since the last digest (or `--since`, which moves no
     /// cursor): one line per session, a day at a time, who is live on this
     /// machine, the team's open pull requests on GitHub, and the gaps said
-    /// as gaps. Collects first when the snapshot is old (that collect asks
+    /// as gaps. Catch-up skips what the cursor's frontier already showed;
+    /// the frontier moves only for a person at a terminal over a complete
+    /// digest, to the snapshot's time, never the run's clock. Collects
+    /// first when the snapshot is old (that collect asks
     /// GitHub, as `vessa collect` does),
     /// waiting at most 10 s; past that it shows the old snapshot, says how
     /// old it is, and the collect goes on in the background (with --json:
-    /// collect_pending and snapshot_age_seconds). Exit codes: 0 all read, 4
+    /// collect_pending and snapshot_age_seconds). `--agent` and `--session`
+    /// are refused (exit 2): the digest reads every agent's folders.
+    /// Exit codes: 0 all read, 4
     /// partial, its refresh failed (the collect ended without a snapshot or
-    /// could not start), or nothing collected.
+    /// could not start), nothing collected, or a cursor or snapshot that
+    /// could not be read.
     Digest {
         /// Show everything since then instead (`7d`, `24h`, a date or an
         /// RFC 3339 time); the cursor does not move.
@@ -223,6 +229,14 @@ fn run(cli: Cli) -> Result<i32> {
         return cockpit::run(repos, output);
     }
     if let Cmd::Line { always } = cli.command {
+        // CUR-007: a selector the line does not honor is refused, never
+        // silently ignored. --input is honored: it names the transcripts.
+        if cli.agent.is_some() || cli.session.is_some() {
+            usage(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "line reads every agent's own folders; --agent and --session do not apply\n",
+            ));
+        }
         // A line reads the agents' own folders unless told otherwise, and
         // never fails a terminal: its errors are said, and it exits 0.
         let (paths, not_installed) = match inputs(&cli) {
@@ -235,11 +249,32 @@ fn run(cli: Cli) -> Result<i32> {
         return line::run(&paths, &not_installed, cli.json, always);
     }
     if let Cmd::Collect { background } = cli.command {
+        // CUR-007: a selector a collect does not honor is refused, never
+        // silently ignored. --input is honored: it names the transcripts.
+        if cli.agent.is_some() || cli.session.is_some() {
+            usage(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "collect reads every agent's own folders; --agent and --session do not apply\n",
+            ));
+        }
         let (paths, not_installed) = inputs(&cli)?;
         return digest::collect(&paths, &not_installed, background);
     }
     if let Cmd::Digest { since, no_collect } = &cli.command {
-        let (paths, _not_installed) = inputs(&cli)?;
+        // CUR-007: a selector the digest does not honor is refused, never
+        // silently ignored. --input is honored: it names the transcripts.
+        if cli.agent.is_some() || cli.session.is_some() {
+            usage(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "digest reads every agent's own folders; --agent and --session do not apply\n",
+            ));
+        }
+        let (paths, not_installed) = inputs(&cli)?;
+        // What could not be read is said, never discarded: the warnings
+        // about sources that are not installed are part of the answer.
+        for warning in &not_installed {
+            eprintln!("vessa: {}", scrub::for_terminal(warning));
+        }
         return digest::digest(
             &paths,
             since.map(|since| since.to_rfc3339()).as_deref(),

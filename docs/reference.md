@@ -489,11 +489,54 @@ null otherwise). The last two are also in the `"collected": false`
 record. A refresh that ended without a snapshot or could not start is a
 gap (exit 4, `not all read: no fresh snapshot`); one still running is
 not, and the snapshot's own gaps decide the exit. The cursor
-(`vessa/digest.json`, `vessa-digest-cursor.v1`) moves only when a person
-at a terminal catches up — `--since` answers a question, and an agent's
-shell moves nothing — and only after the digest reached the terminal: a
-render that fails is said and leaves the cursor where it was, never a
-panic. Both the snapshot and the cursor are published atomically
+(`vessa/digest.json`, `vessa-digest-cursor.v2`) is a frontier, not a
+timestamp (WP-10, CUR-001..CUR-008): `shown` maps each shown session's
+stable identity (`<agent>/<id>`) to the activity time it was shown at, and
+`high_water` is the snapshot time they were proven against — never the
+run's wall clock, which is what used to leave activity falling between
+windows and duplicate the overlap. Catch-up skips what the frontier
+already showed at that activity time or later — a session whose activity
+has advanced past it is new and shown again — looks back over the
+`LIVE_WITHIN` overlap so a session first appearing just before the
+high-water mark is not skipped, and says when nothing is new; activity
+older than the lookback that was never shown is said as such, never
+silently skipped. A question asked with `--since` shows its whole window,
+reads no cursor and moves none. The frontier moves only when a person at
+a terminal catches up over a complete digest, and only after the digest
+reached the terminal: a render that fails is said and leaves the cursor
+where it was, never a panic; a partial digest (exit 4) moves nothing
+either, and the high-water mark never moves backwards or past the
+snapshot. Identities that age out of the snapshot are pruned at the next
+advance, so the frontier stays bounded by the snapshot's own coverage. A
+v1 cursor imports as legacy with its limitation said (sessions before its
+time are not replayed); one ahead of the snapshot is a said gap, frozen,
+never blindly rewound. A corrupt or foreign-schema cursor or snapshot is
+unreadable, never absent: it is said, exits 4, and freezes the cursor,
+where the old code would have silently shrunk the window to a day. An
+unreadable snapshot is never overwritten by an automatic collect — that
+would silently heal over the evidence — and the advancing path holds a
+lock (`digest.lock`) from before the cursor is read until after it is
+written, so two terminal digests cannot overwrite each other's frontier;
+one that cannot take the lock renders but moves nothing, and says so; the
+state directory is made first, so a fresh installation can advance. A
+legacy import's floor (not_before) is kept in the cursor, and the
+lookback never reaches before it, so the migration replays nothing it
+promised not to. The JSON record also carries gaps, the said gaps, so a
+partial result is explained for machine consumers. The
+snapshot is `vessa-collected.v4`: each session carries its stable `key`,
+and `dropped_older` counts the sessions age dropped, so the snapshot's
+coverage is known; a v3 snapshot is read as legacy with what it did not
+count said. The JSON record keeps `since` and adds `already_shown`,
+`earlier_unshown`, `dropped_older` (null when a legacy snapshot did not
+count them — unknown, never zero), `cursor_import` and `cursor_gap`;
+catch-up JSON lists what the frontier has not shown, and `--since` JSON
+the whole window. Gap accounting covers the whole window, not only what
+is new: a session already shown that has become partially readable still
+makes the digest partial. `--agent` and
+`--session` are refused for `line`, `collect` and `digest` with a usage
+error (exit 2): those commands read every agent's folders, and a selector
+they would silently ignore is never accepted (CUR-007). `--input` stays
+honored — it names the transcripts to read. Both the snapshot and the cursor are published atomically
 (WP-07B, LOCK-004): the bytes go to a freshly created temporary beside
 the target — `create_new`, so a pre-planted symlink or file at that name
 is refused, never followed — synced, then renamed over the target, so a
@@ -503,7 +546,8 @@ writer that did not finish is inert (readers ignore it, new writers
 refuse it); it is said on stderr and left in place, removed by hand once
 its writer has exited — vessa says, never guesses. Exit codes: 0 all read; 4 partial — what collect
 counts as partial, with the sessions read only in part taken from the
-digest's window — a refresh that failed, or nothing collected yet. `not all read:` says each gap
+digest's window — a refresh that failed, nothing collected yet, or a
+cursor or snapshot that could not be read. `not all read:` says each gap
 and where to look: `vessa sessions` for the sessions, the work section for
 the repositories.
 

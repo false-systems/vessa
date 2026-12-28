@@ -2419,7 +2419,13 @@ fn without_reminders(text: &str) -> std::borrow::Cow<'_, str> {
         out.push_str(&rest[..start]);
         rest = match rest[start..].find(CLOSE) {
             Some(end) => &rest[start + end + CLOSE.len()..],
-            None => "",
+            // An unclosed reminder cannot be stripped reliably: the tag and
+            // everything after it are preserved verbatim, so none of the
+            // person's text is silently lost (CUR-008).
+            None => {
+                out.push_str(&rest[start..]);
+                return out.trim().to_owned().into();
+            }
         };
     }
     out.push_str(rest);
@@ -2718,5 +2724,28 @@ mod tests {
             {"type":"toolCall","name":"read","arguments":{"path":"a.rs"}}]}}),
         ];
         assert!(read("pi", &records, "").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reminder_tests {
+    //! CUR-008 (WP-10): an unclosed `<system-reminder>` must not silently
+    //! swallow the rest of the person's turn.
+    use super::*;
+
+    #[test]
+    fn a_closed_reminder_is_stripped() {
+        assert_eq!(
+            without_reminders("before <system-reminder>note</system-reminder> after"),
+            "before  after"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_reminder_preserves_the_remainder_verbatim() {
+        // The tag and everything after it are kept: no person's text is
+        // silently lost to a reminder a harness did not close (CUR-008).
+        let text = "do this <system-reminder>unclosed note and the rest of the turn";
+        assert_eq!(without_reminders(text), text);
     }
 }
