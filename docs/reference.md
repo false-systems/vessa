@@ -234,7 +234,11 @@ stdout. The global input, session, agent and JSON options do not apply.
 The first worktree named per Git clone (default: here) sets the current
 branch. Vessa asks `toimija sessions --json` for sessions and overlap
 notices, and `sykli status --json` for current and ahead branches against
-the last fetched base. It does not fetch. Failures, review and approval
+the last fetched base. The `toimija sessions --json` answer is dual-read
+(E-11, the owner's OQ-5 answer): the unversioned document toimija emits
+today, and the versioned one naming `"schema": "toimija-sessions.v1"`; a
+document naming any other schema is a said gap, never parsed field by
+field. It does not fetch. Failures, review and approval
 requests appear above branch details. Pending proposals come from
 `ohjaa review --list --json` **across the machine**, not just these clones.
 Nothing is reviewed, approved or run on your behalf.
@@ -355,7 +359,7 @@ vessa digest --json         # the vessa-digest.v2 record, nothing kept
 ```
 
 `collect` writes one snapshot, `$XDG_STATE_HOME/vessa/collected.json`
-(`vessa-collected.v3`): every session of the last seven days with its
+(`vessa-collected.v4`; a v3 snapshot is read as legacy, said): every session of the last seven days with its
 subagents and latest observed activity, plus source warnings and the number
 of sessions no record places in time. One
 collect runs at a time, under `collect.lock`. On supported Unix platforms,
@@ -1227,3 +1231,10 @@ sensitive text has been removed.
 Use synthetic fixtures only. Run `cargo fmt --check`,
 `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`
 and `cargo run --locked -- sessions --input examples/pi.jsonl`.
+
+The versioned JSON contracts vessa emits are specified in `docs/contracts/`:
+[vessa-digest.v2](contracts/vessa-digest.v2.md),
+[vessa-digest-cursor.v2](contracts/vessa-digest-cursor.v2.md),
+[vessa-collected.v4](contracts/vessa-collected.v4.md),
+[vessa-team-trace.v1](contracts/vessa-team-trace.v1.md) and
+[vessa-messages.v1](contracts/vessa-messages.v1.md) (WP-12-V).
