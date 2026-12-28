@@ -941,6 +941,17 @@ fn digest_inner(
                     let lookback = at - LIVE_WITHIN;
                     match &not_before {
                         Some(floor) => match parse(floor) {
+                            // A floor after the high-water mark is
+                            // inconsistent state, not a window: the cursor
+                            // is unreadable and frozen, never silently
+                            // excluding new activity (review look).
+                            Some(floor) if floor > at => {
+                                cursor_gap = Some(
+                                    "the cursor's import floor is after its high-water mark; the cursor is inconsistent and frozen"
+                                        .to_owned(),
+                                );
+                                lookback
+                            }
                             Some(floor) => lookback.max(floor),
                             None => {
                                 cursor_gap = Some(
@@ -4519,6 +4530,36 @@ mod cursor_tests {
             "the floor holds against the lookback: {text}"
         );
         assert!(text.contains("no new sessions"), "{text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review look: an import floor after the high-water mark is
+    /// inconsistent state — the cursor is unreadable and frozen, never
+    /// silently excluding new activity.
+    #[test]
+    fn an_import_floor_after_the_high_water_mark_is_inconsistent() {
+        let dir = temp("review-floor-inconsistent");
+        snapshot(&dir, at(0), &[("claude", "a", at(-5), "/work/alpha")], 0);
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": "vessa-digest-cursor.v2",
+                "shown": {},
+                "high_water": at(0).to_rfc3339(),
+                "not_before": at(60).to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join("digest.json")).unwrap();
+        let (code, text) = run(&dir, at(5), true);
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("inconsistent"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("digest.json")).unwrap(),
+            before,
+            "frozen"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
