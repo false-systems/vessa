@@ -920,9 +920,36 @@ fn common_dir(folder: &Path) -> Option<PathBuf> {
 
 // ---- git -----------------------------------------------------------------------
 
+/// The team Git child's deadline (WP-03B, ratified 2026-12-27): 10 s, with
+/// the shared 1 MiB per-stream cap (`crate::digest::OUTPUT_CAP`).
+const TEAM_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// git, run where vessa was started, saying what it says in one language.
 pub(crate) fn output(args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Result<Output> {
-    let mut command = Command::new("git");
+    output_program(
+        "git",
+        args,
+        input,
+        env,
+        TEAM_WAITS,
+        crate::digest::OUTPUT_CAP,
+    )
+}
+
+/// One team child, bounded (WP-03B, ratified 2026-12-27): within `waits`
+/// and `cap` per stream, on timeout or over-cap the child is killed and
+/// reaped and the failure is said — a visible gap, never a shorter answer
+/// taken as the whole. `program` is parameterized so the bounds can be
+/// vector-tested with a stub program.
+fn output_program(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(&str, &str)],
+    waits: std::time::Duration,
+    cap: usize,
+) -> Result<Output> {
+    let mut command = Command::new(program);
     command
         .args(args)
         .env("LC_ALL", "C")
@@ -930,10 +957,11 @@ pub(crate) fn output(args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let Some(input) = input else {
-        return command
+        let child = command
             .stdin(Stdio::null())
-            .output()
-            .context("could not start git");
+            .spawn()
+            .context("could not start git")?;
+        return crate::digest::wait_bounded(child, program, waits, cap).map_err(anyhow::Error::msg);
     };
     let mut child = command
         .stdin(Stdio::piped())
@@ -942,11 +970,39 @@ pub(crate) fn output(args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) 
     let mut stdin = child.stdin.take().context("git's stdin is piped")?;
     let bytes = input.to_vec();
     // Written beside the wait: git may answer before it has read it all.
-    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
-    let out = child.wait_with_output().context("git did not finish")?;
-    let written = writer
-        .join()
-        .map_err(|_| anyhow!("writing to git panicked"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The handle is dropped on purpose: the channel carries the result,
+    // and a writer still blocked at the bound is left to die with the
+    // process rather than joined.
+    std::thread::spawn(move || {
+        let result = stdin.write_all(&bytes);
+        let _ = tx.send(result);
+    });
+    let started = std::time::Instant::now();
+    let out = crate::digest::wait_bounded(child, program, waits, cap);
+    // The child's own failure is said first, without waiting on the
+    // writer. On the answer path the writer is waited within the
+    // remainder of the same bound, never joined unconditionally and never
+    // given a fresh deadline: a killed child hands it EPIPE, but a
+    // descendant that inherited stdin without reading it can hold the
+    // pipe open past the child's death, and an unconditional join would
+    // outlive the deadline (review round 1, look; round 2, look). A
+    // writer still blocked then is said, never waited out; the thread
+    // dies with the process.
+    let out = out.map_err(anyhow::Error::msg)?;
+    let remaining = waits.saturating_sub(started.elapsed());
+    let written = match rx.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(anyhow!(
+                "{program}'s input writer did not finish within the {} s bound; the answer is not trusted",
+                waits.as_secs_f64()
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(anyhow!("writing to {program} panicked"));
+        }
+    };
     if out.status.success() {
         written.with_context(|| format!("git {}", args.join(" ")))?;
     }
@@ -1049,7 +1105,56 @@ fn refs(patterns: &[&str]) -> Result<BTreeMap<String, String>> {
 /// drained to the sink in bounded chunks, so memory stays bounded even when
 /// git wrote more; git's own output capture is bounded by the same caps here
 /// rather than by `output`, which captures whole.
+/// Run `work` within `waits`, killing and reaping the shared child when it
+/// does not answer (WP-03B, ratified 2026-12-27): a stalled streaming child
+/// must not hold a share open forever. The worker polls `try_wait` in brief
+/// lock holdings, so the caller can always take the lock to kill; a worker
+/// left running after a timeout finishes against the killed child and its
+/// answer is dropped.
+fn within_deadline<T: Send + 'static>(
+    child: std::sync::Arc<std::sync::Mutex<std::process::Child>>,
+    program: &str,
+    waits: std::time::Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = work();
+        let _ = send.send(result);
+    });
+    match receive.recv_timeout(waits) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(anyhow!(
+                "{program} did not answer within {} s",
+                waits.as_secs_f64()
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(anyhow!("{program}'s worker stopped without answering"))
+        }
+    }
+}
+
 fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
+    records_within(commits, TEAM_WAITS)
+}
+
+/// The records stream, within `waits` (WP-03B, ratified 2026-12-27). The
+/// #78 per-record caps stay this child's bound rather than one total — a
+/// single maximal record already exceeds 1 MiB — by the owner's word of
+/// 2026-12-27 (review round 1, blocking); the deadline stops and says
+/// every misbehavior.
+fn records_within(
+    commits: &[String],
+    waits: std::time::Duration,
+) -> Result<Vec<Result<Record, String>>> {
     if commits.is_empty() {
         return Ok(Vec::new());
     }
@@ -1062,46 +1167,65 @@ fn records(commits: &[String]) -> Result<Vec<Result<Record, String>>> {
         .stderr(Stdio::piped())
         .spawn()
         .context("could not start git")?;
-    let mut stdin = child.stdin.take().context("git's stdin is piped")?;
-    // Written beside the read: git may answer before it has read it all.
-    let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+    let stdin = child.stdin.take().context("git's stdin is piped")?;
+    let stdout = child.stdout.take().context("git's stdout is piped")?;
     let stderr = child.stderr.take().context("git's stderr is piped")?;
-    // Drained concurrently to EOF, keeping a bounded head: a stderr pipe
-    // left unread until the stdout records arrive fills, git blocks writing
-    // it, and both sides deadlock (review round 1, blocking); a pipe closed
-    // at the cap while git still writes it hands git EPIPE and aborts an
-    // otherwise valid share (review round 2, blocking).
-    let err_reader = std::thread::spawn(move || {
-        let mut stderr = stderr;
-        drain_keeping_head(&mut stderr, STDERR_CAP).unwrap_or_default()
-    });
-    let mut stdout = child.stdout.take().context("git's stdout is piped")?;
-    let read = read_all(&mut stdout, commits.len());
-    drop(stdout);
-    let out = child.wait_with_output().context("git did not finish")?;
-    let err_bytes = err_reader
-        .join()
-        .map_err(|_| anyhow!("reading git's stderr panicked"))?;
-    let written = writer
-        .join()
-        .map_err(|_| anyhow!("writing to git panicked"))?;
-    if !out.status.success() {
-        let said = if err_bytes.len() > STDERR_CAP {
-            format!("{}…", String::from_utf8_lossy(&err_bytes[..STDERR_CAP]))
-        } else {
-            String::from_utf8_lossy(&err_bytes).into_owned()
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let worker_child = shared.clone();
+    let count = commits.len();
+    within_deadline(shared, "git", waits, move || {
+        let mut stdin = stdin;
+        // Written beside the read: git may answer before it has read it all.
+        let writer = std::thread::spawn(move || stdin.write_all(asked.as_bytes()));
+        // Drained concurrently to EOF, keeping a bounded head: a stderr pipe
+        // left unread until the stdout records arrive fills, git blocks
+        // writing it, and both sides deadlock (review round 1, blocking); a
+        // pipe closed at the cap while git still writes it hands git EPIPE
+        // and aborts an otherwise valid share (review round 2, blocking).
+        let err_reader = std::thread::spawn(move || {
+            let mut stderr = stderr;
+            drain_keeping_head(&mut stderr, STDERR_CAP).unwrap_or_default()
+        });
+        let mut stdout = stdout;
+        let read = read_all(&mut stdout, count);
+        drop(stdout);
+        // Polled in brief lock holdings so a timed-out caller can always
+        // take the lock to kill and reap.
+        let status = loop {
+            let mut guard = worker_child.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    drop(guard);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(error) => return Err(anyhow!("git cannot be waited for: {error}")),
+            }
         };
-        return Err(failed(
-            &["cat-file", "--batch"],
-            &Output {
-                status: out.status,
-                stdout: Vec::new(),
-                stderr: said.into_bytes(),
-            },
-        ));
-    }
-    written.context("writing to git's stdin")?;
-    Ok(read)
+        let err_bytes = err_reader
+            .join()
+            .map_err(|_| anyhow!("reading git's stderr panicked"))?;
+        let written = writer
+            .join()
+            .map_err(|_| anyhow!("writing to git panicked"))?;
+        if !status.success() {
+            let said = if err_bytes.len() > STDERR_CAP {
+                format!("{}…", String::from_utf8_lossy(&err_bytes[..STDERR_CAP]))
+            } else {
+                String::from_utf8_lossy(&err_bytes).into_owned()
+            };
+            return Err(failed(
+                &["cat-file", "--batch"],
+                &Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: said.into_bytes(),
+                },
+            ));
+        }
+        written.context("writing to git's stdin")?;
+        Ok(read)
+    })
 }
 
 /// One record from git's `cat-file --batch` stream, bounded (see
@@ -2024,6 +2148,185 @@ fn print_team(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP-03B (ratified 2026-12-27): within_deadline kills and reaps a
+    /// child whose work does not answer in time, and says the gap; work
+    /// that answers in time passes through whole. The kill removed, the
+    /// hang vector goes red.
+    #[cfg(unix)]
+    #[test]
+    fn within_deadline_kills_and_reaps_a_child_that_does_not_answer() {
+        let spawn = || {
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 5"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("sh spawns")
+        };
+        // A worker that never answers in time: killed, reaped, said.
+        let child = std::sync::Arc::new(std::sync::Mutex::new(spawn()));
+        let started = std::time::Instant::now();
+        let said = within_deadline(
+            child.clone(),
+            "sh",
+            std::time::Duration::from_millis(200),
+            || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                Ok(())
+            },
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("did not answer"), "{why}"),
+            Ok(()) => panic!("the hang was waited out whole"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // Reaped: the shared child reports an exit status now.
+        let status = child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_wait()
+            .expect("waited")
+            .expect("reaped");
+        assert!(!status.success(), "the killed child did not succeed");
+        // Work that answers in time passes through whole.
+        let child = std::sync::Arc::new(std::sync::Mutex::new(spawn()));
+        let out = within_deadline(child, "sh", std::time::Duration::from_secs(5), || Ok(42))
+            .expect("quick work passes");
+        assert_eq!(out, 42);
+    }
+
+    /// WP-03B (ratified 2026-12-27): the team child is bounded — a hanging
+    /// program is killed and said at the deadline, a flooding one stopped
+    /// at the cap, and the stdin path still writes beside the wait. The
+    /// bound removed (wait_with_output restored), the hang vector goes red.
+    #[cfg(unix)]
+    #[test]
+    fn the_team_child_is_bounded_by_deadline_and_cap() {
+        // A hanging program: killed and said at the deadline, promptly.
+        let started = std::time::Instant::now();
+        let said = output_program(
+            "sh",
+            &["-c", "sleep 5"],
+            None,
+            &[],
+            std::time::Duration::from_millis(200),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("did not answer"), "{why}"),
+            Ok(_) => panic!("the hang was waited out whole"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // A flooding program: stopped at the cap, said.
+        let said = output_program(
+            "sh",
+            &["-c", "yes x | head -c 2000000"],
+            None,
+            &[],
+            std::time::Duration::from_secs(30),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(why.to_string().contains("wrote more than"), "{why}"),
+            Ok(out) => panic!("the flood was read whole: {} bytes", out.stdout.len()),
+        }
+        // The stdin path still writes beside the wait and answers whole.
+        let out = output_program(
+            "sh",
+            &["-c", "cat"],
+            Some(b"hello"),
+            &[],
+            std::time::Duration::from_secs(5),
+            crate::digest::OUTPUT_CAP,
+        )
+        .expect("cat answers");
+        assert_eq!(out.stdout, b"hello");
+        // A hanging program with input: said at the deadline; the writer
+        // is not waited out past it.
+        let said = output_program(
+            "sh",
+            &["-c", "sleep 5"],
+            Some(b"x"),
+            &[],
+            std::time::Duration::from_millis(200),
+            crate::digest::OUTPUT_CAP,
+        );
+        assert!(said.is_err(), "the hang with input is said");
+    }
+
+    /// Review round 1 (look): a descendant that inherited stdin without
+    /// reading it holds the pipe open past the child's death, so an
+    /// unconditional writer join outlives the deadline. The bounded wait
+    /// removed, this test goes red by taking the descendant's whole sleep.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_blocked_by_a_descendant_is_said_within_the_bound() {
+        // The child exits at once; its background sleep keeps the pipe's
+        // read end open without reading (fd 3 saved before the shell's
+        // async stdin redirection, stdout and stderr sent to /dev/null so
+        // the child's own pipes reach EOF at its exit), so a 1 MiB input
+        // blocks the writer past the child's death.
+        let input = vec![b'x'; 1 << 20];
+        let started = std::time::Instant::now();
+        let said = output_program(
+            "sh",
+            &["-c", "exec 3<&0; sleep 6 <&3 >/dev/null 2>&1 & exit 0"],
+            Some(&input),
+            &[],
+            std::time::Duration::from_millis(500),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(
+                why.to_string().contains("input writer did not finish"),
+                "{why}"
+            ),
+            Ok(_) => panic!("the blocked writer was waited out whole"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// Review round 2 (look): the writer's wait is the remainder of the
+    /// same bound, not a fresh deadline — a child that exits near the
+    /// deadline with a descendant holding stdin cannot stretch the
+    /// operation to nearly twice the bound. A fresh `recv_timeout(waits)`
+    /// spliced back, this test goes red by taking the whole second wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_wait_is_the_remainder_of_the_bound_not_a_fresh_deadline() {
+        // The child exits at 0.7 s of a 1 s bound; its background sleep
+        // holds the stdin pipe open without reading, so the writer is
+        // still blocked when the child stops. Within the remainder the
+        // operation answers at about 1 s; a fresh 1 s wait would take
+        // about 1.7 s.
+        let input = vec![b'x'; 1 << 20];
+        let started = std::time::Instant::now();
+        let said = output_program(
+            "sh",
+            &[
+                "-c",
+                "exec 3<&0; sleep 6 <&3 >/dev/null 2>&1 & sleep 0.7; exit 0",
+            ],
+            Some(&input),
+            &[],
+            std::time::Duration::from_millis(1000),
+            crate::digest::OUTPUT_CAP,
+        );
+        match said {
+            Err(why) => assert!(
+                why.to_string().contains("input writer did not finish"),
+                "{why}"
+            ),
+            Ok(_) => panic!("the blocked writer was waited out whole"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1350),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn each_limitation_vessa_writes_has_its_kind() {

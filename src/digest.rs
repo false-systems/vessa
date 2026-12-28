@@ -1728,31 +1728,38 @@ fn search(answer: &[u8]) -> Result<Search, String> {
     })
 }
 
-/// Run `command` and take its output, stopping it when it has not ended
-/// within `waits`: a stalled program must not hold the collect lock or a hook.
-pub(crate) fn output_within(
-    mut command: std::process::Command,
+/// The per-stream output cap for a bounded child (WP-03B, ratified
+/// 2026-12-27): a child that writes more is stopped and said, never read
+/// whole.
+pub(crate) const OUTPUT_CAP: usize = 1 << 20;
+
+/// Wait for `child` within `waits`, taking at most `cap` bytes from each of
+/// stdout and stderr. On timeout or over-cap the child is killed and reaped
+/// and the failure is said — a visible gap, never a shorter answer taken as
+/// the whole. A descendant still holding a pipe is not waited for: the
+/// drains share the deadline and a reader still blocked is left behind
+/// (WP-03B, ratified 2026-12-27; process-group kill would need a new libc
+/// dependency — offered as a follow-up decision).
+pub(crate) fn wait_bounded(
+    mut child: std::process::Child,
+    program: &str,
     waits: Duration,
+    cap: usize,
 ) -> Result<std::process::Output, String> {
     use std::io::Read as _;
-    let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{program} cannot run: {error}"))?;
     // Read both pipes while waiting, so a long answer cannot fill one and
-    // stall the program.
-    // A program's child may keep a pipe open after it ends: the reads get
-    // the same deadline, through a channel, and a reader still blocked is
-    // left behind rather than waited for.
+    // stall the program. Each drain reads at most cap+1 bytes: one past the
+    // cap says over, and the limit stops a flooding child at the cap rather
+    // than reading it whole.
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             let read = match pipe {
-                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
+                Some(pipe) => pipe
+                    .take(cap as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes),
                 None => Ok(bytes),
             };
             let _ = send.send(read);
@@ -1772,7 +1779,37 @@ pub(crate) fn output_within(
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
     let deadline = std::time::Instant::now() + waits;
+    // A drain that finished early hands its bytes over now: over-cap stops
+    // the child at once instead of waiting out the deadline.
+    let mut stdout_early = None;
+    let mut stderr_early = None;
     let status = loop {
+        for (slot, receive) in [(&mut stdout_early, &stdout), (&mut stderr_early, &stderr)] {
+            if slot.is_some() {
+                continue;
+            }
+            match receive.try_recv() {
+                Ok(read) => {
+                    if read.as_ref().is_ok_and(|bytes| bytes.len() > cap) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "{program} wrote more than {cap} bytes; stopped and said"
+                        ));
+                    }
+                    *slot =
+                        Some(read.map_err(|error| {
+                            format!("{program}'s output cannot be read: {error}")
+                        }));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *slot = Some(Err(format!(
+                        "{program}'s output cannot be read: the drain stopped"
+                    )));
+                }
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => {
@@ -1789,24 +1826,53 @@ pub(crate) fn output_within(
             Err(error) => return Err(format!("{program} cannot be waited for: {error}")),
         }
     };
-    // An output that cannot be read in full is an error, never a shorter
-    // answer taken as the whole.
-    let left = |receive: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>| {
-        receive
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .map_err(|_| {
-                format!(
-                    "{program} ended, but its output did not within {} s",
-                    waits.as_secs_f64()
-                )
-            })?
-            .map_err(|error| format!("{program}'s output cannot be read: {error}"))
+    // An output that cannot be read in full within the cap is an error,
+    // never a shorter answer taken as the whole.
+    let left = |receive: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+                early: Option<Result<Vec<u8>, String>>|
+     -> Result<Vec<u8>, String> {
+        let read = match early {
+            Some(read) => read,
+            None => receive
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .map_err(|_| {
+                    format!(
+                        "{program} ended, but its output did not within {} s",
+                        waits.as_secs_f64()
+                    )
+                })?
+                .map_err(|error| format!("{program}'s output cannot be read: {error}")),
+        };
+        let bytes = read?;
+        if bytes.len() > cap {
+            return Err(format!(
+                "{program} wrote more than {cap} bytes; the output is refused"
+            ));
+        }
+        Ok(bytes)
     };
     Ok(std::process::Output {
         status,
-        stdout: left(stdout)?,
-        stderr: left(stderr)?,
+        stdout: left(stdout, stdout_early)?,
+        stderr: left(stderr, stderr_early)?,
     })
+}
+
+/// Run `command` and take its output within `waits` and [`OUTPUT_CAP`]
+/// (WP-03B, ratified 2026-12-27): a stalled or flooding program must not
+/// hold the collect lock or a hook.
+pub(crate) fn output_within(
+    mut command: std::process::Command,
+    waits: Duration,
+) -> Result<std::process::Output, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program} cannot run: {error}"))?;
+    wait_bounded(child, &program, waits, OUTPUT_CAP)
 }
 
 /// ohjaa's proposals folder, found as ohjaa finds it: under
@@ -2582,6 +2648,43 @@ mod tests {
         echo.arg("hi");
         let out = output_within(echo, Duration::from_secs(5)).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+    }
+
+    /// WP-03B (ratified 2026-12-27): a child that writes past the cap is
+    /// stopped and said at the cap — not read whole, not waited out to the
+    /// deadline. The cap removed, the flood is read whole and this goes red.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_floods_is_stopped_at_the_cap_and_said() {
+        // Over the cap: stopped early with the cap said, not at the deadline.
+        let started = std::time::Instant::now();
+        let mut flood = std::process::Command::new("sh");
+        flood.args(["-c", "yes x | head -c 2000000"]);
+        let said = output_within(flood, Duration::from_secs(30));
+        match said {
+            Err(why) => assert!(why.contains("wrote more than"), "{why}"),
+            Ok(out) => panic!("the flood was read whole: {} bytes", out.stdout.len()),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stopped at the cap, not waited out to the deadline"
+        );
+        // Exactly at the cap: read whole, not refused.
+        let mut exact = std::process::Command::new("sh");
+        exact.args(["-c", &format!("head -c {} /dev/zero", OUTPUT_CAP)]);
+        let out = output_within(exact, Duration::from_secs(30)).unwrap();
+        assert_eq!(out.stdout.len(), OUTPUT_CAP);
+        // One past the cap: refused.
+        let mut over = std::process::Command::new("sh");
+        over.args(["-c", &format!("head -c {} /dev/zero", OUTPUT_CAP + 1)]);
+        let said = output_within(over, Duration::from_secs(30));
+        match said {
+            Err(why) => assert!(why.contains("wrote more than"), "{why}"),
+            Ok(out) => panic!(
+                "one past the cap was read whole: {} bytes",
+                out.stdout.len()
+            ),
+        }
     }
 
     /// A repo state as `repo_state` starts it, for the mapping tests.
