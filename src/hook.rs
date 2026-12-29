@@ -421,7 +421,10 @@ fn emit_pointers(common: &Path, head: &str, values: &[(String, bool)], deadline:
     let head = head.to_owned();
     let values = values.to_vec();
     std::thread::spawn(move || {
-        // The worker's own reads first: the commit's time (`observed_at`,
+        // Started goes first, before any slow read, so a timeout always
+        // knows how many trailers there are (review round 2, vessa#88).
+        let _ = sent.send(PointerProgress::Started(count_valid_trailers(&values)));
+        // The worker's own reads next: the commit's time (`observed_at`,
         // never the hook's clock) and the recording clock. A failure of
         // either fails every trailer, and each is said.
         let observed_at = match commit_time(&common, &head) {
@@ -441,11 +444,19 @@ fn emit_pointers(common: &Path, head: &str, values: &[(String, bool)], deadline:
             let _ = sent.send(PointerProgress::Done);
             return;
         };
-        pointer_worker(&common, &head, &values, &observed_at, &recorded_at, &sent);
+        pointer_worker_body(&common, &head, &values, &observed_at, &recorded_at, &sent);
     });
     collect_pointer_progress(&received, deadline, &mut |message| {
         eprintln!("vessa: {}", shown(message));
     });
+}
+
+/// How many of the trailers are valid identities the worker will answer.
+fn count_valid_trailers(values: &[(String, bool)]) -> usize {
+    values
+        .iter()
+        .filter(|(value, whole)| *whole && session_of(value).is_some())
+        .count()
 }
 
 /// Fan one batch failure out to every valid trailer, so each is said.
@@ -457,10 +468,8 @@ fn note_all(values: &[(String, bool)], sent: &std::sync::mpsc::Sender<PointerPro
     });
 }
 
-/// The emission worker: one message per valid trailer as it happens, then
-/// Done. `observed_at` and `recorded_at` are the caller's, so a test pins
-/// them.
-fn pointer_worker(
+/// The per-trailer loop: one Answered or Note per valid trailer, then Done.
+fn pointer_worker_body(
     common: &Path,
     head: &str,
     values: &[(String, bool)],
@@ -468,11 +477,6 @@ fn pointer_worker(
     recorded_at: &str,
     sent: &std::sync::mpsc::Sender<PointerProgress>,
 ) {
-    let total = values
-        .iter()
-        .filter(|(value, whole)| *whole && session_of(value).is_some())
-        .count();
-    let _ = sent.send(PointerProgress::Started(total));
     for_each_valid_trailer(values, |value, agent, session_id| {
         match emit_pointer(
             common,
@@ -514,7 +518,9 @@ fn for_each_valid_trailer(values: &[(String, bool)], mut f: impl FnMut(&str, &st
 /// The hook's side of the emission: say each note as it arrives, and on a
 /// timeout or a dead worker say exactly how many trailers answered — never
 /// a false claim over pointers already written, never discarded
-/// diagnostics.
+/// diagnostics. Everything already queued is consumed before the clock is
+/// judged (review round 2, vessa#88: a deadline check that returns first
+/// discards queued diagnostics and undercounts answered trailers).
 fn collect_pointer_progress(
     received: &std::sync::mpsc::Receiver<PointerProgress>,
     deadline: Instant,
@@ -527,37 +533,90 @@ fn collect_pointer_progress(
             ""
         }
     }
-    let mut total = 0usize;
-    let mut answered = 0usize;
+    struct Tally {
+        total: usize,
+        answered: usize,
+    }
+    impl Tally {
+        /// Account one message; false when Done arrived.
+        fn account(&mut self, message: PointerProgress, say: &mut dyn FnMut(&str)) -> bool {
+            match message {
+                PointerProgress::Started(n) => self.total = n,
+                PointerProgress::Note(note) => {
+                    self.answered += 1;
+                    say(&note);
+                }
+                PointerProgress::Answered => self.answered += 1,
+                PointerProgress::Done => return false,
+            }
+            true
+        }
+        fn timeout(&self) -> String {
+            format!(
+                "post-commit timed out; {} of {} trailers answered{}",
+                self.answered,
+                self.total,
+                rest(self.answered, self.total)
+            )
+        }
+        fn disconnected(&self) -> String {
+            format!(
+                "{} of {} trailers answered before vessa failed while reading{}",
+                self.answered,
+                self.total,
+                rest(self.answered, self.total)
+            )
+        }
+    }
+    let mut tally = Tally {
+        total: 0,
+        answered: 0,
+    };
     loop {
+        // Consume everything already queued before judging the clock.
+        loop {
+            match received.try_recv() {
+                Ok(message) => {
+                    if !tally.account(message, say) {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    say(&tally.disconnected());
+                    return;
+                }
+            }
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            say(&format!(
-                "post-commit timed out; {answered} of {total} trailers answered{}",
-                rest(answered, total)
-            ));
+            say(&tally.timeout());
             return;
         }
         match received.recv_timeout(remaining) {
-            Ok(PointerProgress::Started(n)) => total = n,
-            Ok(PointerProgress::Note(note)) => {
-                answered += 1;
-                say(&note);
+            Ok(message) => {
+                if !tally.account(message, say) {
+                    return;
+                }
             }
-            Ok(PointerProgress::Answered) => answered += 1,
-            Ok(PointerProgress::Done) => return,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                say(&format!(
-                    "post-commit timed out; {answered} of {total} trailers answered{}",
-                    rest(answered, total)
-                ));
+                // One last drain: a message may have arrived as the wait ended.
+                while let Ok(message) = received.try_recv() {
+                    if !tally.account(message, say) {
+                        return;
+                    }
+                }
+                say(&tally.timeout());
                 return;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                say(&format!(
-                    "{answered} of {total} trailers answered before vessa failed while reading{}",
-                    rest(answered, total)
-                ));
+                // Drain whatever was queued before the worker died.
+                while let Ok(message) = received.try_recv() {
+                    if !tally.account(message, say) {
+                        return;
+                    }
+                }
+                say(&tally.disconnected());
                 return;
             }
         }
@@ -1950,6 +2009,20 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// The test seam over the worker: Started, then the per-trailer loop,
+    /// run on a channel; `observed_at` and `recorded_at` are pinned here.
+    fn pointer_worker(
+        common: &Path,
+        head: &str,
+        values: &[(String, bool)],
+        observed_at: &str,
+        recorded_at: &str,
+        sent: &std::sync::mpsc::Sender<PointerProgress>,
+    ) {
+        let _ = sent.send(PointerProgress::Started(count_valid_trailers(values)));
+        pointer_worker_body(common, head, values, observed_at, recorded_at, sent);
+    }
+
     /// The test seam over the worker: run it on a channel and collect the
     /// notes, as the hook's main thread would say them.
     fn pointer_notes(
@@ -2100,6 +2173,32 @@ mod tests {
             vec![
                 "1 of 2 trailers answered before vessa failed while reading, the rest not answered"
                     .to_owned()
+            ]
+        );
+    }
+
+    /// Review round 2 (vessa#88), blocking: the deadline check must not
+    /// return before consuming already queued outcomes — a queued note is a
+    /// diagnostic that must be said, and a queued answer must be counted.
+    #[test]
+    fn a_timeout_drains_queued_outcomes_before_saying() {
+        let (sent, received) = std::sync::mpsc::channel();
+        sent.send(PointerProgress::Started(2)).unwrap();
+        sent.send(PointerProgress::Note(
+            "no pointer written for claude s-1: why".to_owned(),
+        ))
+        .unwrap();
+        sent.send(PointerProgress::Answered).unwrap();
+        // The deadline has already passed, with outcomes still queued.
+        let mut said: Vec<String> = Vec::new();
+        collect_pointer_progress(&received, Instant::now(), &mut |message| {
+            said.push(message.to_owned())
+        });
+        assert_eq!(
+            said,
+            vec![
+                "no pointer written for claude s-1: why".to_owned(),
+                "post-commit timed out; 2 of 2 trailers answered".to_owned(),
             ]
         );
     }
