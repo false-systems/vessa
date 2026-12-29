@@ -5549,4 +5549,53 @@ mod cl02v_tests {
         assert_eq!(cursor["frontier"], serde_json::json!([FACT_A]));
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn the_digest_json_keeps_its_v2_shape_under_the_gate() {
+        // V-8: no version bump for digest.v2 in this slice — under the
+        // gate the JSON record is still vessa-digest.v2 with the same
+        // session shape; the new fact_id/coverage ride only on the v5
+        // snapshot, never on the digest document Toimija consumes.
+        let dir = temp("v8-digest-shape");
+        let t0 = parse("2026-12-28T12:00:00+00:00").unwrap();
+        v5_snapshot(&dir, t0, &[("claude", "s-1", t0, "/work/alpha", FACT_A)]);
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            Some(t0),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 0);
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            record["schema"],
+            serde_json::Value::String("vessa-digest.v2".to_owned())
+        );
+        let session = &record["sessions"][0];
+        for classic in [
+            "agent",
+            "id",
+            "key",
+            "started_at",
+            "last_at",
+            "subagents",
+            "cwd",
+            "limitations",
+        ] {
+            assert!(
+                session.get(classic).is_some(),
+                "missing {classic}: {session}"
+            );
+        }
+        assert!(session.get("fact_id").is_none(), "{session}");
+        assert!(session.get("coverage").is_none(), "{session}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
