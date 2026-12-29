@@ -256,6 +256,51 @@ fn pi(id: &str, cwd: &Path, time: &str, words: &str) -> String {
     format!("{header}\n{user}\n{reply}\n")
 }
 
+/// A Vibe session `id` in `cwd`, with a person's message at `time` sealed in
+/// a chunk and the agent's reply half a minute later in the journal: the
+/// files of its session directory, as the unified store writes them, each
+/// with its path relative to the store's folder.
+fn vibe(id: &str, cwd: &Path, time: &str, words: &str) -> Vec<(String, String)> {
+    let meta = json!({
+        "session_id": id,
+        "parent_session_id": null,
+        "start_time": at(time),
+        "end_time": at(&later(time)),
+        "git_branch": null,
+        "environment": {"working_directory": text(cwd)},
+    });
+    let listing = json!({"entry": {
+        "identity": {"kind": "root", "session_id": id, "root_session_id": id,
+            "parent_session_id": null, "depth": 0},
+        "metadata": {"cwd": text(cwd)},
+        "session": {"id": id, "parentSessionId": null, "rootSessionId": id,
+            "createdAt": millis(time), "updatedAt": millis(&later(time))},
+    }});
+    let user = json!({"type": "message", "id": format!("rs-{id}-u"), "role": "user",
+        "source": "turn_start", "content": [{"type": "text", "text": words}],
+        "createdAt": millis(time), "sessionId": id});
+    let reply = json!({"type": "message", "id": format!("as-{id}-a"), "role": "assistant",
+        "content": [{"type": "text", "text": "Done."}],
+        "createdAt": millis(&later(time)), "sessionId": id});
+    let record = json!({
+        "type": "projection_delta",
+        "sequence": 1,
+        "payload": {"delta": [{"op": "append_entry", "entry": reply}]},
+        "previous_record_sha256": null,
+        "record_sha256": "abc",
+        "recovery_journal_record_version": 1,
+    });
+    vec![
+        (format!("{id}/meta.json"), meta.to_string()),
+        (format!("{id}/listing-summary.json"), listing.to_string()),
+        (format!("{id}/chunks/aaaa.json"), json!([user]).to_string()),
+        (
+            format!("{id}/journal/0000000000000001.jsonl"),
+            format!("{record}\n"),
+        ),
+    ]
+}
+
 /// An opencode store at `db`: a session in `cwd` with a person's message at
 /// `time` and its reply, and a subagent it started elsewhere a minute on.
 fn opencode(db: &Path, cwd: &Path, elsewhere: &Path, time: &str, words: &str) {
@@ -472,9 +517,10 @@ fn an_untraced_committer_adds_no_pointer_when_the_operation_is_named() {
 
     // The commit is made inside a toimija operation whose agent vessa does
     // not trace: no pointer, rather than the foreign session's. The marker
-    // records a full argv, matched by the program's basename.
+    // records a full argv, matched by the program's basename. Gemini has a
+    // built-in profile but no trace facet, so it stays untraced.
     let state = world.root.join("state");
-    world.marker(&state, "100-42", &["/usr/local/bin/vibe", "--resume"]);
+    world.marker(&state, "100-42", &["/usr/local/bin/gemini", "--resume"]);
     let (message, out) = world.prepare_env(
         &widget,
         &folder,
@@ -488,7 +534,7 @@ fn an_untraced_committer_adds_no_pointer_when_the_operation_is_named() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(message, "Fix the widget.\n");
     assert!(
-        stderr(&out).contains("toimija session 100-42 by vibe, which vessa does not trace"),
+        stderr(&out).contains("toimija session 100-42 by gemini, which vessa does not trace"),
         "{}",
         stderr(&out)
     );
@@ -524,6 +570,63 @@ fn a_traced_committer_keeps_the_window_pointers() {
     assert_eq!(
         trailers(&message),
         ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+}
+
+#[test]
+fn a_vibe_session_active_in_the_window_is_pointed() {
+    let world = World::new("vibe-window");
+    let widget = world.clone("widget");
+    // A Vibe session directory of the unified store, read through --input.
+    let folder = world.root.join("sessions");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, contents) in vibe("vibe-1", &widget, "10:05:00", "Fix the widget.") {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let (message, out) = world.prepare(&widget, &folder, "Fix the widget.\n", &["message"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: vibe vibe-1 (1 message, 2026-10-01 10:05 UTC)"]
+    );
+}
+
+#[test]
+fn a_vibe_committer_keeps_the_window_pointers() {
+    let world = World::new("vibe-committer");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "foreign.jsonl",
+            claude("foreign", &widget, &[("10:05:00", "Fix the widget.")]),
+        )],
+    );
+    // A commit inside an operation whose agent vessa traces — vibe since its
+    // importer shipped — keeps the window rule, as a claude operation does.
+    let state = world.root.join("state");
+    world.marker(&state, "100-42", &["vibe"]);
+    let (message, out) = world.prepare_env(
+        &widget,
+        &folder,
+        "Fix the widget.\n",
+        &["message"],
+        &[
+            ("TOIMIJA_SESSION", "100-42"),
+            ("TOIMIJA_STATE_DIR", text(&state)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        trailers(&message),
+        ["Agent-Session: claude foreign (1 message, 2026-10-01 10:05 UTC)"]
+    );
+    assert!(
+        !stderr(&out).contains("which vessa does not trace"),
+        "{}",
+        stderr(&out)
     );
 }
 
@@ -1628,10 +1731,11 @@ fn a_squash_carries_the_pointers_of_the_commits_it_squashes() {
         ]
     );
     // With the window withheld — the commit is made inside an operation
-    // whose agent vessa does not trace — the squashed commits' own pointers
-    // are history and stay; only the window's are withheld.
+    // whose agent vessa does not trace (gemini has no trace facet) — the
+    // squashed commits' own pointers are history and stay; only the
+    // window's are withheld.
     let state = world.root.join("state");
-    world.marker(&state, "100-42", &["vibe"]);
+    world.marker(&state, "100-42", &["gemini"]);
     let (message, out) = world.prepare_env(
         &widget,
         &folder,

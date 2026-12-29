@@ -1,0 +1,45 @@
+[
+  {
+    "type": "message",
+    "id": "rs-demo-1",
+    "role": "user",
+    "source": "turn_start",
+    "content": [{ "type": "text", "text": "Fix the widget." }],
+    "createdAt": 1790759100000,
+    "updatedAt": 1790759100000,
+    "generationStatus": "completed",
+    "sessionId": "vibe-demo",
+    "turnId": "turn-demo-1"
+  },
+  {
+    "type": "message",
+    "id": "as-demo-1",
+    "role": "assistant",
+    "content": [{ "type": "text", "text": "Done." }],
+    "createdAt": 1790759130000,
+    "updatedAt": 1790759130000,
+    "generationStatus": "completed",
+    "sessionId": "vibe-demo",
+    "turnId": "turn-demo-1"
+  },
+  {
+    "type": "effect",
+    "id": "effect-demo-1",
+    "detail": {
+      "kind": "tool",
+      "toolName": "file_system.edit",
+      "input": {
+        "file_path": "src/widget.rs",
+        "old_string": "fn widget() { }",
+        "new_string": "fn widget() { fixed(); }",
+        "replace_all": false
+      },
+      "display": { "message": "file_system.edit" }
+    },
+    "createdAt": 1790759145000,
+    "updatedAt": 1790759145000,
+    "generationStatus": "completed",
+    "sessionId": "vibe-demo",
+    "turnId": "turn-demo-1"
+  }
+]

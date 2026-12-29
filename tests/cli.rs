@@ -53,6 +53,64 @@ fn sessions_export_activity_without_accounting_or_messages() {
         }
     }
 }
+
+#[test]
+fn vibe_sessions_are_read_from_their_session_directories() {
+    let v = value(cli(&["sessions", "--input", "examples/vibe", "--json"]));
+    assert_eq!(v["schema"], "vessa-sessions.v1");
+    let sessions = v["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{v}");
+    let s = &sessions[0];
+    assert_eq!(s["agent"], "vibe");
+    assert_eq!(s["id"], "vibe-demo");
+    assert_eq!(s["parent"], Value::Null);
+    assert_eq!(s["started_at"], "2026-09-30T09:00:00.000000+00:00");
+    assert_eq!(s["cwd"], "/demo/widget");
+    assert!(s["limitations"].as_array().unwrap().is_empty(), "{s}");
+    assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+    // No accounting: a Vibe session's token usage is not imported.
+    for key in ["usage", "input_tokens", "output_tokens", "token_usage"] {
+        assert!(s.get(key).is_none(), "{key}");
+    }
+    // The same session under the agent's own selector.
+    let v = value(cli(&[
+        "sessions",
+        "--agent",
+        "vibe",
+        "--input",
+        "examples/vibe",
+        "--json",
+    ]));
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["sessions"][0]["agent"], "vibe");
+}
+
+#[test]
+fn vibe_messages_come_from_chunks_and_the_journal() {
+    let v = value(cli(&["messages", "--input", "examples/vibe", "--json"]));
+    let messages = v["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{v}");
+    // The sealed chunk's message first, then the journal's steered one.
+    assert_eq!(messages[0]["agent"], "vibe");
+    assert_eq!(messages[0]["session"], "vibe-demo");
+    assert_eq!(messages[0]["kind"], "message");
+    assert_eq!(messages[0]["id"], "rs-demo-1");
+    assert_eq!(messages[0]["at"], "2026-09-30T09:05:00+00:00");
+    assert_eq!(messages[0]["cwd"], "/demo/widget");
+    assert_eq!(messages[0]["text"], "Fix the widget.");
+    assert!(messages[0]["reply"].is_null(), "{}", messages[0]);
+    // A message steered mid-turn is a queued message, with the agent's
+    // reply attached.
+    assert_eq!(messages[1]["kind"], "queued");
+    assert_eq!(messages[1]["id"], "rs-demo-2");
+    assert_eq!(messages[1]["text"], "Also on Linux.");
+    assert_eq!(messages[1]["reply"]["text"], "Done.");
+    assert_eq!(messages[1]["reply"]["failed"], false);
+    assert_eq!(v["coverage"]["human"], 2);
+    assert_eq!(v["coverage"]["user_turns"], 2);
+    assert_eq!(v["sessions"][0]["messages"], 2);
+    assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+}
 #[test]
 fn unknown_pi_versions_are_partial() {
     for version in [serde_json::json!(4), Value::Null] {

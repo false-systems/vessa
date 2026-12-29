@@ -1,0 +1,35 @@
+{
+  "summary_version": 1,
+  "entry": {
+    "session_id": "vibe-demo",
+    "identity": {
+      "kind": "root",
+      "session_id": "vibe-demo",
+      "root_session_id": "vibe-demo",
+      "parent_session_id": null,
+      "depth": 0
+    },
+    "metadata": {
+      "cwd": "/demo/widget",
+      "root_session_id": "vibe-demo",
+      "parent_session_id": null
+    },
+    "session": {
+      "id": "vibe-demo",
+      "parentSessionId": null,
+      "rootSessionId": "vibe-demo",
+      "createdAt": 1790758800000,
+      "updatedAt": 1790759160000,
+      "status": { "type": "idle" },
+      "title": "Fix the widget",
+      "titleSource": "auto",
+      "preview": "Fix the widget."
+    },
+    "key": {
+      "current_sha256": "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000",
+      "journal_path": "journal/0000000000000001.jsonl",
+      "journal_size": 0,
+      "journal_mtime_ns": "1790759160000000000"
+    }
+  }
+}

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub fn read(paths: &[PathBuf]) -> Result<Report> {
     // ponytail: selected transcripts are held in memory; stream compact
     // summaries if archive size makes this one-shot reader too expensive.
-    let (mut report, wrappers) = sessions(paths, parse_file, true);
+    let (mut report, wrappers) = sessions(paths, Parse::Full);
     roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), true);
     check_launches(&mut report);
     link(&mut report, wrappers);
@@ -23,6 +23,14 @@ pub struct Day {
     pub older: Vec<PathBuf>,
 }
 
+/// How a source is read: whole, or its header alone. Both readers start at
+/// [`sessions`], so they list the same sessions in the same order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parse {
+    Full,
+    Header,
+}
+
 /// The sessions under `paths` read as [`read`] reads them, but only from the
 /// transcripts and opencode stores written to since `began` (a store by its
 /// own file or its `-wal` log, whichever is newer): one last written before
@@ -34,9 +42,13 @@ pub struct Day {
 /// was nothing to list at all.
 pub fn read_for_day(paths: &[PathBuf], began: chrono::DateTime<chrono::FixedOffset>) -> Day {
     let mut warnings = Vec::new();
-    let (files, stores) = transcripts(paths, &mut warnings);
-    let read = |files: Vec<PathBuf>, stores: Vec<PathBuf>, warnings: Vec<String>, said: bool| {
-        let (mut report, wrappers) = sessions_of(files, stores, warnings, parse_file, true);
+    let (files, stores, vibe) = transcripts(paths, &mut warnings);
+    let read = |files: Vec<PathBuf>,
+                stores: Vec<PathBuf>,
+                vibe: Vec<PathBuf>,
+                warnings: Vec<String>,
+                said: bool| {
+        let (mut report, wrappers) = sessions_of(files, stores, vibe, warnings, Parse::Full);
         roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), true);
         check_launches(&mut report);
         link(&mut report, wrappers);
@@ -50,7 +62,7 @@ pub fn read_for_day(paths: &[PathBuf], began: chrono::DateTime<chrono::FixedOffs
         .any(|file| file.extension().is_some_and(|s| s == "json"))
     {
         return Day {
-            report: read(files, stores, warnings, true),
+            report: read(files, stores, vibe, warnings, true),
             older: Vec::new(),
         };
     }
@@ -80,22 +92,30 @@ pub fn read_for_day(paths: &[PathBuf], began: chrono::DateTime<chrono::FixedOffs
             older.push(store);
         }
     }
-    let nothing_listed = day.is_empty() && day_stores.is_empty() && older.is_empty();
+    let mut day_vibe = Vec::new();
+    for dir in vibe {
+        // A session directory is written when any of its files was.
+        if since(crate::vibe::last_written(&dir)) {
+            day_vibe.push(dir);
+        } else {
+            older.push(dir);
+        }
+    }
+    let nothing_listed =
+        day.is_empty() && day_stores.is_empty() && day_vibe.is_empty() && older.is_empty();
     Day {
-        report: read(day, day_stores, warnings, nothing_listed),
+        report: read(day, day_stores, day_vibe, warnings, nothing_listed),
         older,
     }
 }
 
-/// The sessions of exactly these transcripts and opencode stores, with their
-/// headers alone, as [`headers`] reads them; nothing is listed again, so a
-/// transcript's subagent folder does not come along.
+/// The sessions of exactly these transcripts, opencode stores and Vibe
+/// session directories, with their headers alone, as [`headers`] reads them;
+/// nothing is listed again, so a transcript's subagent folder does not come
+/// along.
 pub fn headers_of(sources: &[PathBuf]) -> Report {
-    let (stores, files): (Vec<PathBuf>, Vec<PathBuf>) = sources
-        .iter()
-        .cloned()
-        .partition(|path| crate::opencode::is_store(path));
-    let (mut report, wrappers) = sessions_of(files, stores, Vec::new(), header_file, false);
+    let (files, stores, vibe) = partition(sources);
+    let (mut report, wrappers) = sessions_of(files, stores, vibe, Vec::new(), Parse::Header);
     roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), false);
     link(&mut report, wrappers);
     report
@@ -105,7 +125,7 @@ pub fn headers_of(sources: &[PathBuf]) -> Report {
 /// says about itself, read by the same rules as [`read`], from only as many
 /// of its records as settle them (see [`Scan::settled`]).
 pub fn headers(paths: &[PathBuf]) -> Result<Report> {
-    let (mut report, wrappers) = sessions(paths, header_file, false);
+    let (mut report, wrappers) = sessions(paths, Parse::Header);
     // Headers carry no limitations: a looping lineage stands alone silently.
     roots(&mut report.sessions.iter_mut().collect::<Vec<_>>(), false);
     report.schema = "vessa-session-headers.v1".into();
@@ -117,24 +137,20 @@ pub fn headers(paths: &[PathBuf]) -> Result<Report> {
 /// Every transcript under `paths`, read with `parse`, one session per native
 /// identity, parents first; with the linked session records given. Both
 /// readers start here, so they list the same sessions in the same order.
-fn sessions(
-    paths: &[PathBuf],
-    parse: fn(&Path) -> Result<Parsed>,
-    activity: bool,
-) -> (Report, Vec<Value>) {
+fn sessions(paths: &[PathBuf], parse: Parse) -> (Report, Vec<Value>) {
     let mut warnings = Vec::new();
-    let (files, stores) = transcripts(paths, &mut warnings);
-    sessions_of(files, stores, warnings, parse, activity)
+    let (files, stores, vibe) = transcripts(paths, &mut warnings);
+    sessions_of(files, stores, vibe, warnings, parse)
 }
 
-/// [`sessions`] of these transcripts and stores, already listed, with the
-/// warnings their listing gave.
+/// [`sessions`] of these transcripts, stores and Vibe session directories,
+/// already listed, with the warnings their listing gave.
 fn sessions_of(
     files: Vec<PathBuf>,
     stores: Vec<PathBuf>,
+    vibe: Vec<PathBuf>,
     warnings: Vec<String>,
-    parse: fn(&Path) -> Result<Parsed>,
-    activity: bool,
+    parse: Parse,
 ) -> (Report, Vec<Value>) {
     let mut report = Report {
         schema: "vessa-sessions.v1".into(),
@@ -143,6 +159,7 @@ fn sessions_of(
     };
     let mut wrappers = Vec::new();
     // Each store's model responses, read once, for all its sessions.
+    let activity = parse == Parse::Full;
     let mut responses: HashMap<PathBuf, Result<crate::opencode::BySession, String>> =
         HashMap::new();
     for (store, stored) in opencode_sessions(&stores, &mut warn(&mut report.warnings)) {
@@ -172,7 +189,11 @@ fn sessions_of(
         report.sessions.push(s);
     }
     for file in files {
-        match parse(&file) {
+        let parsed = match parse {
+            Parse::Full => parse_file(&file),
+            Parse::Header => header_file(&file),
+        };
+        match parsed {
             Ok(Parsed::Session(session)) => report.sessions.push(*session),
             Ok(Parsed::Wrappers(records, warnings)) => {
                 wrappers.extend(records);
@@ -181,6 +202,19 @@ fn sessions_of(
             Err(error) => report
                 .warnings
                 .push(format!("{}: {error:#}", file.display())),
+        }
+    }
+    // A Vibe session directory is one session, read by its own importer.
+    for dir in vibe {
+        let read = match parse {
+            Parse::Full => crate::vibe::read(&dir).map(|read| read.session),
+            Parse::Header => crate::vibe::header(&dir),
+        };
+        match read {
+            Ok(session) => report.sessions.push(session),
+            Err(error) => report
+                .warnings
+                .push(format!("{}: {error:#}", dir.display())),
         }
     }
     // Native IDs survive resume. Keep the latest activity across copies.
@@ -246,9 +280,12 @@ fn roots(sessions: &mut [&mut Session], limit: bool) {
 }
 
 /// Every file under `paths` that may be a transcript or an ohjaa export, in
-/// path order, once each, and the opencode stores given; what could not be
-/// listed is a warning.
-fn transcripts(paths: &[PathBuf], warnings: &mut Vec<String>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// path order, once each, the opencode stores given, and the Vibe session
+/// directories found; what could not be listed is a warning.
+fn transcripts(
+    paths: &[PathBuf],
+    warnings: &mut Vec<String>,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let sources = transcript_sources(paths);
     warnings.extend(
         sources
@@ -256,19 +293,40 @@ fn transcripts(paths: &[PathBuf], warnings: &mut Vec<String>) -> (Vec<PathBuf>, 
             .into_iter()
             .map(|(path, why)| format!("{}: {why}", path.display())),
     );
-    (sources.files, sources.stores)
+    (sources.files, sources.stores, sources.vibe)
+}
+
+/// The sources partitioned as every reader partitions them: transcript
+/// files, opencode stores, and Vibe session directories.
+fn partition(sources: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut stores = Vec::new();
+    let mut vibe = Vec::new();
+    for path in sources {
+        if crate::opencode::is_store(path) {
+            stores.push(path.clone());
+        } else if crate::vibe::is_session_dir(path) {
+            vibe.push(path.clone());
+        } else {
+            files.push(path.clone());
+        }
+    }
+    (files, stores, vibe)
 }
 
 struct Sources {
     files: Vec<PathBuf>,
     /// opencode stores: SQLite databases, each holding many sessions.
     stores: Vec<PathBuf>,
+    /// Vibe session directories, each holding one session.
+    vibe: Vec<PathBuf>,
     gaps: Vec<(PathBuf, String)>,
 }
 
 fn transcript_sources(paths: &[PathBuf]) -> Sources {
     let mut files = Vec::new();
     let mut stores = Vec::new();
+    let mut vibe = Vec::new();
     let mut gaps = Vec::new();
     for path in paths {
         if crate::opencode::is_store(path) {
@@ -278,7 +336,14 @@ fn transcript_sources(paths: &[PathBuf]) -> Sources {
             }
             continue;
         }
-        if let Err(error) = discover(path, &mut files, &mut stores) {
+        if crate::vibe::is_session_dir(path) {
+            match path.canonicalize() {
+                Ok(dir) => vibe.push(dir),
+                Err(error) => gaps.push((path.clone(), error.to_string())),
+            }
+            continue;
+        }
+        if let Err(error) = discover(path, &mut files, &mut stores, &mut vibe) {
             gaps.push((path.clone(), error.to_string()));
         }
         // Claude Code keeps a session's subagent transcripts beside it, in
@@ -288,7 +353,7 @@ fn transcript_sources(paths: &[PathBuf]) -> Sources {
         if path.extension().is_some_and(|s| s == "jsonl")
             && std::fs::symlink_metadata(&subagents).is_ok()
         {
-            if let Err(error) = discover(&subagents, &mut files, &mut stores) {
+            if let Err(error) = discover(&subagents, &mut files, &mut stores, &mut vibe) {
                 gaps.push((subagents, error.to_string()));
             }
         }
@@ -297,9 +362,12 @@ fn transcript_sources(paths: &[PathBuf]) -> Sources {
     files.dedup();
     stores.sort();
     stores.dedup();
+    vibe.sort();
+    vibe.dedup();
     Sources {
         files,
         stores,
+        vibe,
         gaps,
     }
 }
@@ -320,7 +388,8 @@ pub fn widen(span: &mut Option<Span>, at: chrono::DateTime<chrono::FixedOffset>)
 
 /// The session sources written to after a time.
 pub struct Written {
-    /// Transcripts and opencode stores, by their canonical paths.
+    /// Transcripts, opencode stores and Vibe session directories, by their
+    /// canonical paths.
     pub paths: Vec<PathBuf>,
     /// The other transcripts: what a session active since may count with.
     pub others: Vec<PathBuf>,
@@ -333,7 +402,7 @@ pub struct Written {
 /// A file of linked session records holds no session, and is left out.
 pub fn written_since(paths: &[PathBuf], since: chrono::DateTime<chrono::FixedOffset>) -> Written {
     let mut warnings = Vec::new();
-    let (files, stores) = transcripts(paths, &mut warnings);
+    let (files, stores, vibe) = transcripts(paths, &mut warnings);
     let (mut written, mut others) = (Vec::new(), Vec::new());
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified());
     for path in files.into_iter().chain(stores.iter().cloned()) {
@@ -355,6 +424,14 @@ pub fn written_since(paths: &[PathBuf], since: chrono::DateTime<chrono::FixedOff
             Ok(_) if !stores.contains(&path) => others.push(path),
             Ok(_) => {}
             Err(error) => warnings.push(format!("{}: {error}", path.display())),
+        }
+    }
+    for dir in vibe {
+        // A session directory is written when any of its files was.
+        match crate::vibe::last_written(&dir) {
+            Some(at) if chrono::DateTime::<chrono::Utc>::from(at) > since => written.push(dir),
+            Some(_) => others.push(dir),
+            None => warnings.push(format!("{}: cannot be looked at", dir.display())),
         }
     }
     Written {
@@ -389,16 +466,12 @@ pub struct Active {
 /// merges them.
 pub fn active(written: &Written, since: chrono::DateTime<chrono::FixedOffset>) -> Active {
     let mut found = Active::default();
-    let (stores, files): (Vec<PathBuf>, Vec<PathBuf>) = written
-        .paths
-        .iter()
-        .cloned()
-        .partition(|path| crate::opencode::is_store(path));
+    let (files, stores, vibe) = partition(&written.paths);
     let mut read = Vec::new();
     let take = |files: &[PathBuf], read: &mut Vec<_>, warnings: &mut Vec<String>| {
         for (path, result) in files
             .iter()
-            .zip(each(files, |path| active_file(path, since)))
+            .zip(each(files, |path| active_source(path, since)))
         {
             match result {
                 Ok(session) => read.push((path.clone(), session)),
@@ -407,6 +480,7 @@ pub fn active(written: &Written, since: chrono::DateTime<chrono::FixedOffset>) -
         }
     };
     take(&files, &mut read, &mut found.warnings);
+    take(&vibe, &mut read, &mut found.warnings);
     for store in &stores {
         match active_store(store, since, &mut found.warnings) {
             Ok(sessions) => read.extend(sessions.into_iter().map(|s| (store.clone(), s))),
@@ -523,6 +597,39 @@ fn each<T: Send>(items: &[PathBuf], work: impl Fn(&Path) -> T + Sync) -> Vec<T> 
     });
     done.sort_by_key(|(i, _)| *i);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// One source's session, the paths its structured tool calls name, and when
+/// it was active after `since`: a Vibe session directory read by its own
+/// importer, any other source read as a transcript file.
+fn active_source(
+    path: &Path,
+    since: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(Session, Option<Span>)> {
+    if crate::vibe::is_session_dir(path) {
+        active_vibe(path, since)
+    } else {
+        active_file(path, since)
+    }
+}
+
+/// A Vibe session directory read whole, as [`active_file`] reads a
+/// transcript: its header, the paths its tool calls name, and when it was
+/// active after `since` — its history entries dated after it.
+fn active_vibe(
+    dir: &Path,
+    since: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(Session, Option<Span>)> {
+    let read = crate::vibe::read(dir)?;
+    let mut span = None;
+    for entry in &read.entries {
+        if let Some(at) = entry.at.map(|at| at.fixed_offset()) {
+            if at > since {
+                widen(&mut span, at);
+            }
+        }
+    }
+    Ok((read.session, span))
 }
 
 /// One transcript's header, the paths its tool calls name, and when it was
@@ -840,15 +947,26 @@ fn say_when_none(report: &mut Report) {
     }
 }
 
-/// The transcripts under `path` into `out`, and the opencode stores in the
+/// The transcripts under `path` into `out`, the opencode stores in the
 /// folders under it (each named `opencode.db`, as opencode names its own)
-/// into `stores`. A store given as a file is taken before this.
-fn discover(path: &Path, out: &mut Vec<PathBuf>, stores: &mut Vec<PathBuf>) -> Result<()> {
+/// into `stores`, and the Vibe session directories into `vibe` — a session
+/// directory is one session, so it is taken whole and not searched through.
+/// A store or a session directory given as a path is taken before this.
+fn discover(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    stores: &mut Vec<PathBuf>,
+    vibe: &mut Vec<PathBuf>,
+) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         bail!("symlink not followed; provide its real path");
     }
     if meta.is_dir() {
+        if crate::vibe::is_session_dir(path) {
+            vibe.push(path.canonicalize()?);
+            return Ok(());
+        }
         for item in std::fs::read_dir(path)? {
             let item = item?;
             let kind = item.file_type()?;
@@ -859,7 +977,7 @@ fn discover(path: &Path, out: &mut Vec<PathBuf>, stores: &mut Vec<PathBuf>) -> R
             // Native session directories also hold JSON metadata, not session
             // exports. JSON exports must be selected explicitly with --input.
             if kind.is_dir() || item.path().extension().is_some_and(|s| s == "jsonl") {
-                discover(&item.path(), out, stores)?;
+                discover(&item.path(), out, stores, vibe)?;
             }
         }
     } else if meta.is_file()
@@ -1466,10 +1584,11 @@ pub fn messages(
         later: select.until.map(|_| 0),
         ..Default::default()
     };
-    // Each transcript's header, read as `sessions --headers` reads it, and
-    // each opencode session, with the store that holds it.
+    // Each transcript's header, read as `sessions --headers` reads it, each
+    // opencode session, with the store that holds it, and each Vibe session
+    // directory's header.
     let mut headers = Vec::new();
-    let (files, stores) = transcripts(paths, &mut warnings);
+    let (files, stores, vibe) = transcripts(paths, &mut warnings);
     // What each opencode store says of its sessions besides their headers.
     let mut stored: HashMap<(PathBuf, String), crate::opencode::Facts> = HashMap::new();
     for (store, s) in opencode_sessions(&stores, &mut warn(&mut warnings)) {
@@ -1487,6 +1606,12 @@ pub fn messages(
         match header(&file) {
             Ok(session) => headers.push((file, session)),
             Err(error) => warnings.push(format!("{}: {error:#}", file.display())),
+        }
+    }
+    for dir in vibe {
+        match crate::vibe::header(&dir) {
+            Ok(session) => headers.push((dir, session)),
+            Err(error) => warnings.push(format!("{}: {error:#}", dir.display())),
         }
     }
     // As the other readers do, so `--session` selects the same subagents.
@@ -1596,12 +1721,16 @@ pub fn messages(
         // A transcript last written before `since` holds no message from
         // after it. An opencode store holds every session, so a session of
         // one is placed by its newest message instead: none created after
-        // `since`, none listed.
+        // `since`, none listed. A Vibe session directory is placed by its
+        // newest write.
         if let Some(since) = select.since {
             let unmodified = if s.agent == "opencode" {
                 stored
                     .get(&(path.clone(), s.id.clone()))
                     .is_some_and(|facts| facts.last.is_none_or(|ms| ms <= since.timestamp_millis()))
+            } else if s.agent == "vibe" {
+                crate::vibe::last_written(path)
+                    .is_some_and(|at| chrono::DateTime::<chrono::Utc>::from(at) < since)
             } else {
                 std::fs::metadata(path)
                     .and_then(|m| m.modified())
@@ -1849,6 +1978,9 @@ fn turns(path: &Path, s: &Session, scrub: bool) -> Result<Turns> {
             scrub,
             s.subagent,
         ));
+    }
+    if s.agent == "vibe" {
+        return vibe_turns(path, scrub);
     }
     let file = BufReader::new(std::fs::File::open(path)?);
     let mut read = Turns::default();
@@ -2166,6 +2298,62 @@ fn opencode_turns(records: Vec<(usize, Value)>, scrub: bool, subagent: bool) -> 
         }
     }
     read
+}
+
+/// A Vibe session directory's turns, from its history entries ([`crate::vibe`]).
+/// A `message` entry with role `user` is a person's turn — one whose
+/// `source` is `turn_steer`, typed while the agent worked and handed to it
+/// mid-turn, is a `queued` message, as Claude Code's queued commands are;
+/// role `assistant` is an agent turn. Reasoning and tool effects are not
+/// prose, as with the other agents.
+fn vibe_turns(dir: &Path, scrub: bool) -> Result<Turns> {
+    let mut limitations = Vec::new();
+    let entries = crate::vibe::entries(dir, &mut limitations)?;
+    let mut read = Turns {
+        limitations,
+        ..Default::default()
+    };
+    for entry in entries {
+        let v = &entry.value;
+        if v["type"].as_str() != Some("message") {
+            continue;
+        }
+        let at = entry.at.map(|at| at.to_rfc3339());
+        let id = v["id"].as_str().map(str::to_owned);
+        let turn = match v["role"].as_str() {
+            Some("user") => {
+                let kind = if v["source"].as_str() == Some("turn_steer") {
+                    "queued"
+                } else {
+                    "message"
+                };
+                Some(Turn {
+                    id,
+                    kind,
+                    ..Turn::user(content(&v["content"]), None)
+                })
+            }
+            Some("assistant") => {
+                let failed = v["generationStatus"].as_str() == Some("error")
+                    || v["outcome"].as_str() == Some("error");
+                let mut text = content(&v["content"]);
+                if failed && text.trim().is_empty() {
+                    text = "error reply without text".into();
+                }
+                Turn::agent(text, failed).map(|turn| Turn { id, ..turn })
+            }
+            _ => None,
+        };
+        if let Some(mut turn) = turn {
+            if !turn.user {
+                turn.cut(scrub);
+            }
+            turn.line = entry.line;
+            turn.at = at;
+            read.turns.push(turn);
+        }
+    }
+    Ok(read)
 }
 
 fn pi_turn(v: &Value) -> Option<Turn> {
