@@ -111,6 +111,51 @@ fn vibe_messages_come_from_chunks_and_the_journal() {
     assert_eq!(v["sessions"][0]["messages"], 2);
     assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
 }
+
+#[test]
+fn vibe_messages_with_unreadable_metadata_are_partial_not_complete() {
+    // A session directory whose meta.json is not JSON: the header read says
+    // so, and the limitation stays with the session's turns, so messages
+    // reports partial coverage rather than a complete count.
+    let dir = temp("vibe-broken-meta");
+    let session = dir.join("vibe-broken");
+    std::fs::create_dir_all(session.join("journal")).unwrap();
+    std::fs::write(
+        session.join("CURRENT"),
+        r#"{"session_id":"vibe-broken","store_format":"mistral.vibe.unified-session-store/v1"}"#,
+    )
+    .unwrap();
+    std::fs::write(session.join("meta.json"), "{broken").unwrap();
+    std::fs::write(
+        session.join("journal/0000000000000001.jsonl"),
+        "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"append_entry\",\"entry\":{\"type\":\"message\",\"id\":\"rs-1\",\"role\":\"user\",\"source\":\"turn_start\",\"content\":[{\"type\":\"text\",\"text\":\"Fix it.\"}],\"createdAt\":1790759100000}}]}}\n",
+    )
+    .unwrap();
+    let out = cli(&["messages", "--input", session.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["coverage"]["human"], 1, "{v}");
+    assert!(
+        !v["coverage"]["limitations"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
+    assert!(
+        v["coverage"]["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|limitation| limitation
+                .as_str()
+                .is_some_and(|text| text.contains("not JSON"))),
+        "{v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[test]
 fn unknown_pi_versions_are_partial() {
     for version in [serde_json::json!(4), Value::Null] {

@@ -52,7 +52,9 @@ read.
 - a `.jsonl` transcript of Claude Code, Codex or pi;
 - a directory, which is searched for `.jsonl` transcripts, for files
   named `opencode.db`, and for Vibe session directories (a directory whose
-  `journal/` holds `.jsonl` record files is one session, taken whole);
+  `CURRENT` file declares the `mistral.vibe.unified-session-store/` format
+  and whose `journal/` holds `.jsonl` record files is one session, taken
+  whole);
 - an opencode store: a SQLite database, or a file ending in `.db`, read
   through the `sqlite3` command, read-only, which gets 10 s and 1 MiB on each
   of stdout and stderr — one that does not answer in time or writes past the
