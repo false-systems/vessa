@@ -113,6 +113,11 @@ pub(crate) struct SnapSession {
     /// `source_sha256` under the gate; never serialized (V-2, X-6).
     #[serde(skip)]
     pub source: String,
+    /// The content digest of the source **as parsed** (model::Session's),
+    /// so the fact binds to the bytes the activity came from; never
+    /// serialized. `None` falls back to hashing the file at emit time.
+    #[serde(skip)]
+    pub source_sha256: Option<String>,
 }
 
 impl SnapSession {
@@ -527,6 +532,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             fact_id: None,
             coverage: None,
             source: family.main.source.clone(),
+            source_sha256: family.main.source_sha256.clone(),
         });
     }
     if families_withheld > 0 {
@@ -685,7 +691,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // v4, byte-identical.
     let envelopes = crate::envelope::shadow_gate();
     if envelopes {
-        emit_facts(&mut sessions, &folder_clones, &mut warnings, &now);
+        emit_facts(&mut sessions, &folder_clones, &now);
     }
     let collected = Collected {
         schema: if envelopes {
@@ -755,19 +761,33 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
 /// session's `vessa-session-fact.v1` envelope into the common folder of the
 /// clone the session ran in (V-3), and record the fact id and the
 /// structured coverage on the snapshot's session (V-6). A fact that cannot
-/// be written is said and never fails the collect (V-9); the existing
-/// artifacts are untouched. Facts link no `previous` yet — the DAG
-/// projector is a following commit — and a session placed in no repository
-/// gets no fact, said.
+/// be written is said on stderr and in the session's structured coverage,
+/// and never fails the collect or freezes the digest cursor (V-9): the
+/// shadow emission is not a read failure. An unchanged session keeps its
+/// head fact's id — `same_fact` sets aside `recorded_at` (adapter metadata,
+/// ARC-003) — so a collect that changed nothing writes nothing new and the
+/// cursor's id-based dedup holds (V-5); a changed session writes a new fact
+/// linking the old head in `previous` (the per-subject DAG). An opencode
+/// session's source is the shared SQLite store, not its own transcript, so
+/// no fact is hashed from it, said. A session placed in no repository gets
+/// no fact, said on stderr.
 fn emit_facts(
     sessions: &mut [SnapSession],
     folder_clones: &[(PathBuf, PathBuf, PathBuf)],
-    warnings: &mut Vec<String>,
     now: &chrono::DateTime<chrono::Utc>,
 ) {
-    let at = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let recorded_at = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut no_repository = 0usize;
+    let mut no_transcript = 0usize;
     for session in sessions.iter_mut() {
+        // An opencode session's source is the whole SQLite store, shared by
+        // every session: hashing it would bind unrelated sessions' bytes to
+        // this fact and miss uncheckpointed WAL changes. No fact is hashed
+        // from it; said once below.
+        if session.agent == "opencode" {
+            no_transcript += 1;
+            continue;
+        }
         let clone = folder_clones
             .iter()
             .find(|(cwd, _, _)| cwd.as_path() == Path::new(&session.cwd));
@@ -790,9 +810,18 @@ fn emit_facts(
             Vec::new()
         };
         let written = (|| -> Result<String, String> {
-            let source = std::fs::read(&session.source)
-                .map_err(|error| format!("the source transcript cannot be read: {error}"))?;
-            let source_sha256 = crate::envelope::content_digest(&source);
+            // The source hash binds to the bytes the session was parsed
+            // from (model::Session's, taken at parse time); only a session
+            // whose reader took none falls back to hashing the file now.
+            let source_sha256 = match &session.source_sha256 {
+                Some(hash) => hash.clone(),
+                None => {
+                    let source = std::fs::read(&session.source).map_err(|error| {
+                        format!("the source transcript cannot be read: {error}")
+                    })?;
+                    crate::envelope::content_digest(&source)
+                }
+            };
             // The repository identity hash (V-2): the clone's origin URL
             // when git reads one — the identity two clones of one
             // repository share — else the common folder's own path; only
@@ -802,6 +831,21 @@ fn emit_facts(
                 _ => common.display().to_string(),
             };
             let repo_sha256 = crate::envelope::content_digest(identity.as_bytes());
+            // The head fact of this session, if one exists: an unchanged
+            // session keeps its id, a changed one links it in `previous`.
+            let head = crate::facts::read_head_fact(common, &session.agent, &session.id)?;
+            let previous: Vec<String> = head
+                .as_ref()
+                .map(|(id, _)| vec![id.clone()])
+                .unwrap_or_default();
+            // observed_at is when the source fact was observed — the
+            // session's own activity time, never the collect's clock.
+            let observed_at = session
+                .last_at
+                .as_deref()
+                .or(session.started_at.as_deref())
+                .unwrap_or(&recorded_at)
+                .to_owned();
             let input = crate::facts::FactInput {
                 agent: &session.agent,
                 session_id: &session.id,
@@ -811,15 +855,21 @@ fn emit_facts(
                 placement_class: crate::facts::PlacementClass::Folder,
                 repo_sha256: &repo_sha256,
                 gaps: gaps.clone(),
-                previous: Vec::new(),
-                observed_at: &at,
-                recorded_at: &at,
+                previous,
+                observed_at: &observed_at,
+                recorded_at: &recorded_at,
             };
             let (value, bytes) = crate::facts::fact_envelope(&input)?;
             let id = value["id"]
                 .as_str()
                 .ok_or_else(|| "the fact carries no id".to_owned())?
                 .to_owned();
+            if let Some((head_id, head_value)) = &head {
+                if crate::facts::same_fact(head_value, &value) {
+                    // Unchanged: the head already records this fact.
+                    return Ok(head_id.clone());
+                }
+            }
             crate::facts::write_fact(common, &id, &bytes)?;
             crate::facts::index_fact(common, &session.agent, &session.id, &bytes)?;
             Ok(id)
@@ -830,22 +880,38 @@ fn emit_facts(
                 session.fact_id = Some(id);
             }
             Err(why) => {
-                // Said, never silent, never fatal to the collect (V-9): the
-                // session keeps its place in the snapshot without a fact id.
-                warnings.push(format!(
-                    "no session fact written for {}: {}",
-                    session.key,
+                // Said on stderr and in the session's structured coverage,
+                // never silent and never fatal to the collect or the
+                // cursor (V-9): the session keeps its place in the snapshot
+                // without a fact id.
+                eprintln!(
+                    "vessa: no session fact written for {}: {}",
+                    clean(&session.key),
                     clean(&why)
+                );
+                let gap = crate::envelope::Gap::new(
+                    crate::envelope::gap_code::UNREADABLE_FACT,
+                    "fact-store",
+                    Some(&session.key),
+                );
+                session.coverage = Some(crate::envelope::coverage(
+                    &gap.into_iter().collect::<Vec<_>>(),
                 ));
             }
         }
     }
     if no_repository > 0 {
-        warnings.push(format!(
-            "{} placed in no repository; no session fact was written for {} (V-3)",
+        eprintln!(
+            "vessa: {} placed in no repository; no session fact was written for {} (V-3)",
             crate::render::many(no_repository, "session"),
             if no_repository == 1 { "it" } else { "them" },
-        ));
+        );
+    }
+    if no_transcript > 0 {
+        eprintln!(
+            "vessa: {} whose source is a shared store, not its own transcript; no session fact was hashed from it",
+            crate::render::many(no_transcript, "opencode session"),
+        );
     }
 }
 
@@ -1171,8 +1237,33 @@ fn digest_inner(
                 v3_frontier = Some(cursor.frontier.into_iter().collect());
                 // Id-based dedup needs no lookback overlap: a session whose
                 // fact changed has a new envelope id and is new; the window
-                // is the snapshot's own kept coverage.
-                as_of - KEPT
+                // is the snapshot's own kept coverage. The lookback never
+                // reaches before a legacy import's floor, so the migration
+                // replays nothing it promised not to (V-5).
+                let window = as_of - KEPT;
+                match &not_before {
+                    Some(floor) => match parse(floor) {
+                        // A floor after the snapshot's time is inconsistent
+                        // state, not a window: said and frozen, never
+                        // silently excluding new activity.
+                        Some(floor) if floor > as_of => {
+                            cursor_gap = Some(
+                                "the cursor's import floor is after the snapshot's time; the cursor is inconsistent and frozen"
+                                    .to_owned(),
+                            );
+                            window
+                        }
+                        Some(floor) => window.max(floor),
+                        None => {
+                            cursor_gap = Some(
+                                "the cursor's import floor is unreadable; the cursor is frozen"
+                                    .to_owned(),
+                            );
+                            window
+                        }
+                    },
+                    None => window,
+                }
             }
             CursorState::Current(cursor) => v2_window(
                 &cursor,
@@ -2988,7 +3079,9 @@ fn legacy_snapshot_note(schema: &str) -> String {
 }
 
 /// Whether a v5 session's structured coverage is readable: a ratified
-/// state token and gaps that all parse as `vessa-gap.v1` (X-5, V-7).
+/// state token, a `gaps` array that is present, and gaps that all parse as
+/// `vessa-gap.v1` — and the state agreeing with the gaps (`complete` over
+/// none, `partial` over some; a contradiction is refused, X-5, V-7).
 fn valid_coverage(value: &serde_json::Value) -> Result<(), String> {
     let state = value
         .get("state")
@@ -2997,12 +3090,20 @@ fn valid_coverage(value: &serde_json::Value) -> Result<(), String> {
     if !matches!(state, "complete" | "partial") {
         return Err(format!("unrecognized coverage state {state:?}"));
     }
-    if let Some(gaps) = value.get("gaps").and_then(|gaps| gaps.as_array()) {
-        for gap in gaps {
-            crate::envelope::Gap::from_value(gap)?;
-        }
+    let gaps = value
+        .get("gaps")
+        .and_then(|gaps| gaps.as_array())
+        .ok_or_else(|| "coverage carries no gaps array".to_owned())?;
+    for gap in gaps {
+        crate::envelope::Gap::from_value(gap)?;
     }
-    Ok(())
+    match (state, gaps.is_empty()) {
+        ("complete", true) | ("partial", false) => Ok(()),
+        _ => Err(format!(
+            "coverage state {state:?} contradicts its {} gaps",
+            gaps.len()
+        )),
+    }
 }
 
 /// `path` holds `bytes` in place of what it held, or, should anything fail,
@@ -5249,6 +5350,7 @@ mod cl02v_tests {
             fact_id: None,
             coverage: None,
             source: source.display().to_string(),
+            source_sha256: None,
         };
         let mut sessions = vec![
             session("s-1", &work, &source, 0),
@@ -5256,8 +5358,7 @@ mod cl02v_tests {
             session("s-3", &root.join("elsewhere"), &source, 2),
         ];
         let folder_clones = vec![(work.clone(), root.clone(), common.clone())];
-        let mut warnings = Vec::new();
-        emit_facts(&mut sessions, &folder_clones, &mut warnings, &now);
+        emit_facts(&mut sessions, &folder_clones, &now);
         // The placed session with a readable source got its fact.
         let fact_id = sessions[0]
             .fact_id
@@ -5290,16 +5391,39 @@ mod cl02v_tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "the index ref exists");
-        // The unreadable source is said, not fatal, and carries no fact id.
+        // The unreadable source carries no fact id and a said partial
+        // coverage, and is not fatal.
         assert!(sessions[1].fact_id.is_none());
-        assert!(warnings.iter().any(|w| w.contains("s-2")), "{warnings:?}");
-        // The session in no repository is said once, with its limitations
+        assert_eq!(
+            sessions[1].coverage.as_ref().unwrap()["state"],
+            serde_json::Value::String("partial".to_owned())
+        );
+        // The session in no repository gets no fact; its limitations are
         // kept on the snapshot row.
         assert!(sessions[2].fact_id.is_none());
         assert_eq!(sessions[2].limitations, 2);
-        assert!(
-            warnings.iter().any(|w| w.contains("no repository")),
-            "{warnings:?}"
+        // An unchanged session keeps its head's id: a second collect over
+        // the same sessions writes nothing new (the cursor's id-based dedup
+        // holds, V-5).
+        let first_id = sessions[0].fact_id.clone().unwrap();
+        let mut again = vec![session("s-1", &work, &source, 0)];
+        emit_facts(&mut again, &folder_clones, &now);
+        assert_eq!(
+            again[0].fact_id.as_deref(),
+            Some(first_id.as_str()),
+            "an unchanged session keeps its head fact's id"
+        );
+        // A changed session writes a new fact linking the old head.
+        let mut changed = vec![session("s-1", &work, &source, 0)];
+        changed[0].last_at = Some("2026-12-28T11:30:00+00:00".to_owned());
+        emit_facts(&mut changed, &folder_clones, &now);
+        let new_id = changed[0].fact_id.clone().unwrap();
+        assert_ne!(new_id, first_id, "a changed session is a new fact");
+        let new_fact = crate::facts::read_fact(&common, &new_id).unwrap();
+        assert_eq!(
+            new_fact["previous"],
+            serde_json::json!([first_id]),
+            "the new fact links the old head in previous (the DAG)"
         );
         std::fs::remove_dir_all(&root).ok();
     }

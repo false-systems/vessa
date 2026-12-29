@@ -1127,6 +1127,7 @@ impl Scan {
                 .flatten(),
             touched: Default::default(),
             source: path.display().to_string(),
+            source_sha256: None,
             last_at: None,
             limitations,
             ohjaa: Vec::new(),
@@ -1143,15 +1144,19 @@ fn parse_file(path: &Path) -> Result<Parsed> {
     if path.extension().is_some_and(|s| s == "json") {
         return parse_export(path);
     }
-    let file = BufReader::new(std::fs::File::open(path)?);
+    // The whole file is read once and hashed as read, then parsed from
+    // those exact bytes: the session's source_sha256 binds to the bytes its
+    // activity came from, never to a later re-read that raced a growing
+    // transcript (CL-02-V review, blocking).
+    let bytes = std::fs::read(path)?;
+    let source_sha256 = crate::envelope::content_digest(&bytes);
     let mut records = Vec::new();
     let mut limitations = Vec::new();
-    for (index, line) in file.split(b'\n').enumerate() {
-        let line = line?;
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_slice::<Value>(&line) {
+        match serde_json::from_slice::<Value>(line) {
             Ok(value) => records.push((index + 1, value)),
             Err(error) => limitations.push(format!("line {}: malformed JSON: {error}", index + 1)),
         }
@@ -1161,6 +1166,7 @@ fn parse_file(path: &Path) -> Result<Parsed> {
         scan.observe(value);
     }
     let mut session = scan.session(path, limitations)?;
+    session.source_sha256 = Some(source_sha256);
     let agent = session.agent.clone();
     // The folder the session recorded at this point.
     let mut cwd = session.cwd.clone();

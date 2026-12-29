@@ -306,13 +306,24 @@ pub fn write_fact(common: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Read a stored fact back: the bytes at its content-addressed path,
-/// verified against the schema and its own id (`envelope::verify`). Any
-/// failure is a corrupt fact — quarantined by the reader with an
-/// `unreadable_fact` gap, never silently promoted or dropped (ARC-009/D-13).
+/// verified against the schema and its own id (`envelope::verify`), and the
+/// verified id compared to the one asked for — a different valid fact
+/// stored at that path is refused, never accepted (a path is not proof of
+/// content). Any failure is a corrupt fact — quarantined by the reader
+/// with an `unreadable_fact` gap, never silently promoted or dropped
+/// (ARC-009/D-13).
 pub fn read_fact(common: &Path, id: &str) -> Result<Value, String> {
     let path = fact_path(common, id).ok_or_else(|| format!("not an envelope id: {id:?}"))?;
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    envelope::verify(&bytes, FACT_SCHEMA)
+    let value = envelope::verify(&bytes, FACT_SCHEMA)?;
+    let found = value["id"].as_str().unwrap_or_default();
+    if found != id {
+        return Err(format!(
+            "{} holds fact {found:?}, not the requested {id:?}",
+            path.display()
+        ));
+    }
+    Ok(value)
 }
 
 /// How long the git calls indexing a fact may take: the same bound every
@@ -379,6 +390,84 @@ pub fn index_fact(
     }
     git_common(common, &["update-ref", &reference, &blob], None)?;
     Ok(blob)
+}
+
+/// Run one bounded git call in the clone's common folder, answering its
+/// raw stdout bytes; a failure is said, never guessed.
+fn git_common_bytes(common: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg(format!("--git-dir={}", common.display()))
+        .args(args)
+        .env("LC_ALL", "C");
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git cannot run: {error}"))?;
+    let output = crate::digest::wait_bounded(child, "git", GIT_WAITS, 1 << 20)?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} exited {}: {}",
+            args[0],
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// The current head fact of a session, read through its index ref (V-3):
+/// the ref's blob, verified. `Ok(None)` when the ref does not exist yet;
+/// an unreadable head is an error, said by the caller — never guessed.
+pub fn read_head_fact(
+    common: &Path,
+    agent: &str,
+    session_id: &str,
+) -> Result<Option<(String, Value)>, String> {
+    let reference = fact_ref(agent, session_id)
+        .ok_or_else(|| "the session id is outside the grammar".to_owned())?;
+    let blob = match git_common_bytes(common, &["rev-parse", "--verify", "--quiet", &reference]) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(_) => return Ok(None), // no such ref yet: no head
+    };
+    if blob.is_empty() {
+        return Ok(None);
+    }
+    let bytes = git_common_bytes(common, &["cat-file", "blob", &blob])?;
+    let value = envelope::verify(&bytes, FACT_SCHEMA)?;
+    let id = value["id"]
+        .as_str()
+        .ok_or_else(|| "the head fact carries no id".to_owned())?
+        .to_owned();
+    Ok(Some((id, value)))
+}
+
+/// Whether two fact envelopes record the same fact: their canonical bytes
+/// equal once the adapter metadata is set aside — `id` (derived),
+/// `recorded_at` (when this recording happened, never an authority or
+/// ordering input, ARC-003) and `previous` (the DAG link). An unchanged
+/// session recorded again is the same fact and keeps its head's id, so a
+/// collect that changed nothing writes nothing new and the cursor's
+/// id-based dedup holds (V-5).
+pub fn same_fact(a: &Value, b: &Value) -> bool {
+    fn stripped(value: &Value) -> Value {
+        let mut value = value.clone();
+        if let Some(map) = value.as_object_mut() {
+            map.remove("id");
+            map.remove("previous");
+            map.remove("recorded_at");
+        }
+        value
+    }
+    match (
+        envelope::canonical(&stripped(a)),
+        envelope::canonical(&stripped(b)),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
