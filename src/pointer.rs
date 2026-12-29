@@ -311,6 +311,10 @@ pub fn read_pointer(common: &Path, id: &str) -> Result<Value, String> {
     let path = pointer_path(common, id).ok_or_else(|| format!("not an envelope id: {id:?}"))?;
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let value = envelope::verify(&bytes, POINTER_SCHEMA)?;
+    // The resolution is read fail-closed here too (X-5), not only through
+    // the index ref: an unrecognized token or a payload that contradicts it
+    // is refused (review round 1, vessa#88).
+    read_resolution(&value)?;
     let found = value["id"].as_str().unwrap_or_default();
     if found != id {
         return Err(format!(
@@ -367,6 +371,17 @@ pub fn read_head_pointer(
     let bytes = crate::facts::git_common_bytes(common, &["cat-file", "blob", &blob])?;
     let value = envelope::verify(&bytes, POINTER_SCHEMA)?;
     read_resolution(&value)?;
+    // The ref is an index, never the record: the pointer must name the
+    // commit and the session the ref names — one indexed under the wrong
+    // name is refused, never accepted (review round 1, vessa#88).
+    if value["subject"]["id"].as_str() != Some(commit)
+        || value["payload"]["agent"].as_str() != Some(agent)
+        || value["payload"]["session_id"].as_str() != Some(session_id)
+    {
+        return Err(format!(
+            "the head pointer at {reference} names another commit or session"
+        ));
+    }
     let id = value["id"]
         .as_str()
         .ok_or_else(|| "the head pointer carries no id".to_owned())?
@@ -857,5 +872,93 @@ mod tests {
             .is_symlink());
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&root2).ok();
+    }
+
+    /// Review round 1 (vessa#88), look: the ref is an index, never the
+    /// record — a pointer indexed under another commit's or session's name
+    /// is refused, never accepted as that name's head.
+    #[test]
+    fn a_head_pointer_naming_another_commit_or_session_is_refused() {
+        let root = temp("wrongname");
+        git(&root, &["init", "-q", "."]);
+        let common = root.join(".git");
+        let (value, bytes) = pointer_envelope(&input()).unwrap();
+        let id = value["id"].as_str().unwrap().to_owned();
+        write_pointer(&common, &id, &bytes).unwrap();
+        index_pointer(&common, commit(), "claude", SESSION, &bytes).unwrap();
+        // The same blob under another commit's ref name.
+        let other_commit = "cafe02da4b1e55d35c574205c3d4f6a7b8c9d0e2";
+        let blob =
+            crate::facts::git_common(&common, &["hash-object", "-w", "--stdin"], Some(&bytes))
+                .unwrap();
+        crate::facts::git_common(
+            &common,
+            &[
+                "update-ref",
+                &format!("refs/vessa/pointers/{other_commit}/claude+{SESSION}"),
+                &blob,
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(
+            read_head_pointer(&common, other_commit, "claude", SESSION).is_err(),
+            "a pointer naming another commit is refused"
+        );
+        // And under another session's ref name.
+        crate::facts::git_common(
+            &common,
+            &[
+                "update-ref",
+                &format!("refs/vessa/pointers/{}/claude+s-9", commit()),
+                &blob,
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(
+            read_head_pointer(&common, commit(), "claude", "s-9").is_err(),
+            "a pointer naming another session is refused"
+        );
+        // Under its own name it reads.
+        assert!(matches!(
+            read_head_pointer(&common, commit(), "claude", SESSION),
+            Ok(Some(_))
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Review round 1 (vessa#88), look: the content-addressed reader applies
+    /// read_resolution too (X-5) — a correctly hashed pointer with an
+    /// unrecognized or contradictory resolution is refused at this seam, not
+    /// only through the index ref.
+    #[test]
+    fn a_stored_pointer_with_a_forged_resolution_is_refused_on_read() {
+        let root = temp("forged-read");
+        let (value, _) = pointer_envelope(&input()).unwrap();
+        let forge = |mut forged: Value| -> (String, Vec<u8>) {
+            let id = envelope::identity(POINTER_SCHEMA, &forged).unwrap();
+            forged["id"] = Value::String(id.clone());
+            (id, envelope::canonical(&forged).unwrap())
+        };
+        // An unrecognized resolution token, with a correctly recomputed id.
+        let mut forged = value.clone();
+        forged["payload"]["resolution"] = Value::String("probably".to_owned());
+        let (id, bytes) = forge(forged);
+        write_pointer(&root, &id, &bytes).unwrap();
+        assert!(
+            read_pointer(&root, &id).is_err(),
+            "an unrecognized resolution is refused on read"
+        );
+        // A resolved resolution carrying no fact id, id recomputed.
+        let mut forged = value.clone();
+        forged["payload"].as_object_mut().unwrap().remove("fact_id");
+        let (id, bytes) = forge(forged);
+        write_pointer(&root, &id, &bytes).unwrap();
+        assert!(
+            read_pointer(&root, &id).is_err(),
+            "a resolution contradicting its payload is refused on read"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

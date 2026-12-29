@@ -47,10 +47,17 @@ The hook resolves through the session's facts index ref
 (`refs/vessa/facts/<agent>/<id>`): the ref's head fact is `resolved`; the
 ref authoritatively absent is `unresolved`, said with the
 `unresolved_pointer` gap on the commit. A lookup that fails — a timeout, a
-corrupt repository, an unverifiable head fact — is **not** absence: it is
-said on stderr and mints no pointer, never a false `unresolved` claim. The
-hook's single-ref resolution cannot produce `ambiguous`; the builder and
-reader pin it for writers that resolve over more than one fact.
+corrupt repository, a broken ref (git exits 1 with a warning on stderr,
+which is not the silence of absence), an unverifiable head fact — is
+**not** absence: it is said on stderr and mints no pointer, never a false
+`unresolved` claim. The hook's single-ref resolution cannot produce
+`ambiguous`; the builder and reader pin it for writers that resolve over
+more than one fact.
+
+Every reader seam verifies the content against the name it was read by —
+the ref is an index, never the record: a fact or pointer indexed under
+another session's, commit's or agent's ref name is refused, and a broken
+ref is an error, never an absent one.
 
 ## What never enters the pointer (V-2, X-6)
 
