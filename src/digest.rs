@@ -51,12 +51,27 @@ use crate::scrub::for_terminal as clean;
 /// sessions age dropped: a v3 snapshot is read as legacy, with that said.
 const COLLECTED_SCHEMA: &str = "vessa-collected.v4";
 const LEGACY_COLLECTED_SCHEMA: &str = "vessa-collected.v3";
+/// v5 (CL-02-V V-6, ratified 2026-12-28): each session also carries its
+/// session-fact envelope id and its structured coverage. Written only under
+/// the default-off shadow gate (`VESSA_ENVELOPES=1`, X-2); without the gate
+/// a collect writes v4 byte-identically and a v5 snapshot is an unknown
+/// schema, failed closed. Under the gate a v4 snapshot reads as legacy,
+/// said (V-6).
+const COLLECTED_V5_SCHEMA: &str = "vessa-collected.v5";
 /// v2 since the cursor became a frontier: the identities already shown and
 /// the snapshot time they were proven against, not a wall-clock guess. A
 /// v1 cursor imports as legacy, with its limitation said (WP-10, CUR-001..
 /// CUR-008, ratified 2026-12-28).
 const CURSOR_SCHEMA: &str = "vessa-digest-cursor.v2";
 const LEGACY_CURSOR_SCHEMA: &str = "vessa-digest-cursor.v1";
+/// v3 (CL-02-V V-5, ratified 2026-12-28): the frontier is a set of
+/// session-fact envelope ids — the heads already shown — with the store,
+/// subject, coverage and projector version said, replacing the timestamp
+/// gap/overlap design. Written only under the shadow gate (X-2); without
+/// it a v3 cursor is an unknown schema, failed closed, and under the gate
+/// a v2 cursor imports as legacy with its `not_before` floor preserved,
+/// said.
+const CURSOR_V3_SCHEMA: &str = "vessa-digest-cursor.v3";
 /// A digest starts a collect past this age of the snapshot.
 const COLLECTS_AFTER_SECS: i64 = 5 * 60;
 /// How long a digest waits for a collect it started.
@@ -85,6 +100,24 @@ pub(crate) struct SnapSession {
     pub subagents: usize,
     pub cwd: String,
     pub limitations: usize,
+    /// The session-fact envelope id (CL-02-V V-6), written under the shadow
+    /// gate; absent in a v4 snapshot and when no fact was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact_id: Option<String>,
+    /// The structured coverage of the session's read (V-6/V-7): the
+    /// `envelope::coverage` value — `state` and `vessa-gap.v1` gaps, never
+    /// free text. Absent in a v4 snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<serde_json::Value>,
+    /// The source transcript's path, read only to hash the fact's
+    /// `source_sha256` under the gate; never serialized (V-2, X-6).
+    #[serde(skip)]
+    pub source: String,
+    /// The content digest of the source **as parsed** (model::Session's),
+    /// so the fact binds to the bytes the activity came from; never
+    /// serialized. `None` falls back to hashing the file at emit time.
+    #[serde(skip)]
+    pub source_sha256: Option<String>,
 }
 
 impl SnapSession {
@@ -264,6 +297,72 @@ struct Cursor {
     not_before: Option<String>,
 }
 
+/// The digest cursor, v3 (V-5): the frontier of what a person was already
+/// shown, as the session-fact envelope ids of the heads shown — content
+/// identities, not wall-clock guesses, so a session whose fact changed is
+/// new and one whose fact is unchanged is not shown again. `not_before`
+/// preserves the floor a legacy import started from (V-5), so importing
+/// never replays what the migration promised not to replay.
+#[derive(Serialize, Deserialize)]
+struct CursorV3 {
+    schema: String,
+    /// The store the frontier belongs to: the session-fact store.
+    store: String,
+    /// What the cursor covers: the digest.
+    subject: String,
+    /// The envelope ids already shown.
+    #[serde(default)]
+    frontier: Vec<String>,
+    /// The structured coverage of the read that wrote the cursor.
+    coverage: serde_json::Value,
+    /// The projector that wrote the cursor.
+    projector_version: String,
+    /// The floor a legacy import started from, preserved (V-5).
+    #[serde(default)]
+    not_before: Option<String>,
+}
+
+impl CursorV3 {
+    /// The store and subject tokens a v3 cursor carries.
+    const STORE: &'static str = "vessa/facts";
+    const SUBJECT: &'static str = "digest";
+
+    /// A v3 cursor over `frontier`, written by this vessa.
+    fn new(
+        frontier: Vec<String>,
+        gaps: &[crate::envelope::Gap],
+        not_before: Option<String>,
+    ) -> Self {
+        CursorV3 {
+            schema: CURSOR_V3_SCHEMA.to_owned(),
+            store: Self::STORE.to_owned(),
+            subject: Self::SUBJECT.to_owned(),
+            frontier,
+            coverage: crate::envelope::coverage(gaps),
+            projector_version: format!("vessa/{}", env!("CARGO_PKG_VERSION")),
+            not_before,
+        }
+    }
+
+    /// Read a v3 cursor back fail-closed (X-5): an unrecognized store or
+    /// subject, an unreadable frontier id or coverage is an unreadable
+    /// cursor, never a silently dropped field.
+    fn validate(&self) -> Result<(), String> {
+        if self.store != Self::STORE {
+            return Err(format!("unrecognized cursor store {:?}", self.store));
+        }
+        if self.subject != Self::SUBJECT {
+            return Err(format!("unrecognized cursor subject {:?}", self.subject));
+        }
+        for id in &self.frontier {
+            if !crate::envelope::valid_id(id) {
+                return Err(format!("a frontier entry {id:?} is not an envelope id"));
+            }
+        }
+        valid_coverage(&self.coverage)
+    }
+}
+
 /// What reading the cursor found. A corrupt or foreign-schema cursor is
 /// unreadable, never absent: collapsing it into absent would silently
 /// shrink the window to a day and say nothing (CUR-006).
@@ -272,18 +371,24 @@ enum CursorState {
     Absent,
     /// A v2 frontier.
     Current(Cursor),
+    /// A v3 frontier of envelope ids (under the shadow gate only, V-5).
+    CurrentV3(CursorV3),
     /// A v1 cursor, which held only a wall-clock time: it imports as a
     /// window start with an empty frontier, and its limitation is said —
     /// sessions before its time are not replayed, and a time that was the
     /// run's clock, not proven coverage, may have skipped some (CUR-005).
     Legacy(String),
+    /// A v2 cursor read under the shadow gate: it imports as legacy with
+    /// its frontier and its `not_before` floor preserved, said (V-5).
+    LegacyV2(Cursor),
     /// The file exists but cannot be read as any cursor: said, exit 4,
     /// frozen.
     Unreadable(String),
 }
 
-/// Read the cursor, distinguishing absent from unreadable.
-fn read_cursor(dir: &Path) -> CursorState {
+/// Read the cursor, distinguishing absent from unreadable. The gate is a
+/// probe a test cannot fake, so it is passed in (as digest_inner's are).
+fn read_cursor_with_gate(dir: &Path, gate: bool) -> CursorState {
     let path = dir.join("digest.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -300,7 +405,18 @@ fn read_cursor(dir: &Path) -> CursorState {
     };
     match value.get("schema").and_then(|schema| schema.as_str()) {
         Some(CURSOR_SCHEMA) => match serde_json::from_value::<Cursor>(value) {
+            // V-5: under the gate a v2 cursor imports as legacy, its
+            // frontier and floor preserved, said; without it, it is
+            // current exactly as today (X-2).
+            Ok(cursor) if gate => CursorState::LegacyV2(cursor),
             Ok(cursor) => CursorState::Current(cursor),
+            Err(error) => CursorState::Unreadable(format!("{}: {error}", path.display())),
+        },
+        Some(CURSOR_V3_SCHEMA) if gate => match serde_json::from_value::<CursorV3>(value) {
+            Ok(cursor) => match cursor.validate() {
+                Ok(()) => CursorState::CurrentV3(cursor),
+                Err(why) => CursorState::Unreadable(format!("{}: {why}", path.display())),
+            },
             Err(error) => CursorState::Unreadable(format!("{}: {error}", path.display())),
         },
         Some(LEGACY_CURSOR_SCHEMA) => match value.get("at").and_then(|at| at.as_str()) {
@@ -398,6 +514,14 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             }
             Some(_) => note(&family),
         }
+        // The family's source hash (CL-02-V review): every member's
+        // transcript hash combined, so the fact's source_sha256
+        // substantiates all the activity it records — subagents' included.
+        let source_sha256 = combined_source_hash(
+            std::iter::once(family.main)
+                .chain(family.subagents.iter().copied())
+                .filter_map(|session| session.source_sha256.as_deref()),
+        );
         sessions.push(SnapSession {
             agent: family.main.agent.clone(),
             id: family.main.id.clone(),
@@ -413,6 +537,10 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
                     .map(|session| session.limitations.len())
                     .sum(),
             ),
+            fact_id: None,
+            coverage: None,
+            source: family.main.source.clone(),
+            source_sha256,
         });
     }
     if families_withheld > 0 {
@@ -430,6 +558,11 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // still names its repository.
     let mut clones: Vec<WorkClone> = Vec::new();
     let mut unread_folders: Vec<String> = Vec::new();
+    // Under the shadow gate, each folder's clone is remembered so the
+    // session that ran in it can have its fact written into that clone's
+    // own common folder (V-3): the worktrees of one clone are one
+    // repository.
+    let mut folder_clones: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for cwd in &folders {
         // A folder that is gone or in no repository names none. git that
         // fails otherwise, or does not answer, leaves that folder's
@@ -455,6 +588,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             Ok(Some(said)) => match said.lines().collect::<Vec<_>>()[..] {
                 [root, common] if !root.is_empty() && !common.is_empty() => {
                     let (root, common) = (PathBuf::from(root), PathBuf::from(common));
+                    folder_clones.push((cwd.clone(), root.clone(), common.clone()));
                     match clones.iter_mut().find(|clone| clone.common == common) {
                         Some(clone) if !clone.worktrees.contains(&root) => {
                             clone.worktrees.push(root)
@@ -556,8 +690,23 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         Err(why) => (0, vec![why]),
     };
     let waiting_unread = (!unread.is_empty()).then(|| unread.join("; "));
+    // CL-02-V (X-2, stage A shadow): under the default-off gate, each kept
+    // session's fact envelope is written beside the snapshot, into the
+    // common folder of the clone the session ran in (V-3), and the snapshot
+    // is written as v5 with each session's fact id and structured coverage
+    // (V-6). A fact that cannot be written is said and never fails the
+    // collect (V-9); without the gate nothing here runs and the snapshot is
+    // v4, byte-identical.
+    let envelopes = crate::envelope::shadow_gate();
+    if envelopes {
+        emit_facts(&mut sessions, &folder_clones, &now);
+    }
     let collected = Collected {
-        schema: COLLECTED_SCHEMA.to_owned(),
+        schema: if envelopes {
+            COLLECTED_V5_SCHEMA.to_owned()
+        } else {
+            COLLECTED_SCHEMA.to_owned()
+        },
         at: now.to_rfc3339(),
         sessions,
         unplaced,
@@ -614,6 +763,180 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         eprintln!("vessa: not all read: {}", clean(&gaps));
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
+}
+
+/// The family's combined source hash (CL-02-V review): a single member's
+/// hash is used AS IS — it already is the digest of the source bytes the
+/// session-fact contract promises, never re-hashed as text; several members'
+/// hashes are combined (sorted, concatenated, digested) so the fact
+/// substantiates all the activity it records; no hashed member → None.
+/// Members read without a hash (a shared store) contribute nothing.
+fn combined_source_hash<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut hashes: Vec<&str> = hashes.collect();
+    hashes.sort_unstable();
+    match hashes.len() {
+        0 => None,
+        1 => Some(hashes[0].to_owned()),
+        _ => Some(crate::envelope::content_digest(hashes.concat().as_bytes())),
+    }
+}
+
+/// CL-02-V stage-A shadow emission (X-2): under the gate, write each kept
+/// session's `vessa-session-fact.v1` envelope into the common folder of the
+/// clone the session ran in (V-3), and record the fact id and the
+/// structured coverage on the snapshot's session (V-6). A fact that cannot
+/// be written is said on stderr and in the session's structured coverage,
+/// and never fails the collect or freezes the digest cursor (V-9): the
+/// shadow emission is not a read failure. An unchanged session keeps its
+/// head fact's id — `same_fact` sets aside `recorded_at` (adapter metadata,
+/// ARC-003) — so a collect that changed nothing writes nothing new and the
+/// cursor's id-based dedup holds (V-5); a changed session writes a new fact
+/// linking the old head in `previous` (the per-subject DAG). An opencode
+/// session's source is the shared SQLite store, not its own transcript, so
+/// no fact is hashed from it, said. A session placed in no repository gets
+/// no fact, said on stderr.
+fn emit_facts(
+    sessions: &mut [SnapSession],
+    folder_clones: &[(PathBuf, PathBuf, PathBuf)],
+    now: &chrono::DateTime<chrono::Utc>,
+) {
+    let recorded_at = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut no_repository = 0usize;
+    let mut no_transcript = 0usize;
+    for session in sessions.iter_mut() {
+        // An opencode session's source is the whole SQLite store, shared by
+        // every session: hashing it would bind unrelated sessions' bytes to
+        // this fact and miss uncheckpointed WAL changes. No fact is hashed
+        // from it; said once below.
+        if session.agent == "opencode" {
+            no_transcript += 1;
+            continue;
+        }
+        let clone = folder_clones
+            .iter()
+            .find(|(cwd, _, _)| cwd.as_path() == Path::new(&session.cwd));
+        let Some((root, common)) = clone.map(|(_, root, common)| (root, common)) else {
+            no_repository += 1;
+            continue;
+        };
+        // The session's read coverage, structured (V-7): a session read
+        // only in part is partial, said with the ratified token, never
+        // silently complete.
+        let gaps: Vec<crate::envelope::Gap> = if session.limitations > 0 {
+            crate::envelope::Gap::new(
+                crate::envelope::gap_code::UNREADABLE_SOURCE,
+                "session",
+                Some(&session.key),
+            )
+            .into_iter()
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let written = (|| -> Result<String, String> {
+            // The source hash binds to the bytes the session was parsed
+            // from (model::Session's, taken at parse time); only a session
+            // whose reader took none falls back to hashing the file now.
+            let source_sha256 = match &session.source_sha256 {
+                Some(hash) => hash.clone(),
+                None => {
+                    let source = std::fs::read(&session.source).map_err(|error| {
+                        format!("the source transcript cannot be read: {error}")
+                    })?;
+                    crate::envelope::content_digest(&source)
+                }
+            };
+            // The repository identity hash (V-2): the clone's origin URL
+            // when git reads one — the identity two clones of one
+            // repository share — else the common folder's own path; only
+            // the hash ever leaves this machine.
+            let identity = match origin_url(root) {
+                Ok(Some(url)) => url,
+                _ => common.display().to_string(),
+            };
+            let repo_sha256 = crate::envelope::content_digest(identity.as_bytes());
+            // The head fact of this session, if one exists: an unchanged
+            // session keeps its id, a changed one links it in `previous`.
+            let head = crate::facts::read_head_fact(common, &session.agent, &session.id)?;
+            let previous: Vec<String> = head
+                .as_ref()
+                .map(|(id, _)| vec![id.clone()])
+                .unwrap_or_default();
+            // observed_at is when the source fact was observed — the
+            // session's own activity time, never the collect's clock.
+            let observed_at = session
+                .last_at
+                .as_deref()
+                .or(session.started_at.as_deref())
+                .unwrap_or(&recorded_at)
+                .to_owned();
+            let input = crate::facts::FactInput {
+                agent: &session.agent,
+                session_id: &session.id,
+                source_sha256: &source_sha256,
+                first_at: session.started_at.as_deref(),
+                last_at: session.last_at.as_deref(),
+                placement_class: crate::facts::PlacementClass::Folder,
+                repo_sha256: &repo_sha256,
+                gaps: gaps.clone(),
+                previous,
+                observed_at: &observed_at,
+                recorded_at: &recorded_at,
+            };
+            let (value, bytes) = crate::facts::fact_envelope(&input)?;
+            let id = value["id"]
+                .as_str()
+                .ok_or_else(|| "the fact carries no id".to_owned())?
+                .to_owned();
+            if let Some((head_id, head_value)) = &head {
+                if crate::facts::same_fact(head_value, &value) {
+                    // Unchanged: the head already records this fact.
+                    return Ok(head_id.clone());
+                }
+            }
+            crate::facts::write_fact(common, &id, &bytes)?;
+            crate::facts::index_fact(common, &session.agent, &session.id, &bytes)?;
+            Ok(id)
+        })();
+        match written {
+            Ok(id) => {
+                session.coverage = Some(crate::envelope::coverage(&gaps));
+                session.fact_id = Some(id);
+            }
+            Err(why) => {
+                // Said on stderr and in the session's structured coverage,
+                // never silent and never fatal to the collect or the
+                // cursor (V-9): the session keeps its place in the snapshot
+                // without a fact id.
+                eprintln!(
+                    "vessa: no session fact written for {}: {}",
+                    clean(&session.key),
+                    clean(&why)
+                );
+                let gap = crate::envelope::Gap::new(
+                    crate::envelope::gap_code::UNREADABLE_FACT,
+                    "fact-store",
+                    Some(&session.key),
+                );
+                session.coverage = Some(crate::envelope::coverage(
+                    &gap.into_iter().collect::<Vec<_>>(),
+                ));
+            }
+        }
+    }
+    if no_repository > 0 {
+        eprintln!(
+            "vessa: {} placed in no repository; no session fact was written for {} (V-3)",
+            crate::render::many(no_repository, "session"),
+            if no_repository == 1 { "it" } else { "them" },
+        );
+    }
+    if no_transcript > 0 {
+        eprintln!(
+            "vessa: {} whose source is a shared store, not its own transcript; no session fact was hashed from it",
+            crate::render::many(no_transcript, "opencode session"),
+        );
+    }
 }
 
 /// What a snapshot could not read, said as one phrase, empty when it read
@@ -703,6 +1026,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         json,
         tty,
         watching,
+        crate::envelope::shadow_gate(),
         line::now(),
         &mut out,
     )
@@ -710,9 +1034,10 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
 
 /// The digest, with its environment probed by the caller: `tty` and
 /// `watching` decide whether the frontier may advance, `now` is the one
-/// clock reading the whole run reasons from (CUR-003), and `out` is what
-/// the render writes to — a render that fails leaves the cursor where it
-/// was (CUR-004).
+/// clock reading the whole run reasons from (CUR-003), `envelopes` is the
+/// shadow gate (X-2) the snapshot's version negotiation follows, and `out`
+/// is what the render writes to — a render that fails leaves the cursor
+/// where it was (CUR-004).
 #[allow(clippy::too_many_arguments)]
 fn digest_inner(
     dir: &Path,
@@ -722,6 +1047,7 @@ fn digest_inner(
     json: bool,
     tty: bool,
     watching: bool,
+    envelopes: bool,
     now: Option<chrono::DateTime<chrono::Utc>>,
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
@@ -796,7 +1122,7 @@ fn digest_inner(
     // What became of a collect this digest started, when its snapshot did
     // not come: none when it came or none was started.
     let mut unfinished: Option<Unfinished> = None;
-    let mut collected = read(dir);
+    let mut collected = read_with_gate(dir, envelopes);
     // An unreadable snapshot is never overwritten by an automatic collect:
     // that would silently heal over evidence the digest promised to report
     // (CUR-006). It is said below; a person runs `vessa collect` or removes
@@ -812,7 +1138,7 @@ fn digest_inner(
         let mut started = start_collect(paths);
         let deadline = std::time::Instant::now() + WAITS;
         loop {
-            collected = read(dir);
+            collected = read_with_gate(dir, envelopes);
             if collected.at().map(str::to_owned) != before {
                 break;
             }
@@ -826,7 +1152,7 @@ fn digest_inner(
             // It ended: a snapshot it wrote just before is read once more;
             // else it ended without one.
             if ended {
-                collected = read(dir);
+                collected = read_with_gate(dir, envelopes);
                 if collected.at().map(str::to_owned) == before {
                     unfinished = Some(Unfinished::Ended);
                 }
@@ -907,76 +1233,93 @@ fn digest_inner(
     // moves none; catch-up reads the frontier of what was already shown.
     let mut cursor_gap: Option<String> = None;
     let mut legacy_import: Option<String> = None;
+    let mut legacy_note: Option<String> = None;
     // The frontier: identity -> the activity time it was shown at.
     let mut frontier: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>> =
         std::collections::BTreeMap::new();
+    // A v3 cursor's frontier: the envelope ids already shown (V-5).
+    let mut v3_frontier: Option<std::collections::BTreeSet<String>> = None;
     let mut high_water: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut not_before: Option<String> = None;
+    let as_of = match parse(&collected.at) {
+        Some(as_of) => as_of,
+        None => {
+            cursor_gap = Some(
+                "the snapshot's time is unreadable; the run's clock is used instead, and the cursor is frozen"
+                    .to_owned(),
+            );
+            now
+        }
+    };
+    let cursor_state = read_cursor_with_gate(dir, envelopes);
     let from = match since.map(crate::since).transpose()? {
         Some(from) => from.with_timezone(&chrono::Utc),
-        None => match read_cursor(dir) {
+        None => match cursor_state {
             CursorState::Absent => now - FIRST_WINDOW,
-            CursorState::Current(cursor) => match parse(&cursor.high_water) {
-                Some(at) => {
-                    not_before = cursor.not_before.clone();
-                    for (key, shown_at) in &cursor.shown {
-                        match parse(shown_at) {
-                            Some(shown_at) => {
-                                frontier.insert(key.clone(), shown_at);
-                            }
-                            None => {
-                                cursor_gap = Some(format!(
-                                    "the cursor's shown time for {key:?} is unreadable; the cursor is frozen"
-                                ));
-                            }
+            CursorState::CurrentV3(cursor) => {
+                not_before = cursor.not_before.clone();
+                v3_frontier = Some(cursor.frontier.into_iter().collect());
+                // Id-based dedup needs no lookback overlap: a session whose
+                // fact changed has a new envelope id and is new; the window
+                // is the snapshot's own kept coverage. The lookback never
+                // reaches before a legacy import's floor, so the migration
+                // replays nothing it promised not to (V-5).
+                let window = as_of - KEPT;
+                match &not_before {
+                    Some(floor) => match parse(floor) {
+                        // A floor after the snapshot's time is inconsistent
+                        // state, not a window: said and frozen, never
+                        // silently excluding new activity.
+                        Some(floor) if floor > as_of => {
+                            cursor_gap = Some(
+                                "the cursor's import floor is after the snapshot's time; the cursor is inconsistent and frozen"
+                                    .to_owned(),
+                            );
+                            window
                         }
-                    }
-                    high_water = Some(at);
-                    // The window looks back over the overlap: a session that
-                    // first appears with activity just before the high-water
-                    // mark (created during a collect's scan, resumed from an
-                    // older file) is shown now, not skipped forever. What the
-                    // frontier already showed there is deduplicated below.
-                    // The lookback never reaches before a legacy import's
-                    // floor, so the migration replays nothing it promised
-                    // not to.
-                    let lookback = at - LIVE_WITHIN;
-                    match &not_before {
-                        Some(floor) => match parse(floor) {
-                            // A floor after the high-water mark is
-                            // inconsistent state, not a window: the cursor
-                            // is unreadable and frozen, never silently
-                            // excluding new activity (review look).
-                            Some(floor) if floor > at => {
-                                cursor_gap = Some(
-                                    "the cursor's import floor is after its high-water mark; the cursor is inconsistent and frozen"
-                                        .to_owned(),
-                                );
-                                lookback
-                            }
-                            Some(floor) => lookback.max(floor),
-                            None => {
-                                cursor_gap = Some(
-                                    "the cursor's import floor is unreadable; the cursor is frozen"
-                                        .to_owned(),
-                                );
-                                lookback
-                            }
-                        },
-                        None => lookback,
-                    }
+                        Some(floor) => window.max(floor),
+                        None => {
+                            cursor_gap = Some(
+                                "the cursor's import floor is unreadable; the cursor is frozen"
+                                    .to_owned(),
+                            );
+                            window
+                        }
+                    },
+                    None => window,
                 }
-                None => {
-                    cursor_gap = Some(
-                        "the cursor's high-water time is unreadable; the first window is shown instead, and the cursor is frozen"
-                            .to_owned(),
-                    );
-                    now - FIRST_WINDOW
-                }
-            },
+            }
+            CursorState::Current(cursor) => v2_window(
+                &cursor,
+                now,
+                &mut frontier,
+                &mut high_water,
+                &mut not_before,
+                &mut cursor_gap,
+            ),
+            // V-5: under the gate a v2 cursor imports as legacy — the same
+            // window, its frontier and not_before floor preserved — said.
+            CursorState::LegacyV2(cursor) => {
+                legacy_import = Some(cursor.high_water.clone());
+                legacy_note = Some(format!(
+                    "cursor imported from {CURSOR_SCHEMA} under the shadow gate: its shown frontier and not_before floor are preserved, and the next complete digest writes a {CURSOR_V3_SCHEMA} frontier of envelope ids (V-5)"
+                ));
+                v2_window(
+                    &cursor,
+                    now,
+                    &mut frontier,
+                    &mut high_water,
+                    &mut not_before,
+                    &mut cursor_gap,
+                )
+            }
             CursorState::Legacy(at) => match parse(&at) {
                 Some(at) => {
                     legacy_import = Some(at.to_rfc3339());
+                    legacy_note = Some(format!(
+                        "cursor imported from {LEGACY_CURSOR_SCHEMA}: sessions before {} are not replayed, and sessions no record places in time are never covered",
+                        at.to_rfc3339()
+                    ));
                     not_before = Some(at.to_rfc3339());
                     high_water = Some(at);
                     at
@@ -996,16 +1339,6 @@ fn digest_inner(
                 now - FIRST_WINDOW
             }
         },
-    };
-    let as_of = match parse(&collected.at) {
-        Some(as_of) => as_of,
-        None => {
-            cursor_gap = Some(
-                "the snapshot's time is unreadable; the run's clock is used instead, and the cursor is frozen"
-                    .to_owned(),
-            );
-            now
-        }
     };
     // A cursor ahead of the snapshot has proven more than the snapshot
     // holds: say the gap and freeze — never rewind the cursor blindly, and
@@ -1031,11 +1364,16 @@ fn digest_inner(
         .filter(|(_, at)| *at >= from && *at <= as_of + LIVE_WITHIN)
         .collect();
     // Covered: the frontier showed this session at an activity time at
-    // least as late as its now. Activity advanced past that is new.
-    let covered = |session: &SnapSession, at: chrono::DateTime<chrono::Utc>| {
-        frontier
+    // least as late as its now. Activity advanced past that is new. Under
+    // a v3 cursor (V-5) coverage is by envelope id instead: a session whose
+    // fact changed has a new id and is new, one whose fact is unchanged is
+    // not shown again; a session with no fact id cannot be deduplicated and
+    // is shown, said below.
+    let covered = |session: &SnapSession, at: chrono::DateTime<chrono::Utc>| match &v3_frontier {
+        Some(ids) => session.fact_id.as_ref().is_some_and(|id| ids.contains(id)),
+        None => frontier
             .get(session.key())
-            .is_some_and(|shown_at| *shown_at >= at)
+            .is_some_and(|shown_at| *shown_at >= at),
     };
     let already_shown = if since.is_none() {
         in_window
@@ -1050,6 +1388,16 @@ fn digest_inner(
         .copied()
         .filter(|(session, at)| since.is_some() || !covered(session, *at))
         .collect();
+    // Under a v3 cursor, a session with no fact id cannot be deduplicated:
+    // it is shown, and said, never silently skipped or silently repeated.
+    let v3_undedupable = if v3_frontier.is_some() && since.is_none() {
+        candidates
+            .iter()
+            .filter(|(session, _)| session.fact_id.is_none())
+            .count()
+    } else {
+        0
+    };
     // A session that first appears with activity before the window (beyond
     // the lookback) would otherwise be skipped forever: said, never silent.
     let earlier_unshown = if since.is_none() && high_water.is_some() {
@@ -1101,22 +1449,24 @@ fn digest_inner(
             crate::render::many(already_shown, "session")
         ));
     }
-    if let Some(imported) = &legacy_import {
-        text.push_str(&format!(
-            "\ncursor imported from {LEGACY_CURSOR_SCHEMA}: sessions before {imported} are not replayed, and sessions no record places in time are never covered\n"
-        ));
+    if let Some(note) = &legacy_note {
+        text.push_str(&format!("\n{note}\n"));
     }
-    if legacy_snapshot {
+    if let Some(schema) = legacy_snapshot {
         // Text mode shows the count of source warnings, not their text, so
         // the legacy snapshot's limitation is said as its own line.
-        text.push_str(&format!(
-            "\nthe snapshot is legacy {LEGACY_COLLECTED_SCHEMA}: the sessions age dropped are not counted; run vessa collect to refresh it\n"
-        ));
+        text.push_str(&format!("\n{}\n", legacy_snapshot_note(schema)));
     }
     if earlier_unshown > 0 {
         text.push_str(&format!(
             "\n{} with activity before this window were not shown before; `vessa sessions` lists them\n",
             crate::render::many(earlier_unshown, "session")
+        ));
+    }
+    if v3_undedupable > 0 {
+        text.push_str(&format!(
+            "\n{} carried no session-fact id, so the frontier cannot deduplicate them; they are shown each digest\n",
+            crate::render::many(v3_undedupable, "session")
         ));
     }
     if let Some(note) = &cursor_lock_note {
@@ -1288,22 +1638,58 @@ fn digest_inner(
                 .iter()
                 .map(|session| session.key())
                 .collect();
-            let mut shown: std::collections::BTreeMap<String, String> = frontier
-                .iter()
-                .filter(|(key, _)| held.contains(key.as_str()))
-                .map(|(key, at)| (key.clone(), at.to_rfc3339()))
-                .collect();
-            for (session, at) in &candidates {
-                // Candidates are exactly what the frontier had not shown at
-                // this activity time, so this time is the later one.
-                shown.insert(session.key().to_owned(), at.to_rfc3339());
+            if envelopes {
+                // V-5: under the gate the cursor is written as v3, its
+                // frontier the envelope ids of the facts shown. What a v2
+                // cursor had shown (an import's frontier) is preserved
+                // through the sessions' current fact ids; a session with no
+                // fact id cannot enter the frontier and is said above.
+                let held_ids: std::collections::HashMap<&str, &str> = collected
+                    .sessions
+                    .iter()
+                    .filter_map(|session| session.fact_id.as_deref().map(|id| (session.key(), id)))
+                    .collect();
+                let mut ids: std::collections::BTreeSet<String> = match &v3_frontier {
+                    Some(old) => old
+                        .iter()
+                        .filter(|id| held_ids.values().any(|held| held == *id))
+                        .cloned()
+                        .collect(),
+                    None => frontier
+                        .keys()
+                        .filter(|key| held.contains(key.as_str()))
+                        .filter_map(|key| held_ids.get(key.as_str()))
+                        .map(|id| id.to_string())
+                        .collect(),
+                };
+                for (session, _) in &candidates {
+                    if let Some(id) = &session.fact_id {
+                        ids.insert(id.clone());
+                    }
+                }
+                serde_json::to_vec(&CursorV3::new(
+                    ids.into_iter().collect(),
+                    &[],
+                    not_before.clone(),
+                ))
+            } else {
+                let mut shown: std::collections::BTreeMap<String, String> = frontier
+                    .iter()
+                    .filter(|(key, _)| held.contains(key.as_str()))
+                    .map(|(key, at)| (key.clone(), at.to_rfc3339()))
+                    .collect();
+                for (session, at) in &candidates {
+                    // Candidates are exactly what the frontier had not shown at
+                    // this activity time, so this time is the later one.
+                    shown.insert(session.key().to_owned(), at.to_rfc3339());
+                }
+                serde_json::to_vec(&Cursor {
+                    schema: CURSOR_SCHEMA.to_owned(),
+                    shown,
+                    high_water: as_of.to_rfc3339(),
+                    not_before: not_before.clone(),
+                })
             }
-            serde_json::to_vec(&Cursor {
-                schema: CURSOR_SCHEMA.to_owned(),
-                shown,
-                high_water: as_of.to_rfc3339(),
-                not_before: not_before.clone(),
-            })
         })
         .transpose()?;
     let cursor_path = dir.join("digest.json");
@@ -1316,6 +1702,78 @@ fn digest_inner(
             .map(|bytes| (cursor_path.as_path(), bytes)),
     )?;
     Ok(if gaps.is_empty() { 0 } else { 4 })
+}
+
+/// The window a v2 cursor opens: its shown frontier, its high-water mark
+/// and its import floor, with the lookback overlap (CUR-003..CUR-005).
+/// Shared by the current v2 read and — under the shadow gate — the v2
+/// legacy import (V-5), whose window logic is identical.
+fn v2_window(
+    cursor: &Cursor,
+    now: chrono::DateTime<chrono::Utc>,
+    frontier: &mut std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    high_water: &mut Option<chrono::DateTime<chrono::Utc>>,
+    not_before: &mut Option<String>,
+    cursor_gap: &mut Option<String>,
+) -> chrono::DateTime<chrono::Utc> {
+    match parse(&cursor.high_water) {
+        Some(at) => {
+            *not_before = cursor.not_before.clone();
+            for (key, shown_at) in &cursor.shown {
+                match parse(shown_at) {
+                    Some(shown_at) => {
+                        frontier.insert(key.clone(), shown_at);
+                    }
+                    None => {
+                        *cursor_gap = Some(format!(
+                            "the cursor's shown time for {key:?} is unreadable; the cursor is frozen"
+                        ));
+                    }
+                }
+            }
+            *high_water = Some(at);
+            // The window looks back over the overlap: a session that
+            // first appears with activity just before the high-water
+            // mark (created during a collect's scan, resumed from an
+            // older file) is shown now, not skipped forever. What the
+            // frontier already showed there is deduplicated below.
+            // The lookback never reaches before a legacy import's
+            // floor, so the migration replays nothing it promised
+            // not to.
+            let lookback = at - LIVE_WITHIN;
+            match &not_before {
+                Some(floor) => match parse(floor) {
+                    // A floor after the high-water mark is
+                    // inconsistent state, not a window: the cursor
+                    // is unreadable and frozen, never silently
+                    // excluding new activity (review look).
+                    Some(floor) if floor > at => {
+                        *cursor_gap = Some(
+                            "the cursor's import floor is after its high-water mark; the cursor is inconsistent and frozen"
+                                .to_owned(),
+                        );
+                        lookback
+                    }
+                    Some(floor) => lookback.max(floor),
+                    None => {
+                        *cursor_gap = Some(
+                            "the cursor's import floor is unreadable; the cursor is frozen"
+                                .to_owned(),
+                        );
+                        lookback
+                    }
+                },
+                None => lookback,
+            }
+        }
+        None => {
+            *cursor_gap = Some(
+                "the cursor's high-water time is unreadable; the first window is shown instead, and the cursor is frozen"
+                    .to_owned(),
+            );
+            now - FIRST_WINDOW
+        }
+    }
 }
 
 /// One clone of the work, as the digest says it: its name, then origin's
@@ -2538,10 +2996,12 @@ fn quarantine_snapshot(collected: &mut Collected) {
 /// silently shrink its window.
 enum SnapshotState {
     Absent,
-    /// A snapshot read whole; the flag says whether it is a legacy v3 one,
+    /// A snapshot read whole; the second field names the legacy schema it
+    /// was read as (`None` when it is the current one): a legacy v3 one,
     /// whose missing identities were derived and whose uncounted age-drops
-    /// are said.
-    Current(Box<Collected>, bool),
+    /// are said, or — under the shadow gate — a v4 one, whose sessions
+    /// carry no fact ids or structured coverage (V-6).
+    Current(Box<Collected>, Option<&'static str>),
     Unreadable(String),
 }
 
@@ -2557,6 +3017,12 @@ impl SnapshotState {
 }
 
 fn read(dir: &Path) -> SnapshotState {
+    // The gate is a probe a test cannot fake, so it is passed in (as
+    // digest_inner's tty/watching/now are); production reads it here.
+    read_with_gate(dir, crate::envelope::shadow_gate())
+}
+
+fn read_with_gate(dir: &Path, gate: bool) -> SnapshotState {
     let path = dir.join("collected.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -2571,9 +3037,14 @@ fn read(dir: &Path) -> SnapshotState {
             return SnapshotState::Unreadable(format!("{}: {error}", path.display()));
         }
     };
-    let legacy = match collected.schema.as_str() {
-        COLLECTED_SCHEMA => false,
-        LEGACY_COLLECTED_SCHEMA => true,
+    // CL-02-V V-6/X-2: the version negotiation follows the shadow gate.
+    // Without it, v4 is current and a v5 snapshot is an unknown schema,
+    // failed closed exactly like any other unknown (X-5). Under the gate,
+    // v5 is current and a v4 snapshot reads as legacy, said.
+    let legacy_schema: Option<&'static str> = match collected.schema.as_str() {
+        COLLECTED_SCHEMA => gate.then_some(COLLECTED_SCHEMA),
+        COLLECTED_V5_SCHEMA if gate => None,
+        LEGACY_COLLECTED_SCHEMA => Some(LEGACY_COLLECTED_SCHEMA),
         other => {
             return SnapshotState::Unreadable(format!(
                 "{}: unknown schema {other:?}",
@@ -2581,6 +3052,29 @@ fn read(dir: &Path) -> SnapshotState {
             ));
         }
     };
+    // A v5 snapshot's new fields are validated fail-closed: an unreadable
+    // fact id or coverage is an unreadable snapshot, never a silently
+    // dropped field (X-5).
+    if collected.schema == COLLECTED_V5_SCHEMA {
+        for session in &collected.sessions {
+            if let Some(id) = &session.fact_id {
+                if !crate::envelope::valid_id(id) {
+                    return SnapshotState::Unreadable(format!(
+                        "{}: a session carries an unreadable fact id",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(coverage) = &session.coverage {
+                if let Err(why) = valid_coverage(coverage) {
+                    return SnapshotState::Unreadable(format!(
+                        "{}: a session's coverage is unreadable: {why}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
     // A session whose identity the snapshot did not carry — a legacy v3
     // one, or a hand-written one — has it derived, so an old snapshot and
     // a new one agree on what a session is.
@@ -2589,14 +3083,51 @@ fn read(dir: &Path) -> SnapshotState {
             session.key = format!("{}/{}", session.agent, session.id);
         }
     }
-    if legacy {
-        // Say what a v3 snapshot did not count.
-        collected.warnings.push(format!(
-            "the snapshot is legacy {LEGACY_COLLECTED_SCHEMA}: the sessions age dropped are not counted; run vessa collect to refresh it"
-        ));
+    if let Some(schema) = legacy_schema {
+        // Say what the legacy snapshot did not carry.
+        collected.warnings.push(legacy_snapshot_note(schema));
     }
     quarantine_snapshot(&mut collected);
-    SnapshotState::Current(Box::new(collected), legacy)
+    SnapshotState::Current(Box::new(collected), legacy_schema)
+}
+
+/// The said limitation of a legacy snapshot, one sentence, used by the
+/// reader's warning and the digest's text line alike.
+fn legacy_snapshot_note(schema: &str) -> String {
+    let limitation = match schema {
+        LEGACY_COLLECTED_SCHEMA => "the sessions age dropped are not counted",
+        COLLECTED_SCHEMA => "its sessions carry no fact ids or structured coverage (V-6)",
+        _ => "it predates the current schema",
+    };
+    format!("the snapshot is legacy {schema}: {limitation}; run vessa collect to refresh it")
+}
+
+/// Whether a v5 session's structured coverage is readable: a ratified
+/// state token, a `gaps` array that is present, and gaps that all parse as
+/// `vessa-gap.v1` — and the state agreeing with the gaps (`complete` over
+/// none, `partial` over some; a contradiction is refused, X-5, V-7).
+fn valid_coverage(value: &serde_json::Value) -> Result<(), String> {
+    let state = value
+        .get("state")
+        .and_then(|state| state.as_str())
+        .ok_or_else(|| "coverage names no state".to_owned())?;
+    if !matches!(state, "complete" | "partial") {
+        return Err(format!("unrecognized coverage state {state:?}"));
+    }
+    let gaps = value
+        .get("gaps")
+        .and_then(|gaps| gaps.as_array())
+        .ok_or_else(|| "coverage carries no gaps array".to_owned())?;
+    for gap in gaps {
+        crate::envelope::Gap::from_value(gap)?;
+    }
+    match (state, gaps.is_empty()) {
+        ("complete", true) | ("partial", false) => Ok(()),
+        _ => Err(format!(
+            "coverage state {state:?} contradicts its {} gaps",
+            gaps.len()
+        )),
+    }
 }
 
 /// `path` holds `bytes` in place of what it held, or, should anything fail,
@@ -3817,8 +4348,19 @@ mod cursor_tests {
     /// A catch-up digest at a terminal, with a person watching.
     fn run(dir: &Path, now: chrono::DateTime<chrono::Utc>, tty: bool) -> (i32, String) {
         let mut out = Vec::new();
-        let code = digest_inner(dir, &[], None, true, false, tty, true, Some(now), &mut out)
-            .expect("the digest runs");
+        let code = digest_inner(
+            dir,
+            &[],
+            None,
+            true,
+            false,
+            tty,
+            true,
+            false,
+            Some(now),
+            &mut out,
+        )
+        .expect("the digest runs");
         (code, String::from_utf8(out).unwrap())
     }
 
@@ -3945,6 +4487,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         );
@@ -4069,6 +4612,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4127,8 +4671,19 @@ mod cursor_tests {
         let dir = temp("cur008");
         snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
         let mut out = Vec::new();
-        let code = digest_inner(&dir, &[], None, true, false, true, true, None, &mut out)
-            .expect("no panic");
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            true,
+            false,
+            None,
+            &mut out,
+        )
+        .expect("no panic");
         assert_eq!(code, 4);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("clock is unavailable"), "{text}");
@@ -4185,6 +4740,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(30)),
             &mut out,
         )
@@ -4343,6 +4899,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4388,6 +4945,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4413,6 +4971,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4469,6 +5028,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4580,6 +5140,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4593,5 +5154,634 @@ mod cursor_tests {
             "the record says why it is partial: {record}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cl02v_tests {
+    //! CL-02-V (vessa#86): the shadow gate's version negotiation (X-2,
+    //! X-5), the v5 snapshot's new fields (V-6) and the stage-A fact
+    //! emission (V-1..V-3). The gate is passed in as a probe, never read
+    //! from the environment here, so these tests cannot race.
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vessa-cl02v-{name}-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A v4 snapshot's exact bytes, as today's collect writes them: the new
+    /// fields are absent, so the shape is byte-identical (X-2).
+    fn v4_snapshot() -> serde_json::Value {
+        serde_json::json!({
+            "schema": "vessa-collected.v4", "at": "2026-12-28T12:00:00+00:00",
+            "sessions": [{
+                "agent": "claude", "id": "s-1", "key": "claude/s-1",
+                "started_at": null, "last_at": "2026-12-28T11:00:00+00:00",
+                "subagents": 0, "cwd": "/tmp/work", "limitations": 0,
+            }],
+            "unplaced": 0, "dropped_older": 0, "warnings": [], "waiting": 0,
+            "repos": [], "work_unread": null, "waiting_unread": null,
+            "now": {"owners": [], "pull_requests": [], "more": false,
+                    "total": null, "warning": null},
+        })
+    }
+
+    fn write_snapshot(dir: &Path, value: &serde_json::Value) {
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_v4_snapshot_writes_byte_identically_without_the_gate() {
+        // X-2: the compatibility projector emits today's artifact
+        // byte-identically. A Collected whose new fields are None
+        // serializes to exactly the v4 shape.
+        let dir = temp("v4-bytes");
+        write_snapshot(&dir, &v4_snapshot());
+        let before = std::fs::read(dir.join("collected.json")).unwrap();
+        let SnapshotState::Current(collected, legacy) = read_with_gate(&dir, false) else {
+            panic!("a v4 snapshot reads current without the gate");
+        };
+        assert_eq!(legacy, None, "v4 is current without the gate");
+        let after = serde_json::to_vec(&*collected).unwrap();
+        let before: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(after, before, "the v4 shape is unchanged");
+        assert!(after["sessions"][0].get("fact_id").is_none());
+        assert!(after["sessions"][0].get("coverage").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v5_snapshot_is_unknown_without_the_gate() {
+        // X-5: fail-closed. Without the gate a v5 snapshot is an unknown
+        // schema — unreadable, never silently read or silently absent.
+        let dir = temp("v5-locked");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        write_snapshot(&dir, &v5);
+        assert!(
+            matches!(read_with_gate(&dir, false), SnapshotState::Unreadable(_)),
+            "a v5 snapshot without the gate is unreadable, never absent"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v5_snapshot_is_current_under_the_gate() {
+        let dir = temp("v5-current");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        v5["sessions"][0]["fact_id"] = serde_json::Value::String(
+            "sha256:bf69914b999ddc8bc8129e7f0d19b364351c368f47b35a99b7638b68600620eb".to_owned(),
+        );
+        v5["sessions"][0]["coverage"] = serde_json::json!({
+            "state": "complete", "gaps": [],
+        });
+        write_snapshot(&dir, &v5);
+        let SnapshotState::Current(collected, legacy) = read_with_gate(&dir, true) else {
+            panic!("a v5 snapshot reads current under the gate");
+        };
+        assert_eq!(legacy, None);
+        assert_eq!(
+            collected.sessions[0].fact_id.as_deref(),
+            Some("sha256:bf69914b999ddc8bc8129e7f0d19b364351c368f47b35a99b7638b68600620eb")
+        );
+        assert_eq!(
+            collected.sessions[0].coverage.as_ref().unwrap()["state"],
+            serde_json::Value::String("complete".to_owned())
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v4_snapshot_reads_as_legacy_under_the_gate() {
+        // V-6: under the gate a v4 snapshot reads as legacy, said.
+        let dir = temp("v4-legacy");
+        write_snapshot(&dir, &v4_snapshot());
+        let SnapshotState::Current(collected, legacy) = read_with_gate(&dir, true) else {
+            panic!("a v4 snapshot still reads under the gate");
+        };
+        assert_eq!(legacy, Some(COLLECTED_SCHEMA));
+        assert!(
+            collected
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("legacy vessa-collected.v4")),
+            "the legacy reading is said: {:?}",
+            collected.warnings
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v5_snapshot_with_unreadable_new_fields_is_unreadable() {
+        // X-5: the new fields are validated fail-closed, never silently
+        // dropped.
+        let dir = temp("v5-bad-fact");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        v5["sessions"][0]["fact_id"] = serde_json::Value::String("not-a-digest".to_owned());
+        write_snapshot(&dir, &v5);
+        assert!(matches!(
+            read_with_gate(&dir, true),
+            SnapshotState::Unreadable(_)
+        ));
+        let dir = temp("v5-bad-coverage");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        v5["sessions"][0]["coverage"] = serde_json::json!({
+            "state": "complete", "gaps": [{"schema": "vessa-gap.v1", "code": "invented",
+                                           "kind": "unreadable", "scope": "session"}],
+        });
+        write_snapshot(&dir, &v5);
+        assert!(matches!(
+            read_with_gate(&dir, true),
+            SnapshotState::Unreadable(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn coverage_validation_is_fail_closed() {
+        assert!(valid_coverage(&serde_json::json!({"state": "complete", "gaps": []})).is_ok());
+        assert!(valid_coverage(&serde_json::json!({
+            "state": "partial",
+            "gaps": [{"schema": "vessa-gap.v1", "code": "unplaced_session",
+                      "kind": "incomplete", "scope": "session"}],
+        }))
+        .is_ok());
+        assert!(valid_coverage(&serde_json::json!({"state": "unknown", "gaps": []})).is_err());
+        assert!(valid_coverage(&serde_json::json!({"gaps": []})).is_err());
+        assert!(
+            valid_coverage(&serde_json::json!({
+                "state": "complete",
+                "gaps": [{"schema": "vessa-gap.v1", "code": "unplaced_session",
+                          "kind": "unreadable", "scope": "session"}],
+            }))
+            .is_err(),
+            "a gap whose kind contradicts its code is refused"
+        );
+    }
+
+    #[test]
+    fn emit_facts_writes_facts_into_the_clone_and_says_failures() {
+        // V-1..V-3 stage A: a kept session's fact lands in its clone's
+        // common folder, content-addressed and indexed; a session in no
+        // repository and a source that cannot be read are said, never
+        // fatal.
+        let root = temp("emit");
+        let git = |args: &[&str], dir: &Path| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "."], &root);
+        let common = root.join(".git");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let source = root.join("transcript.jsonl");
+        std::fs::write(&source, b"{\"type\":\"summary\"}\n").unwrap();
+        let now = parse("2026-12-28T12:00:00+00:00").unwrap();
+        let session = |id: &str, cwd: &Path, source: &Path, limitations: usize| SnapSession {
+            agent: "claude".to_owned(),
+            id: id.to_owned(),
+            key: format!("claude/{id}"),
+            started_at: Some("2026-12-28T09:00:00+00:00".to_owned()),
+            last_at: Some("2026-12-28T11:00:00+00:00".to_owned()),
+            subagents: 0,
+            cwd: cwd.display().to_string(),
+            limitations,
+            fact_id: None,
+            coverage: None,
+            source: source.display().to_string(),
+            source_sha256: None,
+        };
+        let mut sessions = vec![
+            session("s-1", &work, &source, 0),
+            session("s-2", &work, &root.join("missing.jsonl"), 0),
+            session("s-3", &root.join("elsewhere"), &source, 2),
+        ];
+        let folder_clones = vec![(work.clone(), root.clone(), common.clone())];
+        emit_facts(&mut sessions, &folder_clones, &now);
+        // The placed session with a readable source got its fact.
+        let fact_id = sessions[0]
+            .fact_id
+            .as_ref()
+            .expect("a fact id was recorded");
+        assert!(crate::envelope::valid_id(fact_id));
+        let fact = crate::facts::read_fact(&common, fact_id).expect("the fact verifies");
+        assert_eq!(
+            fact["schema"],
+            serde_json::Value::String("vessa-session-fact.v1".to_owned())
+        );
+        assert_eq!(
+            fact["subject"]["id"],
+            serde_json::Value::String("s-1".to_owned())
+        );
+        assert_eq!(
+            fact["payload"]["placement_class"],
+            serde_json::Value::String("folder".to_owned())
+        );
+        assert_eq!(
+            sessions[0].coverage.as_ref().unwrap()["state"],
+            serde_json::Value::String("complete".to_owned())
+        );
+        // CL-02-V review round 3, blocking: the fact's source_sha256 is the
+        // digest of the original transcript bytes — a single transcript's
+        // hash used as-is, never re-hashed as text.
+        let expected_source = crate::envelope::content_digest(&std::fs::read(&source).unwrap());
+        assert_eq!(
+            fact["payload"]["source_sha256"],
+            serde_json::Value::String(expected_source),
+            "source_sha256 is the transcript bytes' own digest"
+        );
+        // The index ref points at the fact's blob.
+        let reference = crate::facts::fact_ref("claude", "s-1").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &reference])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "the index ref exists");
+        // The unreadable source carries no fact id and a said partial
+        // coverage, and is not fatal.
+        assert!(sessions[1].fact_id.is_none());
+        assert_eq!(
+            sessions[1].coverage.as_ref().unwrap()["state"],
+            serde_json::Value::String("partial".to_owned())
+        );
+        // The session in no repository gets no fact; its limitations are
+        // kept on the snapshot row.
+        assert!(sessions[2].fact_id.is_none());
+        assert_eq!(sessions[2].limitations, 2);
+        // An unchanged session keeps its head's id: a second collect over
+        // the same sessions writes nothing new (the cursor's id-based dedup
+        // holds, V-5). The second emission uses a LATER clock, so a
+        // regression that let the collection time into the identity would
+        // mint a new id here and be caught.
+        let first_id = sessions[0].fact_id.clone().unwrap();
+        let mut again = vec![session("s-1", &work, &source, 0)];
+        let later = now + chrono::TimeDelta::hours(3);
+        emit_facts(&mut again, &folder_clones, &later);
+        assert_eq!(
+            again[0].fact_id.as_deref(),
+            Some(first_id.as_str()),
+            "an unchanged session keeps its head fact's id, whatever the clock"
+        );
+        // A changed session writes a new fact linking the old head.
+        let mut changed = vec![session("s-1", &work, &source, 0)];
+        changed[0].last_at = Some("2026-12-28T11:30:00+00:00".to_owned());
+        emit_facts(&mut changed, &folder_clones, &now);
+        let new_id = changed[0].fact_id.clone().unwrap();
+        assert_ne!(new_id, first_id, "a changed session is a new fact");
+        let new_fact = crate::facts::read_fact(&common, &new_id).unwrap();
+        assert_eq!(
+            new_fact["previous"],
+            serde_json::json!([first_id]),
+            "the new fact links the old head in previous (the DAG)"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+    /// Write a v5 snapshot at `as_of` holding `sessions`, each
+    /// `(agent, id, last_at, cwd, fact_id)`, into `dir`.
+    fn v5_snapshot(
+        dir: &Path,
+        as_of: chrono::DateTime<chrono::Utc>,
+        sessions: &[(&str, &str, chrono::DateTime<chrono::Utc>, &str, &str)],
+    ) {
+        let sessions: Vec<serde_json::Value> = sessions
+            .iter()
+            .map(|(agent, id, last_at, cwd, fact_id)| {
+                serde_json::json!({
+                    "agent": agent, "id": id, "key": format!("{agent}/{id}"),
+                    "started_at": null, "last_at": last_at.to_rfc3339(),
+                    "subagents": 0, "cwd": cwd, "limitations": 0,
+                    "fact_id": fact_id,
+                    "coverage": {"state": "complete", "gaps": []},
+                })
+            })
+            .collect();
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(&serde_json::json!({
+                "schema": COLLECTED_V5_SCHEMA, "at": as_of.to_rfc3339(),
+                "sessions": sessions, "unplaced": 0, "dropped_older": 0,
+                "warnings": [], "waiting": 0, "repos": [],
+                "work_unread": null, "waiting_unread": null,
+                "now": {"owners": [], "pull_requests": [], "more": false,
+                        "total": null, "warning": null},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_cursor(dir: &Path, value: &serde_json::Value) {
+        std::fs::write(
+            dir.join("digest.json"),
+            serde_json::to_string(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn v3_cursor(frontier: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "schema": CURSOR_V3_SCHEMA,
+            "store": CursorV3::STORE,
+            "subject": CursorV3::SUBJECT,
+            "frontier": frontier,
+            "coverage": {"state": "complete", "gaps": []},
+            "projector_version": "vessa/0.9.0",
+            "not_before": null,
+        })
+    }
+
+    const FACT_A: &str = "sha256:bf69914b999ddc8bc8129e7f0d19b364351c368f47b35a99b7638b68600620eb";
+    const FACT_B: &str = "sha256:eef582e693969329f95fa97f08deb712b9c3ed56b3bcced1749014c803913f71";
+
+    #[test]
+    fn a_v3_cursor_is_unknown_without_the_gate() {
+        // X-5/X-2: without the gate a v3 cursor is an unknown schema —
+        // unreadable, never absent, never silently read.
+        let dir = temp("v3-locked");
+        write_cursor(&dir, &v3_cursor(&[FACT_A]));
+        assert!(matches!(
+            read_cursor_with_gate(&dir, false),
+            CursorState::Unreadable(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v3_cursor_is_current_under_the_gate() {
+        let dir = temp("v3-current");
+        write_cursor(&dir, &v3_cursor(&[FACT_A, FACT_B]));
+        let CursorState::CurrentV3(cursor) = read_cursor_with_gate(&dir, true) else {
+            panic!("a v3 cursor reads current under the gate");
+        };
+        assert_eq!(cursor.frontier, vec![FACT_A.to_owned(), FACT_B.to_owned()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v3_cursor_fails_closed_on_bad_fields() {
+        let dir = temp("v3-bad-id");
+        write_cursor(&dir, &v3_cursor(&["not-an-id"]));
+        assert!(matches!(
+            read_cursor_with_gate(&dir, true),
+            CursorState::Unreadable(_)
+        ));
+        let dir = temp("v3-bad-store");
+        let mut bad = v3_cursor(&[]);
+        bad["store"] = serde_json::Value::String("elsewhere".to_owned());
+        write_cursor(&dir, &bad);
+        assert!(matches!(
+            read_cursor_with_gate(&dir, true),
+            CursorState::Unreadable(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v2_cursor_imports_as_legacy_under_the_gate() {
+        // V-5: under the gate a v2 cursor imports as legacy with its
+        // not_before floor preserved; without it, it is current as today.
+        let dir = temp("v2-import");
+        write_cursor(
+            &dir,
+            &serde_json::json!({
+                "schema": CURSOR_SCHEMA,
+                "shown": {"claude/s-1": "2026-12-28T11:00:00+00:00"},
+                "high_water": "2026-12-28T12:00:00+00:00",
+                "not_before": "2026-12-20T00:00:00+00:00",
+            }),
+        );
+        assert!(matches!(
+            read_cursor_with_gate(&dir, false),
+            CursorState::Current(_)
+        ));
+        let CursorState::LegacyV2(cursor) = read_cursor_with_gate(&dir, true) else {
+            panic!("a v2 cursor imports as legacy under the gate");
+        };
+        assert_eq!(
+            cursor.not_before.as_deref(),
+            Some("2026-12-20T00:00:00+00:00"),
+            "the floor is preserved (V-5)"
+        );
+        assert_eq!(cursor.shown.len(), 1, "the frontier is preserved");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_v3_frontier_deduplicates_by_envelope_id() {
+        // V-5 end to end: a catch-up under the gate writes a v3 cursor
+        // whose frontier is the shown facts' envelope ids; the next
+        // catch-up shows nothing new; a session whose fact CHANGED (a new
+        // envelope id) is shown again — the timestamp gap/overlap design
+        // is gone.
+        let dir = temp("v3-dedup");
+        let t0 = parse("2026-12-28T12:00:00+00:00").unwrap();
+        v5_snapshot(&dir, t0, &[("claude", "s-1", t0, "/work/alpha", FACT_A)]);
+        let run = |now: chrono::DateTime<chrono::Utc>| {
+            let mut out = Vec::new();
+            let code = digest_inner(
+                &dir,
+                &[],
+                None,
+                true,
+                false,
+                true,
+                true,
+                true,
+                Some(now),
+                &mut out,
+            )
+            .expect("the digest runs");
+            (code, String::from_utf8(out).unwrap())
+        };
+        // First catch-up: the session is shown and the v3 cursor written.
+        let (code, text) = run(t0);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("claude"), "{text}");
+        let cursor = std::fs::read_to_string(dir.join("digest.json")).unwrap();
+        let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+        assert_eq!(
+            cursor["schema"],
+            serde_json::Value::String(CURSOR_V3_SCHEMA.to_owned())
+        );
+        assert_eq!(
+            cursor["frontier"],
+            serde_json::json!([FACT_A]),
+            "the frontier holds the shown fact's envelope id"
+        );
+        // Second catch-up over the same snapshot: nothing new.
+        let (code, text) = run(t0);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("no new sessions"),
+            "the shown fact is deduplicated by id: {text}"
+        );
+        // The session's fact changed (new envelope id): shown again.
+        v5_snapshot(&dir, t0, &[("claude", "s-1", t0, "/work/alpha", FACT_B)]);
+        let (code, text) = run(t0);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("claude") && !text.contains("no new sessions"),
+            "a changed fact is new: {text}"
+        );
+        let cursor: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("digest.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor["frontier"], serde_json::json!([FACT_B]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v2_import_under_the_gate_writes_v3_and_preserves_the_floor() {
+        // V-5 end to end: a v2 cursor under the gate is said as a legacy
+        // import, and the next complete digest writes a v3 cursor whose
+        // not_before floor is the v2 cursor's own.
+        let dir = temp("v2-to-v3");
+        let t0 = parse("2026-12-28T12:00:00+00:00").unwrap();
+        v5_snapshot(&dir, t0, &[("claude", "s-1", t0, "/work/alpha", FACT_A)]);
+        write_cursor(
+            &dir,
+            &serde_json::json!({
+                "schema": CURSOR_SCHEMA,
+                "shown": {},
+                "high_water": "2026-12-27T12:00:00+00:00",
+                "not_before": "2026-12-20T00:00:00+00:00",
+            }),
+        );
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            true,
+            true,
+            Some(t0),
+            &mut out,
+        )
+        .expect("the digest runs");
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("imported from vessa-digest-cursor.v2"),
+            "the import is said: {text}"
+        );
+        let cursor: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("digest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            cursor["schema"],
+            serde_json::Value::String(CURSOR_V3_SCHEMA.to_owned())
+        );
+        assert_eq!(
+            cursor["not_before"],
+            serde_json::Value::String("2026-12-20T00:00:00+00:00".to_owned()),
+            "the floor survives the import (V-5)"
+        );
+        assert_eq!(cursor["frontier"], serde_json::json!([FACT_A]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn the_digest_json_keeps_its_v2_shape_under_the_gate() {
+        // V-8: no version bump for digest.v2 in this slice — under the
+        // gate the JSON record is still vessa-digest.v2 with the same
+        // session shape; the new fact_id/coverage ride only on the v5
+        // snapshot, never on the digest document Toimija consumes.
+        let dir = temp("v8-digest-shape");
+        let t0 = parse("2026-12-28T12:00:00+00:00").unwrap();
+        v5_snapshot(&dir, t0, &[("claude", "s-1", t0, "/work/alpha", FACT_A)]);
+        let mut out = Vec::new();
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            true,
+            true,
+            true,
+            true,
+            Some(t0),
+            &mut out,
+        )
+        .expect("the JSON digest runs");
+        assert_eq!(code, 0);
+        let record: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            record["schema"],
+            serde_json::Value::String("vessa-digest.v2".to_owned())
+        );
+        let session = &record["sessions"][0];
+        for classic in [
+            "agent",
+            "id",
+            "key",
+            "started_at",
+            "last_at",
+            "subagents",
+            "cwd",
+            "limitations",
+        ] {
+            assert!(
+                session.get(classic).is_some(),
+                "missing {classic}: {session}"
+            );
+        }
+        assert!(session.get("fact_id").is_none(), "{session}");
+        assert!(session.get("coverage").is_none(), "{session}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn the_family_source_hash_uses_a_single_hash_as_is() {
+        // CL-02-V review round 5, look: the combination logic itself is
+        // pinned, so the double-hashing regression cannot return through
+        // collect even though emit_facts is tested with a None hash.
+        assert_eq!(combined_source_hash([].into_iter()), None);
+        assert_eq!(
+            combined_source_hash([FACT_A].into_iter()),
+            Some(FACT_A.to_owned()),
+            "a single transcript's hash is used as-is, never re-hashed"
+        );
+        // Several members: sorted, concatenated, digested — order-insensitive.
+        let combined = combined_source_hash([FACT_B, FACT_A].into_iter()).unwrap();
+        let mut sorted = [FACT_A, FACT_B];
+        sorted.sort_unstable();
+        assert_eq!(
+            combined,
+            crate::envelope::content_digest(sorted.concat().as_bytes())
+        );
+        assert_eq!(
+            combined,
+            combined_source_hash([FACT_A, FACT_B].into_iter()).unwrap(),
+            "the combination is order-insensitive"
+        );
+        assert_ne!(combined, FACT_A, "a family is not its first member's hash");
     }
 }

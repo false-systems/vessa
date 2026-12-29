@@ -555,6 +555,41 @@ cursor or snapshot that could not be read. `not all read:` says each gap
 and where to look: `vessa sessions` for the sessions, the work section for
 the repositories.
 
+## Session-fact envelopes (shadow gate, CL-02-V)
+
+Under `VESSA_ENVELOPES=1` — default **off**; without it every artifact is
+byte-identical to before and no envelope is written (X-2) — vessa emits
+minimal session-fact envelopes beside the existing artifacts:
+
+- `vessa collect` writes each kept session's `vessa-session-fact.v1` into
+  the common folder of the clone the session ran in,
+  content-addressed at `<git-common>/vessa/facts/<aa>/<sha256>.json` and
+  indexed by `refs/vessa/facts/<agent>/<id>` (a blob of the same canonical
+  bytes, so facts travel with the repository). The fact carries the
+  structured, grammar-versioned session identity, the source transcript's
+  hash, activity ordering, `placement_class`, a repo identity hash and
+  structured coverage — never a `cwd`, path, machine name, message text or
+  message count (V-1/V-2, X-6). A compound Claude `<session>/<agentId>` is
+  joined inside ONE ref component with `+`, so a parent session and its
+  child agents coexist (V-3). A fact that cannot be written is said and
+  never fails the collect (V-9).
+- The snapshot is written as `vessa-collected.v5`, adding each session's
+  `fact_id` and structured `vessa-gap.v1` coverage (V-6); under the gate a
+  v4 snapshot reads as legacy, said, and without the gate a v5 snapshot is
+  an unknown schema, failed closed (X-5).
+- The digest cursor is written as `vessa-digest-cursor.v3`, its frontier
+  the envelope ids already shown (V-5); under the gate a v2 cursor imports
+  as legacy with its `not_before` floor preserved, said.
+- `vessa digest --json` still emits `vessa-digest.v2` with the same shape
+  (V-8); the hook's trailers are unchanged (V-8) and never blocked (V-9).
+
+Contracts: `docs/contracts/vessa-session-fact.v1.md`,
+`vessa-pointer.v1.md`, `vessa-gap.v1.md`, `vessa-digest-cursor.v3.md`,
+`vessa-collected.v5.md`. Facts are immutable: an unchanged session keeps
+its head fact's id and writes nothing new; a changed session writes a new
+fact linking the prior head in `previous`. Retention budgets are the open
+OQ-7 — the 7-day window stays a projection filter, not a delete (X-4).
+
 ## Messages
 
 `vessa messages` lists what people wrote in their agent sessions, each

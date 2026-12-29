@@ -9,6 +9,13 @@ pub struct Session {
     pub started_at: Option<String>,
     pub cwd: String,
     pub source: String,
+    /// The content digest of the source transcript's bytes **as parsed**:
+    /// computed by the reader that parsed the file, so a fact's
+    /// `source_sha256` binds to the exact bytes its activity came from, never
+    /// to a re-read that raced a growing transcript (CL-02-V review).
+    /// `None` for sources read without hashing (a shared store, an export).
+    #[serde(skip)]
+    pub source_sha256: Option<String>,
     #[serde(skip)]
     pub last_at: Option<chrono::DateTime<chrono::Utc>>,
     pub limitations: Vec<String>,

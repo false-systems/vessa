@@ -2463,6 +2463,7 @@ mod tests {
             started_at: None,
             cwd: String::new(),
             source: String::new(),
+            source_sha256: None,
             last_at: None,
             limitations: Vec::new(),
             ohjaa: Vec::new(),

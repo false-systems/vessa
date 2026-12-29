@@ -1,5 +1,13 @@
 mod cockpit;
 mod digest;
+// CL-02-V (vessa#86): the envelope modules land ahead of their gated
+// consumers — emission rides the default-off shadow gate (X-2) and is wired
+// in the following commits — so the binary target does not call them yet;
+// every item is pinned by the modules' own unit tests.
+#[allow(dead_code)]
+mod envelope;
+#[allow(dead_code)]
+mod facts;
 mod harness;
 mod hook;
 mod import;
@@ -7,6 +15,8 @@ mod line;
 mod model;
 mod occurrence;
 mod opencode;
+#[allow(dead_code)]
+mod pointer;
 mod render;
 mod scrub;
 mod session_id;

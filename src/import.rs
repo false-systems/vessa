@@ -1127,6 +1127,7 @@ impl Scan {
                 .flatten(),
             touched: Default::default(),
             source: path.display().to_string(),
+            source_sha256: None,
             last_at: None,
             limitations,
             ohjaa: Vec::new(),
@@ -1143,17 +1144,51 @@ fn parse_file(path: &Path) -> Result<Parsed> {
     if path.extension().is_some_and(|s| s == "json") {
         return parse_export(path);
     }
-    let file = BufReader::new(std::fs::File::open(path)?);
+    // Only under the shadow gate is the whole file read once, hashed as
+    // read, and parsed from those exact bytes — so the session's
+    // source_sha256 binds to the bytes its activity came from, never to a
+    // later re-read that raced a growing transcript (CL-02-V review).
+    // Without the gate the streaming read is kept exactly as it was: no
+    // buffering, no hashing, no overhead on existing commands (X-2).
+    if !crate::envelope::shadow_gate() {
+        return parse_file_streaming(path, None);
+    }
+    let bytes = std::fs::read(path)?;
+    let source_sha256 = crate::envelope::content_digest(&bytes);
+    parse_file_streaming(path, Some((bytes, source_sha256)))
+}
+
+/// Parse one transcript from `buffered`'s bytes when given (the gated path,
+/// which also records the hash), else streaming from the file as before.
+/// Lines are borrowed from the buffer, never copied into a second
+/// collection (CL-02-V review).
+fn parse_file_streaming(path: &Path, buffered: Option<(Vec<u8>, String)>) -> Result<Parsed> {
     let mut records = Vec::new();
     let mut limitations = Vec::new();
-    for (index, line) in file.split(b'\n').enumerate() {
-        let line = line?;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
+    let mut index = 0usize;
+    let mut read_line =
+        |line: &[u8], records: &mut Vec<(usize, Value)>, limitations: &mut Vec<String>| {
+            index += 1;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                return;
+            }
+            match serde_json::from_slice::<Value>(line) {
+                Ok(value) => records.push((index, value)),
+                Err(error) => limitations.push(format!("line {index}: malformed JSON: {error}")),
+            }
+        };
+    match &buffered {
+        Some((bytes, _)) => {
+            for line in bytes.split(|byte| *byte == b'\n') {
+                read_line(line, &mut records, &mut limitations);
+            }
         }
-        match serde_json::from_slice::<Value>(&line) {
-            Ok(value) => records.push((index + 1, value)),
-            Err(error) => limitations.push(format!("line {}: malformed JSON: {error}", index + 1)),
+        None => {
+            let file = BufReader::new(std::fs::File::open(path)?);
+            for line in file.split(b'\n') {
+                let line = line?;
+                read_line(&line, &mut records, &mut limitations);
+            }
         }
     }
     let mut scan = Scan::default();
@@ -1161,6 +1196,9 @@ fn parse_file(path: &Path) -> Result<Parsed> {
         scan.observe(value);
     }
     let mut session = scan.session(path, limitations)?;
+    if let Some((_, hash)) = buffered {
+        session.source_sha256 = Some(hash);
+    }
     let agent = session.agent.clone();
     // The folder the session recorded at this point.
     let mut cwd = session.cwd.clone();
