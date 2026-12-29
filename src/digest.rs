@@ -514,26 +514,14 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             }
             Some(_) => note(&family),
         }
-        // The family's source hash: every member's transcript hash
-        // combined, so the fact's source_sha256 substantiates all the
-        // activity it records — subagents' included, since their activity
-        // and limitations ride in this row (CL-02-V review). A single
-        // transcript's hash is used AS IS — it already is the hash of the
-        // source bytes the contract promises, never re-hashed as text;
-        // only a family of several hashed members is combined. Members read
-        // without a hash (a shared store) contribute nothing.
-        let mut member_hashes: Vec<&str> = std::iter::once(family.main)
-            .chain(family.subagents.iter().copied())
-            .filter_map(|session| session.source_sha256.as_deref())
-            .collect();
-        member_hashes.sort_unstable();
-        let source_sha256 = match member_hashes.len() {
-            0 => None,
-            1 => Some(member_hashes[0].to_owned()),
-            _ => Some(crate::envelope::content_digest(
-                member_hashes.concat().as_bytes(),
-            )),
-        };
+        // The family's source hash (CL-02-V review): every member's
+        // transcript hash combined, so the fact's source_sha256
+        // substantiates all the activity it records — subagents' included.
+        let source_sha256 = combined_source_hash(
+            std::iter::once(family.main)
+                .chain(family.subagents.iter().copied())
+                .filter_map(|session| session.source_sha256.as_deref()),
+        );
         sessions.push(SnapSession {
             agent: family.main.agent.clone(),
             id: family.main.id.clone(),
@@ -775,6 +763,22 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         eprintln!("vessa: not all read: {}", clean(&gaps));
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
+}
+
+/// The family's combined source hash (CL-02-V review): a single member's
+/// hash is used AS IS — it already is the digest of the source bytes the
+/// session-fact contract promises, never re-hashed as text; several members'
+/// hashes are combined (sorted, concatenated, digested) so the fact
+/// substantiates all the activity it records; no hashed member → None.
+/// Members read without a hash (a shared store) contribute nothing.
+fn combined_source_hash<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut hashes: Vec<&str> = hashes.collect();
+    hashes.sort_unstable();
+    match hashes.len() {
+        0 => None,
+        1 => Some(hashes[0].to_owned()),
+        _ => Some(crate::envelope::content_digest(hashes.concat().as_bytes())),
+    }
 }
 
 /// CL-02-V stage-A shadow emission (X-2): under the gate, write each kept
@@ -5753,5 +5757,31 @@ mod cl02v_tests {
         assert!(session.get("fact_id").is_none(), "{session}");
         assert!(session.get("coverage").is_none(), "{session}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn the_family_source_hash_uses_a_single_hash_as_is() {
+        // CL-02-V review round 5, look: the combination logic itself is
+        // pinned, so the double-hashing regression cannot return through
+        // collect even though emit_facts is tested with a None hash.
+        assert_eq!(combined_source_hash([].into_iter()), None);
+        assert_eq!(
+            combined_source_hash([FACT_A].into_iter()),
+            Some(FACT_A.to_owned()),
+            "a single transcript's hash is used as-is, never re-hashed"
+        );
+        // Several members: sorted, concatenated, digested — order-insensitive.
+        let combined = combined_source_hash([FACT_B, FACT_A].into_iter()).unwrap();
+        let mut sorted = [FACT_A, FACT_B];
+        sorted.sort_unstable();
+        assert_eq!(
+            combined,
+            crate::envelope::content_digest(sorted.concat().as_bytes())
+        );
+        assert_eq!(
+            combined,
+            combined_source_hash([FACT_A, FACT_B].into_iter()).unwrap(),
+            "the combination is order-insensitive"
+        );
+        assert_ne!(combined, FACT_A, "a family is not its first member's hash");
     }
 }
