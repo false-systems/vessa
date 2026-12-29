@@ -585,10 +585,10 @@ minimal session-fact envelopes beside the existing artifacts:
 
 Contracts: `docs/contracts/vessa-session-fact.v1.md`,
 `vessa-pointer.v1.md`, `vessa-gap.v1.md`, `vessa-digest-cursor.v3.md`,
-`vessa-collected.v5.md`. Facts are immutable and accumulate one file per
-changed session per collect (`recorded_at` sits inside the hashed bytes);
-retention budgets are the open OQ-7 — the 7-day window stays a projection
-filter, not a delete (X-4).
+`vessa-collected.v5.md`. Facts are immutable: an unchanged session keeps
+its head fact's id and writes nothing new; a changed session writes a new
+fact linking the prior head in `previous`. Retention budgets are the open
+OQ-7 — the 7-day window stays a projection filter, not a delete (X-4).
 
 ## Messages
 

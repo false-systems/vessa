@@ -35,7 +35,7 @@ hash.
 | `payload.placement_class` | `folder` (the session recorded inside a worktree of the clone) or `files` (its structured tool calls named a file inside one) — mirrors `team::Placed` |
 | `payload.repo_sha256` | `sha256:<hex>` of the repository identity string: the clone's origin URL when git reads one (the identity two clones of one repository share), else the common folder's path; only the hash ever leaves the machine |
 | `coverage` | `{state: "complete" \| "partial", gaps: [...]}` — structured `vessa-gap.v1` gaps, never free text |
-| `previous` | optional envelope ids of the head facts of the same session this fact links forward (the per-subject DAG); empty in the stage-A shadow emission |
+| `previous` | optional envelope ids of the head facts of the same session this fact links forward (the per-subject DAG). An unchanged session keeps its head's id and writes nothing new (`same_fact` sets aside `id`/`recorded_at`/`previous`); a changed session writes a new fact whose `previous` links the prior head |
 
 ## What never enters the fact (V-1/V-2, X-6)
 

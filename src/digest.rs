@@ -514,6 +514,19 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             }
             Some(_) => note(&family),
         }
+        // The family's source hash: every member's transcript hash
+        // combined, so the fact's source_sha256 substantiates all the
+        // activity it records — subagents' included, since their activity
+        // and limitations ride in this row (CL-02-V review). Members read
+        // without a hash (a shared store) contribute nothing; a family with
+        // no hashed member has none.
+        let mut member_hashes: Vec<&str> = std::iter::once(family.main)
+            .chain(family.subagents.iter().copied())
+            .filter_map(|session| session.source_sha256.as_deref())
+            .collect();
+        member_hashes.sort_unstable();
+        let source_sha256 = (!member_hashes.is_empty())
+            .then(|| crate::envelope::content_digest(member_hashes.concat().as_bytes()));
         sessions.push(SnapSession {
             agent: family.main.agent.clone(),
             id: family.main.id.clone(),
@@ -532,7 +545,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             fact_id: None,
             coverage: None,
             source: family.main.source.clone(),
-            source_sha256: family.main.source_sha256.clone(),
+            source_sha256,
         });
     }
     if families_withheld > 0 {
@@ -5404,14 +5417,17 @@ mod cl02v_tests {
         assert_eq!(sessions[2].limitations, 2);
         // An unchanged session keeps its head's id: a second collect over
         // the same sessions writes nothing new (the cursor's id-based dedup
-        // holds, V-5).
+        // holds, V-5). The second emission uses a LATER clock, so a
+        // regression that let the collection time into the identity would
+        // mint a new id here and be caught.
         let first_id = sessions[0].fact_id.clone().unwrap();
         let mut again = vec![session("s-1", &work, &source, 0)];
-        emit_facts(&mut again, &folder_clones, &now);
+        let later = now + chrono::TimeDelta::hours(3);
+        emit_facts(&mut again, &folder_clones, &later);
         assert_eq!(
             again[0].fact_id.as_deref(),
             Some(first_id.as_str()),
-            "an unchanged session keeps its head fact's id"
+            "an unchanged session keeps its head fact's id, whatever the clock"
         );
         // A changed session writes a new fact linking the old head.
         let mut changed = vec![session("s-1", &work, &source, 0)];

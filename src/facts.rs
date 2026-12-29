@@ -419,8 +419,12 @@ fn git_common_bytes(common: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// The current head fact of a session, read through its index ref (V-3):
-/// the ref's blob, verified. `Ok(None)` when the ref does not exist yet;
-/// an unreadable head is an error, said by the caller — never guessed.
+/// the ref's blob, verified. `Ok(None)` only when the ref is authoritatively
+/// absent (git says so, exit 1); any other lookup failure — a timeout, a
+/// corrupt repository — is an error, said by the caller, never treated as
+/// absent: writing over a head that could not be read would replace it
+/// without linking its history and mint a duplicate id for unchanged
+/// activity.
 pub fn read_head_fact(
     common: &Path,
     agent: &str,
@@ -428,9 +432,29 @@ pub fn read_head_fact(
 ) -> Result<Option<(String, Value)>, String> {
     let reference = fact_ref(agent, session_id)
         .ok_or_else(|| "the session id is outside the grammar".to_owned())?;
-    let blob = match git_common_bytes(common, &["rev-parse", "--verify", "--quiet", &reference]) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
-        Err(_) => return Ok(None), // no such ref yet: no head
+    let mut command = std::process::Command::new("git");
+    command
+        .arg(format!("--git-dir={}", common.display()))
+        .args(["rev-parse", "--verify", "--quiet", &reference])
+        .env("LC_ALL", "C");
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git cannot run: {error}"))?;
+    let output = crate::digest::wait_bounded(child, "git", GIT_WAITS, 1 << 20)?;
+    let blob = match output.status.code() {
+        Some(0) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        // --verify --quiet exits 1, saying nothing, when the ref is absent.
+        Some(1) if output.stdout.is_empty() => return Ok(None),
+        code => {
+            return Err(format!(
+                "git rev-parse exited {}: {}",
+                code.unwrap_or(-1),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
     };
     if blob.is_empty() {
         return Ok(None);
