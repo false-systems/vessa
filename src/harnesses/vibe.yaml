@@ -12,8 +12,9 @@ launch:
   headless:
     - -p
 trace:
-  # No importer ships for `vibe-journal` yet: vibe is declared, and
-  # untraced, never guessed. When an importer of this name ships, tracing
-  # begins from this declaration alone.
   formats:
     - vibe-journal
+  # Where its sessions live, relative to $HOME: one directory per session
+  # under the unified store, read by the vibe-journal importer.
+  paths:
+    - .vibe/logs/session/unified

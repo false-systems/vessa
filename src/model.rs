@@ -127,8 +127,10 @@ impl Session {
         }
         // opencode keeps a subagent as a session of its own, whose parent
         // is the session that started it; it counts to the session at the
-        // top of that chain.
-        if self.agent == "opencode" {
+        // top of that chain. Vibe's unified store is the same shape: a
+        // `child-<hex>` session of its own, naming the root its listing
+        // entry carries.
+        if self.agent == "opencode" || self.agent == "vibe" {
             return self.root.as_deref();
         }
         let parent = self.parent.as_deref()?;

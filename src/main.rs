@@ -14,6 +14,7 @@ mod render;
 mod scrub;
 mod session_id;
 mod team;
+mod vibe;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -31,8 +32,8 @@ struct Cli {
     #[command(subcommand)]
     command: Cmd,
     /// Native JSONL file/directory, opencode's SQLite store (read with the
-    /// sqlite3 command), or an ohjaa-sessions.v1 JSON file of linked session
-    /// records; repeatable.
+    /// sqlite3 command), a Vibe session directory of the unified store, or
+    /// an ohjaa-sessions.v1 JSON file of linked session records; repeatable.
     #[arg(long, global = true)]
     input: Vec<PathBuf>,
     #[arg(long, global = true)]
@@ -516,7 +517,7 @@ fn inputs(cli: &Cli) -> Result<(Vec<PathBuf>, Vec<String>)> {
             let store = matches!(importer, harness::Importer::OpencodeStore);
             let sources: Vec<PathBuf> = match importer {
                 harness::Importer::OpencodeStore => opencode::default_store().into_iter().collect(),
-                harness::Importer::Jsonl => trace
+                harness::Importer::Jsonl | harness::Importer::VibeJournal => trace
                     .paths
                     .iter()
                     .flatten()

@@ -69,6 +69,9 @@ pub enum Importer {
     /// A native JSONL transcript: claude, codex or pi, read by the JSONL
     /// importer in [`crate::import`], which tells them apart by content.
     Jsonl,
+    /// Mistral Vibe's unified session store: one directory per session,
+    /// read by [`crate::vibe`].
+    VibeJournal,
 }
 
 /// The importer for a `trace.formats` name, if vessa ships one.
@@ -76,6 +79,7 @@ pub fn importer(format: &str) -> Option<Importer> {
     match format {
         "opencode-store" => Some(Importer::OpencodeStore),
         "claude-jsonl" | "codex-jsonl" | "pi-jsonl" => Some(Importer::Jsonl),
+        "vibe-journal" => Some(Importer::VibeJournal),
         _ => None,
     }
 }
@@ -310,7 +314,8 @@ mod tests {
         assert_eq!(importer("claude-jsonl"), Some(Importer::Jsonl));
         assert_eq!(importer("codex-jsonl"), Some(Importer::Jsonl));
         assert_eq!(importer("pi-jsonl"), Some(Importer::Jsonl));
-        assert_eq!(importer("vibe-journal"), None);
+        assert_eq!(importer("vibe-journal"), Some(Importer::VibeJournal));
+        assert_eq!(importer("gemini-jsonl"), None);
     }
 
     #[test]
@@ -322,9 +327,9 @@ mod tests {
         assert!(harnesses.traced("opencode"));
         // gemini has a profile but no trace facet: untraced.
         assert!(!harnesses.traced("gemini"));
-        // vibe declares `vibe-journal`, which no importer ships: untraced,
-        // never guessed — but the declaration is there to read.
-        assert!(!harnesses.traced("vibe"));
+        // vibe declares `vibe-journal`, which an importer ships: traced
+        // from the declaration alone.
+        assert!(harnesses.traced("vibe"));
         assert_eq!(
             harnesses.formats("vibe"),
             Some(&["vibe-journal".to_string()][..])
@@ -336,8 +341,7 @@ mod tests {
         let harnesses = Harnesses::builtin();
         let names: Vec<&str> = harnesses.traces().iter().map(|(name, _)| *name).collect();
         // The former try order: claude, codex, pi, then opencode (gemini has
-        // no trace facet); vibe declares a format no importer ships, so it
-        // is listed last and traced nowhere.
+        // no trace facet); vibe declares its format last.
         assert_eq!(names, ["claude", "codex", "pi", "opencode", "vibe"]);
     }
 
@@ -368,8 +372,8 @@ mod tests {
 
     /// The golden fixture of the contract, vendored from false-brain
     /// `agent-tooling/contracts/harness.v1.fixture.json`. Vessa's reader must
-    /// load it and read its `trace` facet: `vibe` declares a format no
-    /// importer ships, so it is untraced, never invented.
+    /// load it and read its `trace` facet: `vibe` declares `vibe-journal`,
+    /// which an importer ships, so the declaration alone traces it.
     #[test]
     fn the_golden_fixture_loads_and_delivers() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -382,13 +386,13 @@ mod tests {
         let trace = profile.trace.as_ref().unwrap();
         assert_eq!(trace.formats, ["vibe-journal".to_string()]);
         assert_eq!(trace.paths, None);
-        // No importer ships for `vibe-journal`: untraced, never invented.
-        assert_eq!(importer("vibe-journal"), None);
+        // An importer ships for `vibe-journal`: traced from the declaration.
+        assert_eq!(importer("vibe-journal"), Some(Importer::VibeJournal));
         let mut harnesses = Harnesses::builtin();
         harnesses.insert(profile, Origin::Repository);
-        assert!(!harnesses.traced("vibe"));
-        // Positive control: the built-in claude is traced, so the negative
-        // assertion just above is not vacuous.
+        assert!(harnesses.traced("vibe"));
+        // Positive control: the built-in claude is traced, so the assertion
+        // just above is not vacuous.
         assert!(harnesses.traced("claude"));
     }
 }

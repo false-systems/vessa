@@ -1,0 +1,16 @@
+{
+  "session_id": "vibe-demo",
+  "parent_session_id": null,
+  "start_time": "2026-09-30T09:00:00.000000+00:00",
+  "end_time": "2026-09-30T09:06:00.000000+00:00",
+  "git_commit": null,
+  "git_branch": "main",
+  "environment": {
+    "working_directory": "/demo/widget"
+  },
+  "origin_directory": "/demo/widget",
+  "username": "demo",
+  "child_sessions": [],
+  "title": "Fix the widget",
+  "runtime": "local"
+}

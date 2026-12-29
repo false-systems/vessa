@@ -32,6 +32,7 @@ built-in `harness.v1` profiles:
 - `~/.pi/agent/sessions` (pi)
 - `$XDG_DATA_HOME/opencode/opencode.db`, else
   `~/.local/share/opencode/opencode.db` (opencode)
+- `~/.vibe/logs/session/unified` (Mistral Vibe)
 
 More harnesses join by a profile: a `~/.config/toimija/harnesses/*.yaml`
 (global) or a repository's `.toimija/harnesses/*.yaml` names a harness's
@@ -49,8 +50,11 @@ read.
 `--input` accepts:
 
 - a `.jsonl` transcript of Claude Code, Codex or pi;
-- a directory, which is searched for `.jsonl` transcripts and for files
-  named `opencode.db`;
+- a directory, which is searched for `.jsonl` transcripts, for files
+  named `opencode.db`, and for Vibe session directories (a directory whose
+  `CURRENT` file declares the `mistral.vibe.unified-session-store/` format
+  and whose `journal/` holds `.jsonl` record files is one session, taken
+  whole);
 - an opencode store: a SQLite database, or a file ending in `.db`, read
   through the `sqlite3` command, read-only, which gets 10 s and 1 MiB on each
   of stdout and stderr — one that does not answer in time or writes past the
@@ -64,6 +68,13 @@ Pass explicit paths when an agent's folder is somewhere else, or to read a
 bounded selection. A transcript given with `--input` brings its `subagents/`
 directory along. Each file is read once per run, by its canonical path. A
 symbolic link is not followed: give its real path.
+
+A Vibe session directory (`vibe-journal`) is one session: `meta.json` and
+`listing-summary.json` say its identity, folder and times; its history is
+the sealed `chunks/*.json` entry arrays plus the live `journal/*.jsonl`
+`projection_delta` records, read together and deduplicated by entry id. A
+`child-<hex>` directory is a subagent session, counting to the root its
+listing entry names. Token usage is not imported.
 
 `--agent` and `--session` filter the result. `--session` takes the agent's
 own session id.
@@ -152,11 +163,11 @@ archive. With `--json` it emits `vessa-session-headers.v1`:
 }
 ```
 
-- `agent` is `claude`, `codex`, `pi` or `opencode`. `id` is the agent's own
+- `agent` is `claude`, `codex`, `pi`, `opencode` or `vibe`. `id` is the agent's own
   session id; a Claude Code subagent is `<session>/<agentId>`.
 - `parent` is the session it descends from: a Claude Code subagent's
   session, a Codex fork's `forked_from_id`, a pi `parentSession`, an
-  opencode fork's origin. Null for none.
+  opencode fork's origin, a Vibe subagent's session. Null for none.
 - `started_at` (RFC 3339) and `cwd` come from the header, else from the
   first record that has them. Unknown is null and `""`.
 - `source` is the transcript read. Of copies of one session, it is the first
@@ -605,8 +616,9 @@ OQ-7 — the 7-day window stays a projection filter, not a delete (X-4).
 ## Messages
 
 `vessa messages` lists what people wrote in their agent sessions, each
-message with the agent reply it follows. It reads Claude Code, Codex, pi and
-opencode sessions with the same discovery as the other commands. It keeps
+message with the agent reply it follows. It reads Claude Code, Codex, pi,
+opencode and Mistral Vibe sessions with the same discovery as the other
+commands. It keeps
 nothing: no cache, no database. Text goes only to stdout.
 
 ```sh
@@ -644,7 +656,7 @@ so memory holds one transcript at a time.
 - `agent` and `session` (a Claude Code subagent's is `<session>/<agentId>`);
 - `parent`: the session it descends from;
 - `id`: the id of its record. Claude Code's `uuid`, pi's `id`, Codex's
-  `payload.id` where Codex writes one;
+  `payload.id` where Codex writes one, a Vibe entry's `id`;
 - `at`, and `cwd` (the record's, or the turn's for Codex, else the
   session's);
 - `text`, without the `<system-reminder>` blocks a harness writes into it;
@@ -662,22 +674,25 @@ so memory holds one transcript at a time.
 **`reply`** is the agent turn the message follows in its transcript: at most
 the last 600 characters of its text, starting at a word, with `truncated`
 and `line`. `failed` says the turn was a Claude Code API error, a Codex
-error event or a pi error stop. A message after a failed turn answers a
+error event, a pi error stop or a Vibe error outcome. A message after a failed turn answers a
 failure, so "try again" there is a retry, not a correction. `reply` is null
 when no agent turn came before.
 
 **`sessions`** lists each transcript read, with copies of one session as one
 entry, and how many messages it gave. `headless` marks a session whose every
-prompt a program sent. `subagent` marks a Claude Code subagent.
+prompt a program sent. `subagent` marks a Claude Code subagent or a Vibe
+`child-` session.
 
 **`coverage`** says what was read and why each other user turn is not
 listed. `user_turns` equals `human` plus every count in `excluded` plus
 `earlier` and `undated` (with `--since`: a message at or before it, or with
 no time), plus `later` with `--commit` (a message after the commit's
-window). Codex subagent transcripts are counted in `subagent_transcripts`
+window). Codex subagent transcripts and Vibe `child-` session directories
+are counted in `subagent_transcripts`
 and not read. With `--since`, transcripts last written before it are counted
 in `unmodified_transcripts` and not read; an opencode store holds every
-session, so its sessions are placed by their newest message instead. `gaps`
+session, so its sessions are placed by their newest message instead; a Vibe
+session directory is placed by its newest write. `gaps`
 names sources vessa knows of and does not read. It is empty, because vessa
 reads every source it knows of.
 
@@ -919,7 +934,7 @@ active after the commit's parent:
 Agent-Session: claude 8f3fa77a-5e7d-4a63-a519-d62bbb9a6b1d (3 messages, 2026-11-12 11:02–11:40 UTC)
 ```
 
-- the agent: `claude`, `codex`, `pi` or `opencode`;
+- the agent: `claude`, `codex`, `pi`, `opencode` or `vibe`;
 - the agent's own session id. A subagent counts with its session, which
   the trailer names;
 - how many messages people typed in it, its subagents included, after the
@@ -959,18 +974,22 @@ A session belongs to the clone by the rule `share` uses (see [Which
 sessions are shared](#which-sessions-are-shared)): a folder it or a subagent
 recorded is inside one of the clone's worktrees, or a structured tool call
 names a file there. Free text never places one. It was active when it holds
-a record, or an opencode message, dated after the parent's commit time.
+a record, an opencode message, or a Vibe history entry, dated after the
+parent's commit time.
 
-Only transcripts, and opencode stores, last written after that time are
+Only transcripts, opencode stores, and Vibe session directories, last
+written after that time are
 opened; the rest are only looked at. A store counts as written when its
-log, `opencode.db-wal`, was, since SQLite writes there first. Older
+log, `opencode.db-wal`, was, since SQLite writes there first; a Vibe session
+directory counts as written when any of its files was. Older
 transcripts are opened for two sessions: the session of a subagent active
 since, so that its folder and files place the subagent too, and the session
 a Codex fork active since was forked from, whose transcript tells the
 history the fork copied from its own turns. Each is the transcript whose
 name ends with the session's id, as Claude Code and Codex name them,
 checked once read. It counts toward the other's place or messages, not its
-time. opencode keeps a subagent's session in the same store. `--input` reads
+time. opencode keeps a subagent's session in the same store; a Vibe `child-`
+session is its own directory, found by its name. `--input` reads
 other places than the agents' own folders, as elsewhere. A source that
 cannot be read is said on stderr: the commit may then miss a pointer, and
 the hook does not pretend otherwise.
@@ -1091,11 +1110,12 @@ its subagents, belongs to the repository when either is true:
     files an `apply_patch` names on its `*** Add File:`, `*** Update
     File:`, `*** Delete File:` and `*** Move to:` lines;
   - pi: a tool call's `path` argument;
-  - opencode: a tool part's `state.input.path` or `filePath`.
+  - opencode: a tool part's `state.input.path` or `filePath`;
+  - Vibe: a tool effect's `detail.input` `path`, `file_path` or `cwd`.
 
   A relative path is taken against the folder the session recorded at that
   point: the record's `cwd` for Claude Code, the turn's for Codex, the
-  session's for pi and opencode.
+  session's for pi, opencode and Vibe.
 
 Paths are compared part by part, after each is resolved as the file system
 resolves it (symbolic links, and Windows' short names and drive
