@@ -580,6 +580,18 @@ minimal session-fact envelopes beside the existing artifacts:
 - The digest cursor is written as `vessa-digest-cursor.v3`, its frontier
   the envelope ids already shown (V-5); under the gate a v2 cursor imports
   as legacy with its `not_before` floor preserved, said.
+- `vessa hook post-commit` writes each valid `Agent-Session` trailer's
+  `vessa-pointer.v1` into the same clone's common folder, content-addressed
+  at `<git-common>/vessa/pointers/<aa>/<sha256>.json` and indexed by
+  `refs/vessa/pointers/<commit>/<agent>+<id>` (every ref component a single
+  Git path segment). The pointer links the commit to the session-fact head
+  the trailer resolves to — `resolved`, or said `unresolved` with its
+  `unresolved_pointer` gap, never guessed; a facts store that cannot be
+  read is said on stderr and mints no pointer. The trailer is referenced by
+  content hash, never embedded, and a pointer is not proof that the session
+  caused the commit. Emission reads apart under the hook's budget and any
+  failure is said on stderr, never a non-zero exit (V-9); without the gate
+  nothing pointer-shaped is written or said.
 - `vessa digest --json` still emits `vessa-digest.v2` with the same shape
   (V-8); the hook's trailers are unchanged (V-8) and never blocked (V-9).
 

@@ -373,7 +373,188 @@ pub fn post_commit() -> Result<i32> {
             );
         }
     }
+    // CL-02-V V-4 (vessa#88), stage A shadow: under the default-off gate
+    // (X-2), each valid trailer's pointer envelope is emitted beside the
+    // occurrence — resolved to its session-fact head, or said unresolved
+    // with its structured gap, never guessed. Without the gate nothing here
+    // runs and the hook's artifacts are byte-identical (V-8). The emission
+    // reads apart under the same budget, so a slow store is left behind
+    // rather than holding up a commit that has already happened, and any
+    // failure is said on stderr, never a non-zero exit (V-9).
+    if crate::envelope::shadow_gate() {
+        emit_pointers(&common, head, &values, deadline);
+    }
     Ok(0)
+}
+
+/// The gated pointer emission of `post-commit` (V-4, vessa#88): one pointer
+/// envelope per valid trailer, read apart under the hook's remaining budget
+/// so a slow store is left behind rather than holding up a commit that has
+/// already happened — exactly as `prepare-commit-msg` reads apart. Every
+/// failure is said on stderr; the hook exits 0 on every path (V-9).
+fn emit_pointers(common: &Path, head: &str, values: &[(String, bool)], deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        eprintln!("vessa: post-commit timed out; no pointers written");
+        return;
+    }
+    let (sent, received) = std::sync::mpsc::channel();
+    let common = common.to_path_buf();
+    let head = head.to_owned();
+    let values = values.to_vec();
+    std::thread::spawn(move || {
+        let _ = sent.send(pointer_notes_read(&common, &head, &values));
+    });
+    match received.recv_timeout(left) {
+        Ok(notes) => {
+            for note in notes {
+                eprintln!("vessa: {}", shown(&note));
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "vessa: no pointers written: reading this clone's session facts took over {} s",
+                left.as_secs()
+            );
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("vessa: no pointers written: vessa failed while reading");
+        }
+    }
+}
+
+/// The emission worker's own reads: the commit's time (`observed_at`, never
+/// the hook's clock) and the recording clock, then the emission itself.
+fn pointer_notes_read(common: &Path, head: &str, values: &[(String, bool)]) -> Vec<String> {
+    let observed_at = match commit_time(common, head) {
+        Ok(at) => at,
+        Err(why) => {
+            return vec![format!(
+                "no pointers written: the commit's time cannot be read: {why}"
+            )]
+        }
+    };
+    let Some(recorded_at) = crate::envelope::now_rfc3339() else {
+        return vec!["no pointers written: the clock is unavailable".to_owned()];
+    };
+    pointer_notes(common, head, values, &observed_at, &recorded_at)
+}
+
+/// The commit's own committer time as RFC 3339 UTC: when the commit and its
+/// trailers came to exist. One bounded git call in the clone's common folder.
+fn commit_time(common: &Path, head: &str) -> Result<String, String> {
+    let said = crate::facts::git_common(
+        common,
+        &["show", "-s", "--format=%ct", "--end-of-options", head],
+        None,
+    )?;
+    let seconds: i64 = said
+        .parse()
+        .map_err(|_| format!("git gave {said:?} for a commit time"))?;
+    let at = chrono::DateTime::from_timestamp(seconds, 0)
+        .ok_or_else(|| "a commit time out of range".to_owned())?;
+    Ok(at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// Emit one pointer envelope per valid trailer, resolving each to its
+/// session-fact head (V-4). Every failure is said in the returned notes,
+/// never raised: the hook exits 0 on every path (V-9). `observed_at` is the
+/// commit's own time and `recorded_at` the recording clock, both given by
+/// the caller so a test pins them.
+fn pointer_notes(
+    common: &Path,
+    head: &str,
+    values: &[(String, bool)],
+    observed_at: &str,
+    recorded_at: &str,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (value, whole) in values {
+        // A multi-line value is never an identity, and an invalid one was
+        // already said by the occurrence pass; neither is re-said here.
+        if !whole {
+            continue;
+        }
+        let Some((agent, session_id)) = session_of(value) else {
+            continue;
+        };
+        if let Err(why) = emit_pointer(
+            common,
+            head,
+            value,
+            &agent,
+            &session_id,
+            observed_at,
+            recorded_at,
+        ) {
+            notes.push(format!(
+                "no pointer written for {agent} {session_id}: {why}"
+            ));
+        }
+    }
+    notes
+}
+
+/// One trailer's pointer: resolved to its session-fact head, written
+/// content-addressed at the ratified path and indexed under its
+/// single-segment ref (V-3/V-4).
+fn emit_pointer(
+    common: &Path,
+    head: &str,
+    value: &str,
+    agent: &str,
+    session_id: &str,
+    observed_at: &str,
+    recorded_at: &str,
+) -> Result<(), String> {
+    let trailer_sha256 = crate::envelope::content_digest(value.as_bytes());
+    // The resolution is explicit (V-4): the head fact through the session's
+    // index ref. A lookup failure is an error, never absence — no
+    // `unresolved` pointer is minted from a store that could not be read.
+    let head_fact = crate::facts::read_head_fact(common, agent, session_id)?;
+    let (resolution, fact_id, gaps) = match head_fact {
+        Some((id, _)) => (crate::pointer::Resolution::Resolved, Some(id), Vec::new()),
+        None => {
+            let gap = crate::envelope::Gap::new(
+                crate::envelope::gap_code::UNRESOLVED_POINTER,
+                "commit",
+                Some(head),
+            )
+            .ok_or_else(|| "the unresolved_pointer gap refuses the commit id".to_owned())?;
+            (crate::pointer::Resolution::Unresolved, None, vec![gap])
+        }
+    };
+    let input = crate::pointer::PointerInput {
+        commit: head,
+        trailer_sha256: &trailer_sha256,
+        fact_id: fact_id.as_deref(),
+        agent,
+        session_id,
+        resolution,
+        gaps,
+        observed_at,
+        recorded_at,
+    };
+    let (pointer, bytes) = crate::pointer::pointer_envelope(&input)?;
+    let id = pointer["id"]
+        .as_str()
+        .ok_or_else(|| "the pointer carries no id".to_owned())?
+        .to_owned();
+    // An unchanged pointer keeps its head's id: recorded_at is adapter
+    // metadata, set aside by same_pointer (ARC-003), as same_fact sets it
+    // aside for facts.
+    if let Some((_, head_value)) =
+        crate::pointer::read_head_pointer(common, head, agent, session_id)?
+    {
+        if crate::pointer::same_pointer(&head_value, &pointer) {
+            return Ok(());
+        }
+    }
+    crate::pointer::write_pointer(common, &id, &bytes)?;
+    crate::pointer::index_pointer(common, head, agent, session_id, &bytes).map_err(|why| {
+        format!("the pointer is written but its index ref could not be updated: {why}")
+    })?;
+    Ok(())
 }
 
 /// `file` holds `text` in place of what it held, or, should anything fail,
@@ -1397,5 +1578,290 @@ mod tests {
                 "{message:?}"
             );
         }
+    }
+
+    // ---- the gated pointer emission (CL-02-V V-4, vessa#88) ----------------
+
+    const HEAD: &str = "cafe02da4b1e55d35c574205c3d4f6a7b8c9d0e1";
+
+    fn temp_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-hook-pointer-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        root
+    }
+
+    /// A session fact for `session`, written and indexed as a gated collect
+    /// writes it (V-3), so a trailer naming the session resolves to it.
+    fn write_fact_for(common: &Path, session: &str) -> String {
+        let input = crate::facts::FactInput {
+            agent: "claude",
+            session_id: session,
+            source_sha256:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            first_at: Some("2026-12-28T09:00:00Z"),
+            last_at: Some("2026-12-28T12:00:00Z"),
+            placement_class: crate::facts::PlacementClass::Folder,
+            repo_sha256: "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+            gaps: Vec::new(),
+            previous: Vec::new(),
+            observed_at: "2026-12-28T12:00:00Z",
+            recorded_at: "2026-12-28T12:00:01Z",
+        };
+        let (value, bytes) = crate::facts::fact_envelope(&input).unwrap();
+        let id = value["id"].as_str().unwrap().to_owned();
+        crate::facts::write_fact(common, &id, &bytes).unwrap();
+        crate::facts::index_fact(common, "claude", session, &bytes).unwrap();
+        id
+    }
+
+    fn count_pointer_files(common: &Path) -> usize {
+        let store = common.join("vessa/pointers");
+        let mut count = 0;
+        for aa in std::fs::read_dir(&store).unwrap() {
+            for file in std::fs::read_dir(aa.unwrap().path()).unwrap() {
+                let _ = file.unwrap();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn emission_resolves_each_trailer_to_its_head_fact_or_says_unresolved() {
+        let root = temp_repo("resolve");
+        let common = root.join(".git");
+        let fact_id = write_fact_for(&common, "s-1");
+        // The trailers as post-commit reads them: one naming a session with
+        // a head fact, one naming a session with none, one malformed (already
+        // said by the occurrence pass, not re-said here).
+        let values = vec![
+            (
+                "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            (
+                "claude s-2 (2 messages, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            ("claude".to_owned(), true),
+        ];
+        let notes = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        // The resolved pointer is exactly the envelope the builder pins.
+        let trailer = "claude s-1 (1 message, 2026-12-28 12:00 UTC)";
+        let (expected, _) = crate::pointer::pointer_envelope(&crate::pointer::PointerInput {
+            commit: HEAD,
+            trailer_sha256: &crate::envelope::content_digest(trailer.as_bytes()),
+            fact_id: Some(&fact_id),
+            agent: "claude",
+            session_id: "s-1",
+            resolution: crate::pointer::Resolution::Resolved,
+            gaps: Vec::new(),
+            observed_at: "2026-12-28T12:00:00Z",
+            recorded_at: "2026-12-28T12:00:01Z",
+        })
+        .unwrap();
+        let expected_id = expected["id"].as_str().unwrap().to_owned();
+        let (found_id, found) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_id, expected_id);
+        assert_eq!(found, expected);
+        assert_eq!(
+            crate::pointer::read_resolution(&found).unwrap(),
+            crate::pointer::Resolution::Resolved
+        );
+        assert_eq!(
+            found["payload"]["fact_id"],
+            serde_json::Value::String(fact_id)
+        );
+        assert_eq!(
+            found["coverage"]["state"],
+            serde_json::Value::String("complete".to_owned())
+        );
+        // The stored bytes sit at the ratified path and verify.
+        assert_eq!(
+            crate::pointer::read_pointer(&common, &expected_id).unwrap(),
+            expected
+        );
+        // The unresolved pointer: said with its gap, never a guess.
+        let (_, found) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::pointer::read_resolution(&found).unwrap(),
+            crate::pointer::Resolution::Unresolved
+        );
+        assert!(found["payload"].get("fact_id").is_none());
+        assert_eq!(
+            found["coverage"]["state"],
+            serde_json::Value::String("partial".to_owned())
+        );
+        assert_eq!(
+            found["coverage"]["gaps"][0]["code"],
+            serde_json::Value::String("unresolved_pointer".to_owned())
+        );
+        assert_eq!(
+            found["coverage"]["gaps"][0]["scope"],
+            serde_json::Value::String("commit".to_owned())
+        );
+        assert_eq!(
+            found["subject"]["id"],
+            serde_json::Value::String(HEAD.to_owned())
+        );
+        // The malformed trailer produced no pointer: exactly two files.
+        assert_eq!(count_pointer_files(&common), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_failed_resolution_lookup_is_said_not_guessed() {
+        // The facts store cannot be read (no repository here): a lookup
+        // failure is not absence, so no `unresolved` pointer is minted from
+        // it — the failure is said, and nothing is written (V-9, X-5).
+        let root = std::env::temp_dir().join(format!(
+            "vessa-hook-pointer-{}-{}-nolook",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let notes = pointer_notes(
+            &root,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("s-1"), "{notes:?}");
+        assert!(
+            !root.join("vessa").exists(),
+            "no pointer is written from a failed lookup"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unchanged_pointer_keeps_its_heads_id_on_reemission() {
+        let root = temp_repo("dedup");
+        let common = root.join(".git");
+        write_fact_for(&common, "s-1");
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let first = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert!(first.is_empty(), "{first:?}");
+        let (id_first, _) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        // A later recording of the same observation keeps the id: recorded_at
+        // is adapter metadata, set aside by same_pointer (ARC-003).
+        let second = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T13:00:01Z",
+        );
+        assert!(second.is_empty(), "{second:?}");
+        let (id_second, _) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            id_first, id_second,
+            "an unchanged pointer keeps its head's id, whatever the clock"
+        );
+        assert_eq!(count_pointer_files(&common), 1, "nothing new was minted");
+        // A changed trailer is a new pointer; the index ref moves and the old
+        // file stays (immutable history, ARC-004).
+        let changed = vec![(
+            "claude s-1 (2 messages, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let third = pointer_notes(
+            &common,
+            HEAD,
+            &changed,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T14:00:01Z",
+        );
+        assert!(third.is_empty(), "{third:?}");
+        let (id_third, _) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(id_first, id_third);
+        assert_eq!(count_pointer_files(&common), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_broken_pointer_store_is_said_and_never_fatal() {
+        // V-9 mutation at the unit seam: the store cannot be created (a file
+        // blocks <git-common>/vessa), so every emission fails — each failure
+        // is said in the notes, never raised, never a panic.
+        let root = temp_repo("broken");
+        let common = root.join(".git");
+        std::fs::write(common.join("vessa"), "blocker").unwrap();
+        let values = vec![
+            (
+                "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            (
+                "claude s-2 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+        ];
+        let notes = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert_eq!(notes.len(), 2, "each failure is said: {notes:?}");
+        assert!(
+            notes.iter().all(|note| note.contains("no pointer written")),
+            "{notes:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }
