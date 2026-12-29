@@ -793,6 +793,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_head_lookup_is_an_error_not_an_absent_ref() {
+        // CL-02-V review round 2, blocking: a Git failure (here: the common
+        // folder is no repository at all, so rev-parse exits 128) must not
+        // read as "no head" — writing over an unreadable head would replace
+        // it without linking its history.
+        let root = std::env::temp_dir().join(format!(
+            "vessa-facts-nohead-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        // Not a git repository: the lookup fails, it does not come back absent.
+        assert!(
+            read_head_fact(&root, "claude", "s-1").is_err(),
+            "a failed lookup is an error, never an absent ref"
+        );
+        // A real repository without the ref IS authoritatively absent.
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let common = root.join(".git");
+        assert!(matches!(read_head_fact(&common, "claude", "s-1"), Ok(None)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn a_corrupt_fact_is_refused_on_read() {
         let root = std::env::temp_dir().join(format!(
             "vessa-facts-corrupt-{}-{}",

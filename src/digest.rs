@@ -517,16 +517,23 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         // The family's source hash: every member's transcript hash
         // combined, so the fact's source_sha256 substantiates all the
         // activity it records — subagents' included, since their activity
-        // and limitations ride in this row (CL-02-V review). Members read
-        // without a hash (a shared store) contribute nothing; a family with
-        // no hashed member has none.
+        // and limitations ride in this row (CL-02-V review). A single
+        // transcript's hash is used AS IS — it already is the hash of the
+        // source bytes the contract promises, never re-hashed as text;
+        // only a family of several hashed members is combined. Members read
+        // without a hash (a shared store) contribute nothing.
         let mut member_hashes: Vec<&str> = std::iter::once(family.main)
             .chain(family.subagents.iter().copied())
             .filter_map(|session| session.source_sha256.as_deref())
             .collect();
         member_hashes.sort_unstable();
-        let source_sha256 = (!member_hashes.is_empty())
-            .then(|| crate::envelope::content_digest(member_hashes.concat().as_bytes()));
+        let source_sha256 = match member_hashes.len() {
+            0 => None,
+            1 => Some(member_hashes[0].to_owned()),
+            _ => Some(crate::envelope::content_digest(
+                member_hashes.concat().as_bytes(),
+            )),
+        };
         sessions.push(SnapSession {
             agent: family.main.agent.clone(),
             id: family.main.id.clone(),
