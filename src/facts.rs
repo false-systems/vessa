@@ -115,7 +115,13 @@ pub struct FactInput<'a> {
 /// Whether `text` is an RFC 3339 UTC timestamp of the shape the envelopes
 /// carry (`2026-12-28T12:00:00Z`).
 fn is_rfc3339_utc(text: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(text).is_ok()
+    envelope::normalize_rfc3339(text).is_some()
+}
+
+/// The normalized shape of an RFC 3339 timestamp (one instant, one
+/// spelling), or an error naming the bad value.
+fn normalized(text: &str, field: &str) -> Result<String, String> {
+    envelope::normalize_rfc3339(text).ok_or_else(|| format!("{field} {text:?} is not RFC 3339"))
 }
 
 /// Build the session-fact envelope: the value with its `id` field, and the
@@ -145,9 +151,16 @@ pub fn fact_envelope(input: &FactInput) -> Result<(Value, Vec<u8>), String> {
             return Err(format!("activity time {at:?} is not RFC 3339"));
         }
     }
-    if !is_rfc3339_utc(input.observed_at) || !is_rfc3339_utc(input.recorded_at) {
-        return Err("observed_at/recorded_at is not RFC 3339".to_owned());
-    }
+    let observed_at = normalized(input.observed_at, "observed_at")?;
+    let recorded_at = normalized(input.recorded_at, "recorded_at")?;
+    let first_at = input
+        .first_at
+        .map(|at| normalized(at, "first_at"))
+        .transpose()?;
+    let last_at = input
+        .last_at
+        .map(|at| normalized(at, "last_at"))
+        .transpose()?;
     for id in &input.previous {
         if !envelope::valid_id(id) {
             return Err(format!("a previous entry {id:?} is not an envelope id"));
@@ -159,11 +172,11 @@ pub fn fact_envelope(input: &FactInput) -> Result<(Value, Vec<u8>), String> {
     subject.insert("id".to_owned(), Value::String(parsed.text.to_owned()));
     subject.insert("type".to_owned(), Value::String("session".to_owned()));
     let mut payload = Map::new();
-    if let Some(first_at) = input.first_at {
-        payload.insert("first_at".to_owned(), Value::String(first_at.to_owned()));
+    if let Some(first_at) = first_at {
+        payload.insert("first_at".to_owned(), Value::String(first_at));
     }
-    if let Some(last_at) = input.last_at {
-        payload.insert("last_at".to_owned(), Value::String(last_at.to_owned()));
+    if let Some(last_at) = last_at {
+        payload.insert("last_at".to_owned(), Value::String(last_at));
     }
     payload.insert(
         "placement_class".to_owned(),
@@ -188,10 +201,7 @@ pub fn fact_envelope(input: &FactInput) -> Result<(Value, Vec<u8>), String> {
     );
     let mut value = Map::new();
     value.insert("coverage".to_owned(), envelope::coverage(&input.gaps));
-    value.insert(
-        "observed_at".to_owned(),
-        Value::String(input.observed_at.to_owned()),
-    );
+    value.insert("observed_at".to_owned(), Value::String(observed_at));
     value.insert("payload".to_owned(), Value::Object(payload));
     if !input.previous.is_empty() {
         value.insert(
@@ -206,10 +216,7 @@ pub fn fact_envelope(input: &FactInput) -> Result<(Value, Vec<u8>), String> {
         );
     }
     value.insert("producer".to_owned(), Value::Object(producer));
-    value.insert(
-        "recorded_at".to_owned(),
-        Value::String(input.recorded_at.to_owned()),
-    );
+    value.insert("recorded_at".to_owned(), Value::String(recorded_at));
     value.insert("schema".to_owned(), Value::String(FACT_SCHEMA.to_owned()));
     value.insert("subject".to_owned(), Value::Object(subject));
     let mut value = Value::Object(value);
@@ -306,6 +313,72 @@ pub fn read_fact(common: &Path, id: &str) -> Result<Value, String> {
     let path = fact_path(common, id).ok_or_else(|| format!("not an envelope id: {id:?}"))?;
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     envelope::verify(&bytes, FACT_SCHEMA)
+}
+
+/// How long the git calls indexing a fact may take: the same bound every
+/// child vessa runs under (WP-03B).
+const GIT_WAITS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run one bounded git call in the clone's common folder, answering its
+/// stdout trimmed; a failure is said, never guessed.
+fn git_common(common: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+    use std::io::Write as _;
+    let mut command = std::process::Command::new("git");
+    command
+        .arg(format!("--git-dir={}", common.display()))
+        .args(args)
+        .env("LC_ALL", "C");
+    if stdin.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    }
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git cannot run: {error}"))?;
+    if let Some(bytes) = stdin {
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(bytes)
+            .map_err(|error| format!("git's stdin cannot be written: {error}"))?;
+    }
+    let output = crate::digest::wait_bounded(child, "git", GIT_WAITS, 1 << 20)?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} exited {}: {}",
+            args[0],
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Index a written fact under its session's ref (V-3): the canonical bytes
+/// become a Git blob in the clone's own object store — so the fact travels
+/// with the repository when team/leon fetch — and
+/// `refs/vessa/facts/<agent>/<id>` is pointed at that blob. The ref is an
+/// index, never the record: the content-addressed file is the fact, and a
+/// ref update that fails is said by the caller, never allowed to fail the
+/// collect or the hook (V-9). Returns the blob's id.
+pub fn index_fact(
+    common: &Path,
+    agent: &str,
+    session_id: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let reference = fact_ref(agent, session_id)
+        .ok_or_else(|| "the session id is outside the grammar".to_owned())?;
+    let blob = git_common(common, &["hash-object", "-w", "--stdin"], Some(bytes))?;
+    if (blob.len() != 40 && blob.len() != 64) || !blob.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "git hash-object printed {blob:?}, not an object id"
+        ));
+    }
+    git_common(common, &["update-ref", &reference, &blob], None)?;
+    Ok(blob)
 }
 
 #[cfg(test)]
@@ -436,6 +509,29 @@ mod tests {
     }
 
     #[test]
+    fn one_instant_has_one_spelling() {
+        // The same instant written two ways is one identity: the builder
+        // normalizes every timestamp to the `Z` shape inside the hashed
+        // bytes.
+        let mut given = input();
+        given.last_at = Some("2026-12-28T12:00:00+00:00");
+        let (value, _) = fact_envelope(&given).unwrap();
+        assert_eq!(
+            value["payload"]["last_at"],
+            Value::String("2026-12-28T12:00:00Z".to_owned())
+        );
+        let mut other = input();
+        other.last_at = Some("2026-12-28T13:00:00+01:00");
+        let (other, _) = fact_envelope(&other).unwrap();
+        assert_eq!(
+            other["payload"]["last_at"],
+            Value::String("2026-12-28T12:00:00Z".to_owned()),
+            "the same instant in another offset normalizes the same"
+        );
+        assert!(envelope::normalize_rfc3339("yesterday-ish").is_none());
+    }
+
+    #[test]
     fn previous_sits_inside_the_hashed_bytes() {
         let (first, _) = fact_envelope(&input()).unwrap();
         let first_id = first["id"].as_str().unwrap().to_owned();
@@ -535,15 +631,18 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "-q", "."]);
+        // The clone's common git folder, as `git rev-parse --git-common-dir`
+        // names it: the facts live under it (V-3).
+        let common = root.join(".git");
         let (value, bytes) = fact_envelope(&input()).unwrap();
         let id = value["id"].as_str().unwrap().to_owned();
         // The fact file is written content-addressed and reads back verified.
-        write_fact(&root, &id, &bytes).unwrap();
-        assert_eq!(read_fact(&root, &id).unwrap(), value);
+        write_fact(&common, &id, &bytes).unwrap();
+        assert_eq!(read_fact(&common, &id).unwrap(), value);
         // Writing the same fact again is the same fact, not an error.
-        write_fact(&root, &id, &bytes).unwrap();
-        // The index refs: a blob of the canonical bytes each, parent and
-        // child side by side.
+        write_fact(&common, &id, &bytes).unwrap();
+        // The index refs: the canonical bytes as a blob each, parent and
+        // child side by side, indexed by the real index_fact.
         let mut child = input();
         child.session_id = "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e/9f86d081884c7d659a2feaa0c55ad015";
         let (_, child_bytes) = fact_envelope(&child).unwrap();
@@ -559,27 +658,7 @@ mod tests {
                 child_bytes.as_slice(),
             ),
         ] {
-            let reference = fact_ref(agent, session_id).unwrap();
-            let blob = {
-                use std::io::Write as _;
-                let mut child_process = std::process::Command::new("git")
-                    .args(["hash-object", "-w", "--stdin"])
-                    .current_dir(&root)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                child_process
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(bytes)
-                    .unwrap();
-                let out = child_process.wait_with_output().unwrap();
-                assert!(out.status.success());
-                String::from_utf8(out.stdout).unwrap().trim().to_owned()
-            };
-            git(&["update-ref", &reference, &blob]);
+            index_fact(&common, agent, session_id, bytes).unwrap();
         }
         let parent_ref = fact_ref("claude", "b2c3d4e5-6f7a-8b9c-0d1e-2f3a4b5c6d7e").unwrap();
         let child_ref = fact_ref(

@@ -51,6 +51,13 @@ use crate::scrub::for_terminal as clean;
 /// sessions age dropped: a v3 snapshot is read as legacy, with that said.
 const COLLECTED_SCHEMA: &str = "vessa-collected.v4";
 const LEGACY_COLLECTED_SCHEMA: &str = "vessa-collected.v3";
+/// v5 (CL-02-V V-6, ratified 2026-12-28): each session also carries its
+/// session-fact envelope id and its structured coverage. Written only under
+/// the default-off shadow gate (`VESSA_ENVELOPES=1`, X-2); without the gate
+/// a collect writes v4 byte-identically and a v5 snapshot is an unknown
+/// schema, failed closed. Under the gate a v4 snapshot reads as legacy,
+/// said (V-6).
+const COLLECTED_V5_SCHEMA: &str = "vessa-collected.v5";
 /// v2 since the cursor became a frontier: the identities already shown and
 /// the snapshot time they were proven against, not a wall-clock guess. A
 /// v1 cursor imports as legacy, with its limitation said (WP-10, CUR-001..
@@ -85,6 +92,19 @@ pub(crate) struct SnapSession {
     pub subagents: usize,
     pub cwd: String,
     pub limitations: usize,
+    /// The session-fact envelope id (CL-02-V V-6), written under the shadow
+    /// gate; absent in a v4 snapshot and when no fact was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact_id: Option<String>,
+    /// The structured coverage of the session's read (V-6/V-7): the
+    /// `envelope::coverage` value — `state` and `vessa-gap.v1` gaps, never
+    /// free text. Absent in a v4 snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<serde_json::Value>,
+    /// The source transcript's path, read only to hash the fact's
+    /// `source_sha256` under the gate; never serialized (V-2, X-6).
+    #[serde(skip)]
+    pub source: String,
 }
 
 impl SnapSession {
@@ -413,6 +433,9 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
                     .map(|session| session.limitations.len())
                     .sum(),
             ),
+            fact_id: None,
+            coverage: None,
+            source: family.main.source.clone(),
         });
     }
     if families_withheld > 0 {
@@ -430,6 +453,11 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
     // still names its repository.
     let mut clones: Vec<WorkClone> = Vec::new();
     let mut unread_folders: Vec<String> = Vec::new();
+    // Under the shadow gate, each folder's clone is remembered so the
+    // session that ran in it can have its fact written into that clone's
+    // own common folder (V-3): the worktrees of one clone are one
+    // repository.
+    let mut folder_clones: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for cwd in &folders {
         // A folder that is gone or in no repository names none. git that
         // fails otherwise, or does not answer, leaves that folder's
@@ -455,6 +483,7 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
             Ok(Some(said)) => match said.lines().collect::<Vec<_>>()[..] {
                 [root, common] if !root.is_empty() && !common.is_empty() => {
                     let (root, common) = (PathBuf::from(root), PathBuf::from(common));
+                    folder_clones.push((cwd.clone(), root.clone(), common.clone()));
                     match clones.iter_mut().find(|clone| clone.common == common) {
                         Some(clone) if !clone.worktrees.contains(&root) => {
                             clone.worktrees.push(root)
@@ -556,8 +585,23 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         Err(why) => (0, vec![why]),
     };
     let waiting_unread = (!unread.is_empty()).then(|| unread.join("; "));
+    // CL-02-V (X-2, stage A shadow): under the default-off gate, each kept
+    // session's fact envelope is written beside the snapshot, into the
+    // common folder of the clone the session ran in (V-3), and the snapshot
+    // is written as v5 with each session's fact id and structured coverage
+    // (V-6). A fact that cannot be written is said and never fails the
+    // collect (V-9); without the gate nothing here runs and the snapshot is
+    // v4, byte-identical.
+    let envelopes = crate::envelope::shadow_gate();
+    if envelopes {
+        emit_facts(&mut sessions, &folder_clones, &mut warnings, &now);
+    }
     let collected = Collected {
-        schema: COLLECTED_SCHEMA.to_owned(),
+        schema: if envelopes {
+            COLLECTED_V5_SCHEMA.to_owned()
+        } else {
+            COLLECTED_SCHEMA.to_owned()
+        },
         at: now.to_rfc3339(),
         sessions,
         unplaced,
@@ -614,6 +658,104 @@ pub fn collect(paths: &[PathBuf], warnings: &[String], background: bool) -> Resu
         eprintln!("vessa: not all read: {}", clean(&gaps));
     }
     Ok(if gaps.is_empty() { 0 } else { 4 })
+}
+
+/// CL-02-V stage-A shadow emission (X-2): under the gate, write each kept
+/// session's `vessa-session-fact.v1` envelope into the common folder of the
+/// clone the session ran in (V-3), and record the fact id and the
+/// structured coverage on the snapshot's session (V-6). A fact that cannot
+/// be written is said and never fails the collect (V-9); the existing
+/// artifacts are untouched. Facts link no `previous` yet — the DAG
+/// projector is a following commit — and a session placed in no repository
+/// gets no fact, said.
+fn emit_facts(
+    sessions: &mut [SnapSession],
+    folder_clones: &[(PathBuf, PathBuf, PathBuf)],
+    warnings: &mut Vec<String>,
+    now: &chrono::DateTime<chrono::Utc>,
+) {
+    let at = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let mut no_repository = 0usize;
+    for session in sessions.iter_mut() {
+        let clone = folder_clones
+            .iter()
+            .find(|(cwd, _, _)| cwd.as_path() == Path::new(&session.cwd));
+        let Some((root, common)) = clone.map(|(_, root, common)| (root, common)) else {
+            no_repository += 1;
+            continue;
+        };
+        // The session's read coverage, structured (V-7): a session read
+        // only in part is partial, said with the ratified token, never
+        // silently complete.
+        let gaps: Vec<crate::envelope::Gap> = if session.limitations > 0 {
+            crate::envelope::Gap::new(
+                crate::envelope::gap_code::UNREADABLE_SOURCE,
+                "session",
+                Some(&session.key),
+            )
+            .into_iter()
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let written = (|| -> Result<String, String> {
+            let source = std::fs::read(&session.source)
+                .map_err(|error| format!("the source transcript cannot be read: {error}"))?;
+            let source_sha256 = crate::envelope::content_digest(&source);
+            // The repository identity hash (V-2): the clone's origin URL
+            // when git reads one — the identity two clones of one
+            // repository share — else the common folder's own path; only
+            // the hash ever leaves this machine.
+            let identity = match origin_url(root) {
+                Ok(Some(url)) => url,
+                _ => common.display().to_string(),
+            };
+            let repo_sha256 = crate::envelope::content_digest(identity.as_bytes());
+            let input = crate::facts::FactInput {
+                agent: &session.agent,
+                session_id: &session.id,
+                source_sha256: &source_sha256,
+                first_at: session.started_at.as_deref(),
+                last_at: session.last_at.as_deref(),
+                placement_class: crate::facts::PlacementClass::Folder,
+                repo_sha256: &repo_sha256,
+                gaps: gaps.clone(),
+                previous: Vec::new(),
+                observed_at: &at,
+                recorded_at: &at,
+            };
+            let (value, bytes) = crate::facts::fact_envelope(&input)?;
+            let id = value["id"]
+                .as_str()
+                .ok_or_else(|| "the fact carries no id".to_owned())?
+                .to_owned();
+            crate::facts::write_fact(common, &id, &bytes)?;
+            crate::facts::index_fact(common, &session.agent, &session.id, &bytes)?;
+            Ok(id)
+        })();
+        match written {
+            Ok(id) => {
+                session.coverage = Some(crate::envelope::coverage(&gaps));
+                session.fact_id = Some(id);
+            }
+            Err(why) => {
+                // Said, never silent, never fatal to the collect (V-9): the
+                // session keeps its place in the snapshot without a fact id.
+                warnings.push(format!(
+                    "no session fact written for {}: {}",
+                    session.key,
+                    clean(&why)
+                ));
+            }
+        }
+    }
+    if no_repository > 0 {
+        warnings.push(format!(
+            "{} placed in no repository; no session fact was written for {} (V-3)",
+            crate::render::many(no_repository, "session"),
+            if no_repository == 1 { "it" } else { "them" },
+        ));
+    }
 }
 
 /// What a snapshot could not read, said as one phrase, empty when it read
@@ -703,6 +845,7 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
         json,
         tty,
         watching,
+        crate::envelope::shadow_gate(),
         line::now(),
         &mut out,
     )
@@ -710,9 +853,10 @@ pub fn digest(paths: &[PathBuf], since: Option<&str>, no_collect: bool, json: bo
 
 /// The digest, with its environment probed by the caller: `tty` and
 /// `watching` decide whether the frontier may advance, `now` is the one
-/// clock reading the whole run reasons from (CUR-003), and `out` is what
-/// the render writes to — a render that fails leaves the cursor where it
-/// was (CUR-004).
+/// clock reading the whole run reasons from (CUR-003), `envelopes` is the
+/// shadow gate (X-2) the snapshot's version negotiation follows, and `out`
+/// is what the render writes to — a render that fails leaves the cursor
+/// where it was (CUR-004).
 #[allow(clippy::too_many_arguments)]
 fn digest_inner(
     dir: &Path,
@@ -722,6 +866,7 @@ fn digest_inner(
     json: bool,
     tty: bool,
     watching: bool,
+    envelopes: bool,
     now: Option<chrono::DateTime<chrono::Utc>>,
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
@@ -796,7 +941,7 @@ fn digest_inner(
     // What became of a collect this digest started, when its snapshot did
     // not come: none when it came or none was started.
     let mut unfinished: Option<Unfinished> = None;
-    let mut collected = read(dir);
+    let mut collected = read_with_gate(dir, envelopes);
     // An unreadable snapshot is never overwritten by an automatic collect:
     // that would silently heal over evidence the digest promised to report
     // (CUR-006). It is said below; a person runs `vessa collect` or removes
@@ -812,7 +957,7 @@ fn digest_inner(
         let mut started = start_collect(paths);
         let deadline = std::time::Instant::now() + WAITS;
         loop {
-            collected = read(dir);
+            collected = read_with_gate(dir, envelopes);
             if collected.at().map(str::to_owned) != before {
                 break;
             }
@@ -826,7 +971,7 @@ fn digest_inner(
             // It ended: a snapshot it wrote just before is read once more;
             // else it ended without one.
             if ended {
-                collected = read(dir);
+                collected = read_with_gate(dir, envelopes);
                 if collected.at().map(str::to_owned) == before {
                     unfinished = Some(Unfinished::Ended);
                 }
@@ -1106,12 +1251,10 @@ fn digest_inner(
             "\ncursor imported from {LEGACY_CURSOR_SCHEMA}: sessions before {imported} are not replayed, and sessions no record places in time are never covered\n"
         ));
     }
-    if legacy_snapshot {
+    if let Some(schema) = legacy_snapshot {
         // Text mode shows the count of source warnings, not their text, so
         // the legacy snapshot's limitation is said as its own line.
-        text.push_str(&format!(
-            "\nthe snapshot is legacy {LEGACY_COLLECTED_SCHEMA}: the sessions age dropped are not counted; run vessa collect to refresh it\n"
-        ));
+        text.push_str(&format!("\n{}\n", legacy_snapshot_note(schema)));
     }
     if earlier_unshown > 0 {
         text.push_str(&format!(
@@ -2538,10 +2681,12 @@ fn quarantine_snapshot(collected: &mut Collected) {
 /// silently shrink its window.
 enum SnapshotState {
     Absent,
-    /// A snapshot read whole; the flag says whether it is a legacy v3 one,
+    /// A snapshot read whole; the second field names the legacy schema it
+    /// was read as (`None` when it is the current one): a legacy v3 one,
     /// whose missing identities were derived and whose uncounted age-drops
-    /// are said.
-    Current(Box<Collected>, bool),
+    /// are said, or — under the shadow gate — a v4 one, whose sessions
+    /// carry no fact ids or structured coverage (V-6).
+    Current(Box<Collected>, Option<&'static str>),
     Unreadable(String),
 }
 
@@ -2557,6 +2702,12 @@ impl SnapshotState {
 }
 
 fn read(dir: &Path) -> SnapshotState {
+    // The gate is a probe a test cannot fake, so it is passed in (as
+    // digest_inner's tty/watching/now are); production reads it here.
+    read_with_gate(dir, crate::envelope::shadow_gate())
+}
+
+fn read_with_gate(dir: &Path, gate: bool) -> SnapshotState {
     let path = dir.join("collected.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -2571,9 +2722,14 @@ fn read(dir: &Path) -> SnapshotState {
             return SnapshotState::Unreadable(format!("{}: {error}", path.display()));
         }
     };
-    let legacy = match collected.schema.as_str() {
-        COLLECTED_SCHEMA => false,
-        LEGACY_COLLECTED_SCHEMA => true,
+    // CL-02-V V-6/X-2: the version negotiation follows the shadow gate.
+    // Without it, v4 is current and a v5 snapshot is an unknown schema,
+    // failed closed exactly like any other unknown (X-5). Under the gate,
+    // v5 is current and a v4 snapshot reads as legacy, said.
+    let legacy_schema: Option<&'static str> = match collected.schema.as_str() {
+        COLLECTED_SCHEMA => gate.then_some(COLLECTED_SCHEMA),
+        COLLECTED_V5_SCHEMA if gate => None,
+        LEGACY_COLLECTED_SCHEMA => Some(LEGACY_COLLECTED_SCHEMA),
         other => {
             return SnapshotState::Unreadable(format!(
                 "{}: unknown schema {other:?}",
@@ -2581,6 +2737,29 @@ fn read(dir: &Path) -> SnapshotState {
             ));
         }
     };
+    // A v5 snapshot's new fields are validated fail-closed: an unreadable
+    // fact id or coverage is an unreadable snapshot, never a silently
+    // dropped field (X-5).
+    if collected.schema == COLLECTED_V5_SCHEMA {
+        for session in &collected.sessions {
+            if let Some(id) = &session.fact_id {
+                if !crate::envelope::valid_id(id) {
+                    return SnapshotState::Unreadable(format!(
+                        "{}: a session carries an unreadable fact id",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(coverage) = &session.coverage {
+                if let Err(why) = valid_coverage(coverage) {
+                    return SnapshotState::Unreadable(format!(
+                        "{}: a session's coverage is unreadable: {why}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
     // A session whose identity the snapshot did not carry — a legacy v3
     // one, or a hand-written one — has it derived, so an old snapshot and
     // a new one agree on what a session is.
@@ -2589,14 +2768,41 @@ fn read(dir: &Path) -> SnapshotState {
             session.key = format!("{}/{}", session.agent, session.id);
         }
     }
-    if legacy {
-        // Say what a v3 snapshot did not count.
-        collected.warnings.push(format!(
-            "the snapshot is legacy {LEGACY_COLLECTED_SCHEMA}: the sessions age dropped are not counted; run vessa collect to refresh it"
-        ));
+    if let Some(schema) = legacy_schema {
+        // Say what the legacy snapshot did not carry.
+        collected.warnings.push(legacy_snapshot_note(schema));
     }
     quarantine_snapshot(&mut collected);
-    SnapshotState::Current(Box::new(collected), legacy)
+    SnapshotState::Current(Box::new(collected), legacy_schema)
+}
+
+/// The said limitation of a legacy snapshot, one sentence, used by the
+/// reader's warning and the digest's text line alike.
+fn legacy_snapshot_note(schema: &str) -> String {
+    let limitation = match schema {
+        LEGACY_COLLECTED_SCHEMA => "the sessions age dropped are not counted",
+        COLLECTED_SCHEMA => "its sessions carry no fact ids or structured coverage (V-6)",
+        _ => "it predates the current schema",
+    };
+    format!("the snapshot is legacy {schema}: {limitation}; run vessa collect to refresh it")
+}
+
+/// Whether a v5 session's structured coverage is readable: a ratified
+/// state token and gaps that all parse as `vessa-gap.v1` (X-5, V-7).
+fn valid_coverage(value: &serde_json::Value) -> Result<(), String> {
+    let state = value
+        .get("state")
+        .and_then(|state| state.as_str())
+        .ok_or_else(|| "coverage names no state".to_owned())?;
+    if !matches!(state, "complete" | "partial") {
+        return Err(format!("unrecognized coverage state {state:?}"));
+    }
+    if let Some(gaps) = value.get("gaps").and_then(|gaps| gaps.as_array()) {
+        for gap in gaps {
+            crate::envelope::Gap::from_value(gap)?;
+        }
+    }
+    Ok(())
 }
 
 /// `path` holds `bytes` in place of what it held, or, should anything fail,
@@ -3817,8 +4023,19 @@ mod cursor_tests {
     /// A catch-up digest at a terminal, with a person watching.
     fn run(dir: &Path, now: chrono::DateTime<chrono::Utc>, tty: bool) -> (i32, String) {
         let mut out = Vec::new();
-        let code = digest_inner(dir, &[], None, true, false, tty, true, Some(now), &mut out)
-            .expect("the digest runs");
+        let code = digest_inner(
+            dir,
+            &[],
+            None,
+            true,
+            false,
+            tty,
+            true,
+            false,
+            Some(now),
+            &mut out,
+        )
+        .expect("the digest runs");
         (code, String::from_utf8(out).unwrap())
     }
 
@@ -3945,6 +4162,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         );
@@ -4069,6 +4287,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4127,8 +4346,19 @@ mod cursor_tests {
         let dir = temp("cur008");
         snapshot(&dir, at(0), &[("claude", "a", at(-60), "/work/alpha")], 0);
         let mut out = Vec::new();
-        let code = digest_inner(&dir, &[], None, true, false, true, true, None, &mut out)
-            .expect("no panic");
+        let code = digest_inner(
+            &dir,
+            &[],
+            None,
+            true,
+            false,
+            true,
+            true,
+            false,
+            None,
+            &mut out,
+        )
+        .expect("no panic");
         assert_eq!(code, 4);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("clock is unavailable"), "{text}");
@@ -4185,6 +4415,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(30)),
             &mut out,
         )
@@ -4343,6 +4574,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4388,6 +4620,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4413,6 +4646,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4469,6 +4703,7 @@ mod cursor_tests {
             false,
             true,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4580,6 +4815,7 @@ mod cursor_tests {
             true,
             false,
             true,
+            false,
             Some(at(5)),
             &mut out,
         )
@@ -4593,5 +4829,278 @@ mod cursor_tests {
             "the record says why it is partial: {record}"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cl02v_tests {
+    //! CL-02-V (vessa#86): the shadow gate's version negotiation (X-2,
+    //! X-5), the v5 snapshot's new fields (V-6) and the stage-A fact
+    //! emission (V-1..V-3). The gate is passed in as a probe, never read
+    //! from the environment here, so these tests cannot race.
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vessa-cl02v-{name}-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A v4 snapshot's exact bytes, as today's collect writes them: the new
+    /// fields are absent, so the shape is byte-identical (X-2).
+    fn v4_snapshot() -> serde_json::Value {
+        serde_json::json!({
+            "schema": "vessa-collected.v4", "at": "2026-12-28T12:00:00+00:00",
+            "sessions": [{
+                "agent": "claude", "id": "s-1", "key": "claude/s-1",
+                "started_at": null, "last_at": "2026-12-28T11:00:00+00:00",
+                "subagents": 0, "cwd": "/tmp/work", "limitations": 0,
+            }],
+            "unplaced": 0, "dropped_older": 0, "warnings": [], "waiting": 0,
+            "repos": [], "work_unread": null, "waiting_unread": null,
+            "now": {"owners": [], "pull_requests": [], "more": false,
+                    "total": null, "warning": null},
+        })
+    }
+
+    fn write_snapshot(dir: &Path, value: &serde_json::Value) {
+        std::fs::write(
+            dir.join("collected.json"),
+            serde_json::to_string(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_v4_snapshot_writes_byte_identically_without_the_gate() {
+        // X-2: the compatibility projector emits today's artifact
+        // byte-identically. A Collected whose new fields are None
+        // serializes to exactly the v4 shape.
+        let dir = temp("v4-bytes");
+        write_snapshot(&dir, &v4_snapshot());
+        let before = std::fs::read(dir.join("collected.json")).unwrap();
+        let SnapshotState::Current(collected, legacy) = read_with_gate(&dir, false) else {
+            panic!("a v4 snapshot reads current without the gate");
+        };
+        assert_eq!(legacy, None, "v4 is current without the gate");
+        let after = serde_json::to_vec(&*collected).unwrap();
+        let before: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(after, before, "the v4 shape is unchanged");
+        assert!(after["sessions"][0].get("fact_id").is_none());
+        assert!(after["sessions"][0].get("coverage").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v5_snapshot_is_unknown_without_the_gate() {
+        // X-5: fail-closed. Without the gate a v5 snapshot is an unknown
+        // schema — unreadable, never silently read or silently absent.
+        let dir = temp("v5-locked");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        write_snapshot(&dir, &v5);
+        assert!(
+            matches!(read_with_gate(&dir, false), SnapshotState::Unreadable(_)),
+            "a v5 snapshot without the gate is unreadable, never absent"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v5_snapshot_is_current_under_the_gate() {
+        let dir = temp("v5-current");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        v5["sessions"][0]["fact_id"] = serde_json::Value::String(
+            "sha256:bf69914b999ddc8bc8129e7f0d19b364351c368f47b35a99b7638b68600620eb".to_owned(),
+        );
+        v5["sessions"][0]["coverage"] = serde_json::json!({
+            "state": "complete", "gaps": [],
+        });
+        write_snapshot(&dir, &v5);
+        let SnapshotState::Current(collected, legacy) = read_with_gate(&dir, true) else {
+            panic!("a v5 snapshot reads current under the gate");
+        };
+        assert_eq!(legacy, None);
+        assert_eq!(
+            collected.sessions[0].fact_id.as_deref(),
+            Some("sha256:bf69914b999ddc8bc8129e7f0d19b364351c368f47b35a99b7638b68600620eb")
+        );
+        assert_eq!(
+            collected.sessions[0].coverage.as_ref().unwrap()["state"],
+            serde_json::Value::String("complete".to_owned())
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v4_snapshot_reads_as_legacy_under_the_gate() {
+        // V-6: under the gate a v4 snapshot reads as legacy, said.
+        let dir = temp("v4-legacy");
+        write_snapshot(&dir, &v4_snapshot());
+        let SnapshotState::Current(collected, legacy) = read_with_gate(&dir, true) else {
+            panic!("a v4 snapshot still reads under the gate");
+        };
+        assert_eq!(legacy, Some(COLLECTED_SCHEMA));
+        assert!(
+            collected
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("legacy vessa-collected.v4")),
+            "the legacy reading is said: {:?}",
+            collected.warnings
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v5_snapshot_with_unreadable_new_fields_is_unreadable() {
+        // X-5: the new fields are validated fail-closed, never silently
+        // dropped.
+        let dir = temp("v5-bad-fact");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        v5["sessions"][0]["fact_id"] = serde_json::Value::String("not-a-digest".to_owned());
+        write_snapshot(&dir, &v5);
+        assert!(matches!(
+            read_with_gate(&dir, true),
+            SnapshotState::Unreadable(_)
+        ));
+        let dir = temp("v5-bad-coverage");
+        let mut v5 = v4_snapshot();
+        v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
+        v5["sessions"][0]["coverage"] = serde_json::json!({
+            "state": "complete", "gaps": [{"schema": "vessa-gap.v1", "code": "invented",
+                                           "kind": "unreadable", "scope": "session"}],
+        });
+        write_snapshot(&dir, &v5);
+        assert!(matches!(
+            read_with_gate(&dir, true),
+            SnapshotState::Unreadable(_)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn coverage_validation_is_fail_closed() {
+        assert!(valid_coverage(&serde_json::json!({"state": "complete", "gaps": []})).is_ok());
+        assert!(valid_coverage(&serde_json::json!({
+            "state": "partial",
+            "gaps": [{"schema": "vessa-gap.v1", "code": "unplaced_session",
+                      "kind": "incomplete", "scope": "session"}],
+        }))
+        .is_ok());
+        assert!(valid_coverage(&serde_json::json!({"state": "unknown", "gaps": []})).is_err());
+        assert!(valid_coverage(&serde_json::json!({"gaps": []})).is_err());
+        assert!(
+            valid_coverage(&serde_json::json!({
+                "state": "complete",
+                "gaps": [{"schema": "vessa-gap.v1", "code": "unplaced_session",
+                          "kind": "unreadable", "scope": "session"}],
+            }))
+            .is_err(),
+            "a gap whose kind contradicts its code is refused"
+        );
+    }
+
+    #[test]
+    fn emit_facts_writes_facts_into_the_clone_and_says_failures() {
+        // V-1..V-3 stage A: a kept session's fact lands in its clone's
+        // common folder, content-addressed and indexed; a session in no
+        // repository and a source that cannot be read are said, never
+        // fatal.
+        let root = temp("emit");
+        let git = |args: &[&str], dir: &Path| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "."], &root);
+        let common = root.join(".git");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let source = root.join("transcript.jsonl");
+        std::fs::write(&source, b"{\"type\":\"summary\"}\n").unwrap();
+        let now = parse("2026-12-28T12:00:00+00:00").unwrap();
+        let session = |id: &str, cwd: &Path, source: &Path, limitations: usize| SnapSession {
+            agent: "claude".to_owned(),
+            id: id.to_owned(),
+            key: format!("claude/{id}"),
+            started_at: Some("2026-12-28T09:00:00+00:00".to_owned()),
+            last_at: Some("2026-12-28T11:00:00+00:00".to_owned()),
+            subagents: 0,
+            cwd: cwd.display().to_string(),
+            limitations,
+            fact_id: None,
+            coverage: None,
+            source: source.display().to_string(),
+        };
+        let mut sessions = vec![
+            session("s-1", &work, &source, 0),
+            session("s-2", &work, &root.join("missing.jsonl"), 0),
+            session("s-3", &root.join("elsewhere"), &source, 2),
+        ];
+        let folder_clones = vec![(work.clone(), root.clone(), common.clone())];
+        let mut warnings = Vec::new();
+        emit_facts(&mut sessions, &folder_clones, &mut warnings, &now);
+        // The placed session with a readable source got its fact.
+        let fact_id = sessions[0]
+            .fact_id
+            .as_ref()
+            .expect("a fact id was recorded");
+        assert!(crate::envelope::valid_id(fact_id));
+        let fact = crate::facts::read_fact(&common, fact_id).expect("the fact verifies");
+        assert_eq!(
+            fact["schema"],
+            serde_json::Value::String("vessa-session-fact.v1".to_owned())
+        );
+        assert_eq!(
+            fact["subject"]["id"],
+            serde_json::Value::String("s-1".to_owned())
+        );
+        assert_eq!(
+            fact["payload"]["placement_class"],
+            serde_json::Value::String("folder".to_owned())
+        );
+        assert_eq!(
+            sessions[0].coverage.as_ref().unwrap()["state"],
+            serde_json::Value::String("complete".to_owned())
+        );
+        // The index ref points at the fact's blob.
+        let reference = crate::facts::fact_ref("claude", "s-1").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &reference])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "the index ref exists");
+        // The unreadable source is said, not fatal, and carries no fact id.
+        assert!(sessions[1].fact_id.is_none());
+        assert!(warnings.iter().any(|w| w.contains("s-2")), "{warnings:?}");
+        // The session in no repository is said once, with its limitations
+        // kept on the snapshot row.
+        assert!(sessions[2].fact_id.is_none());
+        assert_eq!(sessions[2].limitations, 2);
+        assert!(
+            warnings.iter().any(|w| w.contains("no repository")),
+            "{warnings:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

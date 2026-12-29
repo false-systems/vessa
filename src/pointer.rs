@@ -141,11 +141,10 @@ pub fn pointer_envelope(input: &PointerInput) -> Result<(Value, Vec<u8>), String
             }
         }
     }
-    if !chrono::DateTime::parse_from_rfc3339(input.observed_at).is_ok()
-        || !chrono::DateTime::parse_from_rfc3339(input.recorded_at).is_ok()
-    {
-        return Err("observed_at/recorded_at is not RFC 3339".to_owned());
-    }
+    let observed_at = envelope::normalize_rfc3339(input.observed_at)
+        .ok_or_else(|| "observed_at is not RFC 3339".to_owned())?;
+    let recorded_at = envelope::normalize_rfc3339(input.recorded_at)
+        .ok_or_else(|| "recorded_at is not RFC 3339".to_owned())?;
     let mut subject = Map::new();
     subject.insert("id".to_owned(), Value::String(input.commit.to_owned()));
     subject.insert("type".to_owned(), Value::String("commit".to_owned()));
@@ -177,16 +176,10 @@ pub fn pointer_envelope(input: &PointerInput) -> Result<(Value, Vec<u8>), String
     );
     let mut value = Map::new();
     value.insert("coverage".to_owned(), envelope::coverage(&input.gaps));
-    value.insert(
-        "observed_at".to_owned(),
-        Value::String(input.observed_at.to_owned()),
-    );
+    value.insert("observed_at".to_owned(), Value::String(observed_at));
     value.insert("payload".to_owned(), Value::Object(payload));
     value.insert("producer".to_owned(), Value::Object(producer));
-    value.insert(
-        "recorded_at".to_owned(),
-        Value::String(input.recorded_at.to_owned()),
-    );
+    value.insert("recorded_at".to_owned(), Value::String(recorded_at));
     value.insert(
         "schema".to_owned(),
         Value::String(POINTER_SCHEMA.to_owned()),

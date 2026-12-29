@@ -42,6 +42,18 @@ fn err(e: impl fmt::Display) -> String {
     e.to_string()
 }
 
+/// The default-off shadow gate (X-2, ratified 2026-12-28): while
+/// `VESSA_ENVELOPES` is not `1`, every producer emits today's artifacts
+/// byte-identically and writes no envelope, and the new readers keep
+/// today's version negotiations exactly (a v5 snapshot or v3 cursor is an
+/// unknown schema, failed closed). With it set, the new envelopes are
+/// emitted beside the existing artifacts and the previous versions read as
+/// legacy, said. The default producer switch stays a separate explicit
+/// decision (X-2).
+pub fn shadow_gate() -> bool {
+    std::env::var_os("VESSA_ENVELOPES").is_some_and(|value| value == "1")
+}
+
 // ---- SHA-256 (FIPS 180-4) ------------------------------------------------
 
 /// The FIPS 180-4 round constants: the first 32 bits of the fractional parts
@@ -279,6 +291,18 @@ pub fn verify(bytes: &[u8], schema: &str) -> Result<Value, String> {
         return Err(format!("id {id:?} does not match the envelope's contents"));
     }
     Ok(value)
+}
+
+/// Whether `text` is an RFC 3339 timestamp, and its normalized form: the
+/// same instant written with a `Z` offset, so one instant always has one
+/// shape inside an envelope's hashed bytes (two spellings of one instant
+/// would be two identities). `None` when the text is not RFC 3339.
+pub fn normalize_rfc3339(text: &str) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(
+        at.with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+    )
 }
 
 /// Now as an RFC 3339 UTC timestamp with second precision, the shape the
