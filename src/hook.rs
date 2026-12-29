@@ -2328,6 +2328,16 @@ mod tests {
         let refs_vessa = common.join("refs/vessa");
         std::fs::create_dir_all(&refs_vessa).unwrap();
         std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // If the platform ignores the permission bits (a privileged
+        // container), the precondition does not hold; say so and skip
+        // (review round 5, vessa#88).
+        if std::fs::write(refs_vessa.join("probe"), b"x").is_ok() {
+            let _ = std::fs::remove_file(refs_vessa.join("probe"));
+            std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("an_index_failure_says_the_pointer_is_written_but_unindexed: skipping — the platform ignores permission bits (privileged user)");
+            std::fs::remove_dir_all(&root).ok();
+            return;
+        }
         let values = vec![(
             "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
             true,

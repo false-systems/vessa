@@ -1047,6 +1047,77 @@ fn post_commit_stops_waiting_for_a_stalled_git() {
     assert!(!widget.join(".git/false/occurrences").exists());
 }
 
+/// Review round 5 (vessa#88), look: with the emission's commit-time read
+/// stalled, the timeout must still know the trailer count — Started goes
+/// out before the slow read, not after it. A git stub that sleeps only on
+/// the commit-time call (%ct) isolates that read from the occurrence pass,
+/// which delegates to the real git.
+#[cfg(unix)]
+#[test]
+fn post_commit_timeout_knows_the_trailer_count_while_the_read_stalls() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("pointer-timeout");
+    let widget = world.clone("widget");
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Trace",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let real_git = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("git"))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect("git on PATH");
+    let stub = world.root.join("git");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *%ct*) exec /bin/sleep 6 ;;\n  *) exec {} \"$@\" ;;\nesac\n",
+            text(&real_git)
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        text(&world.root),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let started = std::time::Instant::now();
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("PATH", &path)
+        .env("VESSA_ENVELOPES", "1")
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "V-9: {}", stderr(&out));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "the hook does not wait out the stalled read"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("post-commit timed out; 0 of 1 trailers answered"),
+        "the timeout knows the trailer count — Started preceded the stalled read: {err}"
+    );
+    // The existing artifact is unaffected by the stalled emission.
+    assert!(widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-native-{head}.json"))
+        .is_file());
+}
+
 #[test]
 fn prepare_commit_msg_emits_nothing_so_a_rejected_commit_leaves_no_trace() {
     let world = World::new("prepare-no-emit");
