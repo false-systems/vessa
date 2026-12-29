@@ -309,7 +309,6 @@ pub fn normalize_rfc3339(text: &str) -> Option<String> {
 /// contract's golden envelopes carry (`2026-12-28T12:00:00Z`). `None` when
 /// the clock is unavailable: a said gap, never a panic (CUR-008), as
 /// `line::now` reads it.
-#[allow(dead_code)] // consumed by the gated collect/hook wiring (X-2)
 pub fn now_rfc3339() -> Option<String> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

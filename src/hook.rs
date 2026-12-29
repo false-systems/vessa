@@ -373,7 +373,374 @@ pub fn post_commit() -> Result<i32> {
             );
         }
     }
+    // CL-02-V V-4 (vessa#88), stage A shadow: under the default-off gate
+    // (X-2), each valid trailer's pointer envelope is emitted beside the
+    // occurrence — resolved to its session-fact head, or said unresolved
+    // with its structured gap, never guessed. Without the gate nothing here
+    // runs and the hook's artifacts are byte-identical (V-8). The emission
+    // reads apart under the same budget, so a slow store is left behind
+    // rather than holding up a commit that has already happened, and any
+    // failure is said on stderr, never a non-zero exit (V-9).
+    if crate::envelope::shadow_gate() {
+        emit_pointers(&common, head, &values, deadline);
+    }
     Ok(0)
+}
+
+/// One message from the emission worker to the hook, sent as it happens so
+/// a timeout can say exactly what was answered (review round 1, vessa#88:
+/// a single end-of-run message let a timeout falsely report that no
+/// pointers were written and discard earlier diagnostics).
+#[derive(Debug, PartialEq)]
+enum PointerProgress {
+    /// How many valid trailers the worker will answer.
+    Started(usize),
+    /// One trailer's failure, said as it happens.
+    Note(String),
+    /// One trailer answered: written, or already recorded.
+    Answered,
+    /// Every trailer was answered.
+    Done,
+}
+
+/// The gated pointer emission of `post-commit` (V-4, vessa#88): one pointer
+/// envelope per valid trailer, read apart under the hook's remaining budget
+/// so a slow store is left behind rather than holding up a commit that has
+/// already happened — exactly as `prepare-commit-msg` reads apart. Every
+/// failure is said on stderr as it happens; the hook exits 0 on every path
+/// (V-9).
+fn emit_pointers(common: &Path, head: &str, values: &[(String, bool)], deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        // Nothing was attempted yet, so this is true.
+        eprintln!("vessa: post-commit timed out; no pointers written");
+        return;
+    }
+    let (sent, received) = std::sync::mpsc::channel();
+    let common = common.to_path_buf();
+    let head = head.to_owned();
+    let values = values.to_vec();
+    std::thread::spawn(move || {
+        pointer_run(&common, &head, &values, &sent);
+    });
+    collect_pointer_progress(&received, deadline, &mut |message| {
+        eprintln!("vessa: {}", shown(message));
+    });
+}
+
+/// The production worker entry: Started first, before any slow read, so a
+/// timeout always knows how many trailers there are (review round 2,
+/// vessa#88); then the worker's own reads — the commit's time
+/// (`observed_at`, never the hook's clock) and the recording clock, a
+/// failure of either failing every trailer, each said — then the
+/// per-trailer loop.
+fn pointer_run(
+    common: &Path,
+    head: &str,
+    values: &[(String, bool)],
+    sent: &std::sync::mpsc::Sender<PointerProgress>,
+) {
+    let _ = sent.send(PointerProgress::Started(count_valid_trailers(values)));
+    let observed_at = match commit_time(common, head) {
+        Ok(at) => at,
+        Err(why) => {
+            note_all(
+                values,
+                sent,
+                &format!("the commit's time cannot be read: {why}"),
+            );
+            let _ = sent.send(PointerProgress::Done);
+            return;
+        }
+    };
+    let Some(recorded_at) = crate::envelope::now_rfc3339() else {
+        note_all(values, sent, "the clock is unavailable");
+        let _ = sent.send(PointerProgress::Done);
+        return;
+    };
+    pointer_worker_body(common, head, values, &observed_at, &recorded_at, sent);
+}
+
+/// How many of the trailers are valid identities the worker will answer.
+fn count_valid_trailers(values: &[(String, bool)]) -> usize {
+    values
+        .iter()
+        .filter(|(value, whole)| *whole && session_of(value).is_some())
+        .count()
+}
+
+/// Fan one batch failure out to every valid trailer, so each is said.
+fn note_all(values: &[(String, bool)], sent: &std::sync::mpsc::Sender<PointerProgress>, why: &str) {
+    for_each_valid_trailer(values, |_, agent, session_id| {
+        let _ = sent.send(PointerProgress::Note(format!(
+            "no pointer written for {agent} {session_id}: {why}"
+        )));
+    });
+}
+
+/// The per-trailer loop: one Answered or Note per valid trailer, then Done.
+fn pointer_worker_body(
+    common: &Path,
+    head: &str,
+    values: &[(String, bool)],
+    observed_at: &str,
+    recorded_at: &str,
+    sent: &std::sync::mpsc::Sender<PointerProgress>,
+) {
+    for_each_valid_trailer(values, |value, agent, session_id| {
+        match emit_pointer(
+            common,
+            head,
+            value,
+            agent,
+            session_id,
+            observed_at,
+            recorded_at,
+        ) {
+            Ok(()) => {
+                let _ = sent.send(PointerProgress::Answered);
+            }
+            // The error is the whole note: each failure words its own
+            // honesty (review round 3, vessa#88 — an index failure must not
+            // read as "no pointer written" over a pointer that was written).
+            Err(note) => {
+                let _ = sent.send(PointerProgress::Note(note));
+            }
+        }
+    });
+    let _ = sent.send(PointerProgress::Done);
+}
+
+/// Each valid trailer with its parsed identity: a multi-line value is never
+/// an identity, and an invalid one was already said by the occurrence pass,
+/// so neither is re-said here.
+fn for_each_valid_trailer(values: &[(String, bool)], mut f: impl FnMut(&str, &str, &str)) {
+    for (value, whole) in values {
+        if !whole {
+            continue;
+        }
+        let Some((agent, session_id)) = session_of(value) else {
+            continue;
+        };
+        f(value, &agent, &session_id);
+    }
+}
+
+/// The hook's side of the emission: say each note as it arrives, and on a
+/// timeout or a dead worker say exactly how many trailers answered — never
+/// a false claim over pointers already written, never discarded
+/// diagnostics. Everything already queued is consumed before the clock is
+/// judged (review round 2, vessa#88: a deadline check that returns first
+/// discards queued diagnostics and undercounts answered trailers).
+fn collect_pointer_progress(
+    received: &std::sync::mpsc::Receiver<PointerProgress>,
+    deadline: Instant,
+    say: &mut dyn FnMut(&str),
+) {
+    fn rest(answered: usize, total: usize) -> &'static str {
+        if answered < total {
+            ", the rest not answered"
+        } else {
+            ""
+        }
+    }
+    struct Tally {
+        total: usize,
+        answered: usize,
+        started: bool,
+    }
+    impl Tally {
+        /// Account one message; false when Done arrived.
+        fn account(&mut self, message: PointerProgress, say: &mut dyn FnMut(&str)) -> bool {
+            match message {
+                PointerProgress::Started(n) => {
+                    self.total = n;
+                    self.started = true;
+                }
+                PointerProgress::Note(note) => {
+                    self.answered += 1;
+                    say(&note);
+                }
+                PointerProgress::Answered => self.answered += 1,
+                PointerProgress::Done => return false,
+            }
+            true
+        }
+        fn timeout(&self) -> String {
+            if !self.started {
+                // No Started yet: a zero of zero would mislead (review
+                // round 3, vessa#88).
+                return "post-commit timed out before the worker started; no trailer was answered"
+                    .to_owned();
+            }
+            format!(
+                "post-commit timed out; {} of {} trailers answered{}",
+                self.answered,
+                self.total,
+                rest(self.answered, self.total)
+            )
+        }
+        fn disconnected(&self) -> String {
+            if !self.started {
+                return "vessa failed while reading before the worker started; no trailer was answered"
+                    .to_owned();
+            }
+            format!(
+                "{} of {} trailers answered before vessa failed while reading{}",
+                self.answered,
+                self.total,
+                rest(self.answered, self.total)
+            )
+        }
+    }
+    let mut tally = Tally {
+        total: 0,
+        answered: 0,
+        started: false,
+    };
+    loop {
+        // Consume everything already queued before judging the clock.
+        loop {
+            match received.try_recv() {
+                Ok(message) => {
+                    if !tally.account(message, say) {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    say(&tally.disconnected());
+                    return;
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            say(&tally.timeout());
+            return;
+        }
+        match received.recv_timeout(remaining) {
+            Ok(message) => {
+                if !tally.account(message, say) {
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // One last drain: a message may have arrived as the wait ended.
+                while let Ok(message) = received.try_recv() {
+                    if !tally.account(message, say) {
+                        return;
+                    }
+                }
+                say(&tally.timeout());
+                return;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // Drain whatever was queued before the worker died.
+                while let Ok(message) = received.try_recv() {
+                    if !tally.account(message, say) {
+                        return;
+                    }
+                }
+                say(&tally.disconnected());
+                return;
+            }
+        }
+    }
+}
+
+/// The commit's own committer time as RFC 3339 UTC: when the commit and its
+/// trailers came to exist. One bounded git call in the clone's common folder.
+fn commit_time(common: &Path, head: &str) -> Result<String, String> {
+    let said = crate::facts::git_common(
+        common,
+        &["show", "-s", "--format=%ct", "--end-of-options", head],
+        None,
+    )?;
+    let seconds: i64 = said
+        .parse()
+        .map_err(|_| format!("git gave {said:?} for a commit time"))?;
+    let at = chrono::DateTime::from_timestamp(seconds, 0)
+        .ok_or_else(|| "a commit time out of range".to_owned())?;
+    Ok(at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// One trailer's pointer: resolved to its session-fact head, written
+/// content-addressed at the ratified path and indexed under its
+/// single-segment ref (V-3/V-4).
+/// One trailer's pointer: resolved to its session-fact head, written
+/// content-addressed at the ratified path and indexed under its
+/// single-segment ref (V-3/V-4). The error is the whole note said for the
+/// trailer, worded to what actually happened: failures before the write say
+/// no pointer was written; an index failure says the pointer is written but
+/// unindexed (review round 3, vessa#88).
+fn emit_pointer(
+    common: &Path,
+    head: &str,
+    value: &str,
+    agent: &str,
+    session_id: &str,
+    observed_at: &str,
+    recorded_at: &str,
+) -> Result<(), String> {
+    let no_pointer = |why: String| format!("no pointer written for {agent} {session_id}: {why}");
+    let prepared = (|| -> Result<Option<(String, Vec<u8>)>, String> {
+        let trailer_sha256 = crate::envelope::content_digest(value.as_bytes());
+        // The resolution is explicit (V-4): the head fact through the
+        // session's index ref. A lookup failure is an error, never absence
+        // — no `unresolved` pointer is minted from a store that could not
+        // be read.
+        let head_fact = crate::facts::read_head_fact(common, agent, session_id)?;
+        let (resolution, fact_id, gaps) = match head_fact {
+            Some((id, _)) => (crate::pointer::Resolution::Resolved, Some(id), Vec::new()),
+            None => {
+                let gap = crate::envelope::Gap::new(
+                    crate::envelope::gap_code::UNRESOLVED_POINTER,
+                    "commit",
+                    Some(head),
+                )
+                .ok_or_else(|| "the unresolved_pointer gap refuses the commit id".to_owned())?;
+                (crate::pointer::Resolution::Unresolved, None, vec![gap])
+            }
+        };
+        let input = crate::pointer::PointerInput {
+            commit: head,
+            trailer_sha256: &trailer_sha256,
+            fact_id: fact_id.as_deref(),
+            agent,
+            session_id,
+            resolution,
+            gaps,
+            observed_at,
+            recorded_at,
+        };
+        let (pointer, bytes) = crate::pointer::pointer_envelope(&input)?;
+        let id = pointer["id"]
+            .as_str()
+            .ok_or_else(|| "the pointer carries no id".to_owned())?
+            .to_owned();
+        // An unchanged pointer keeps its head's id: recorded_at is adapter
+        // metadata, set aside by same_pointer (ARC-003), as same_fact sets
+        // it aside for facts.
+        if let Some((_, head_value)) =
+            crate::pointer::read_head_pointer(common, head, agent, session_id)?
+        {
+            if crate::pointer::same_pointer(&head_value, &pointer) {
+                return Ok(None);
+            }
+        }
+        crate::pointer::write_pointer(common, &id, &bytes)?;
+        Ok(Some((id, bytes)))
+    })();
+    let Some((_, bytes)) = prepared.map_err(no_pointer)? else {
+        return Ok(());
+    };
+    crate::pointer::index_pointer(common, head, agent, session_id, &bytes).map_err(|why| {
+        format!(
+            "the pointer for {agent} {session_id} is written but its index ref could not be updated: {why}"
+        )
+    })?;
+    Ok(())
 }
 
 /// `file` holds `text` in place of what it held, or, should anything fail,
@@ -1397,5 +1764,606 @@ mod tests {
                 "{message:?}"
             );
         }
+    }
+
+    // ---- the gated pointer emission (CL-02-V V-4, vessa#88) ----------------
+
+    const HEAD: &str = "cafe02da4b1e55d35c574205c3d4f6a7b8c9d0e1";
+
+    fn temp_repo(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-hook-pointer-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git init: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        root
+    }
+
+    /// A session fact for `session`, written and indexed as a gated collect
+    /// writes it (V-3), so a trailer naming the session resolves to it.
+    fn write_fact_for(common: &Path, session: &str) -> String {
+        let input = crate::facts::FactInput {
+            agent: "claude",
+            session_id: session,
+            source_sha256:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            first_at: Some("2026-12-28T09:00:00Z"),
+            last_at: Some("2026-12-28T12:00:00Z"),
+            placement_class: crate::facts::PlacementClass::Folder,
+            repo_sha256: "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+            gaps: Vec::new(),
+            previous: Vec::new(),
+            observed_at: "2026-12-28T12:00:00Z",
+            recorded_at: "2026-12-28T12:00:01Z",
+        };
+        let (value, bytes) = crate::facts::fact_envelope(&input).unwrap();
+        let id = value["id"].as_str().unwrap().to_owned();
+        crate::facts::write_fact(common, &id, &bytes).unwrap();
+        crate::facts::index_fact(common, "claude", session, &bytes).unwrap();
+        id
+    }
+
+    fn count_pointer_files(common: &Path) -> usize {
+        let store = common.join("vessa/pointers");
+        let mut count = 0;
+        for aa in std::fs::read_dir(&store).unwrap() {
+            for file in std::fs::read_dir(aa.unwrap().path()).unwrap() {
+                let _ = file.unwrap();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn emission_resolves_each_trailer_to_its_head_fact_or_says_unresolved() {
+        let root = temp_repo("resolve");
+        let common = root.join(".git");
+        let fact_id = write_fact_for(&common, "s-1");
+        // The trailers as post-commit reads them: one naming a session with
+        // a head fact, one naming a session with none, one malformed (already
+        // said by the occurrence pass, not re-said here).
+        let values = vec![
+            (
+                "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            (
+                "claude s-2 (2 messages, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            ("claude".to_owned(), true),
+        ];
+        let notes = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        // The resolved pointer is exactly the envelope the builder pins.
+        let trailer = "claude s-1 (1 message, 2026-12-28 12:00 UTC)";
+        let (expected, _) = crate::pointer::pointer_envelope(&crate::pointer::PointerInput {
+            commit: HEAD,
+            trailer_sha256: &crate::envelope::content_digest(trailer.as_bytes()),
+            fact_id: Some(&fact_id),
+            agent: "claude",
+            session_id: "s-1",
+            resolution: crate::pointer::Resolution::Resolved,
+            gaps: Vec::new(),
+            observed_at: "2026-12-28T12:00:00Z",
+            recorded_at: "2026-12-28T12:00:01Z",
+        })
+        .unwrap();
+        let expected_id = expected["id"].as_str().unwrap().to_owned();
+        let (found_id, found) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_id, expected_id);
+        assert_eq!(found, expected);
+        assert_eq!(
+            crate::pointer::read_resolution(&found).unwrap(),
+            crate::pointer::Resolution::Resolved
+        );
+        assert_eq!(
+            found["payload"]["fact_id"],
+            serde_json::Value::String(fact_id)
+        );
+        assert_eq!(
+            found["coverage"]["state"],
+            serde_json::Value::String("complete".to_owned())
+        );
+        // The stored bytes sit at the ratified path and verify.
+        assert_eq!(
+            crate::pointer::read_pointer(&common, &expected_id).unwrap(),
+            expected
+        );
+        // The unresolved pointer: said with its gap, never a guess.
+        let (_, found) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::pointer::read_resolution(&found).unwrap(),
+            crate::pointer::Resolution::Unresolved
+        );
+        assert!(found["payload"].get("fact_id").is_none());
+        assert_eq!(
+            found["coverage"]["state"],
+            serde_json::Value::String("partial".to_owned())
+        );
+        assert_eq!(
+            found["coverage"]["gaps"][0]["code"],
+            serde_json::Value::String("unresolved_pointer".to_owned())
+        );
+        assert_eq!(
+            found["coverage"]["gaps"][0]["scope"],
+            serde_json::Value::String("commit".to_owned())
+        );
+        assert_eq!(
+            found["subject"]["id"],
+            serde_json::Value::String(HEAD.to_owned())
+        );
+        // The malformed trailer produced no pointer: exactly two files.
+        assert_eq!(count_pointer_files(&common), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_failed_resolution_lookup_is_said_not_guessed() {
+        // The facts store cannot be read (no repository here): a lookup
+        // failure is not absence, so no `unresolved` pointer is minted from
+        // it — the failure is said, and nothing is written (V-9, X-5).
+        let root = std::env::temp_dir().join(format!(
+            "vessa-hook-pointer-{}-{}-nolook",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let notes = pointer_notes(
+            &root,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("s-1"), "{notes:?}");
+        assert!(
+            !root.join("vessa").exists(),
+            "no pointer is written from a failed lookup"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unchanged_pointer_keeps_its_heads_id_on_reemission() {
+        let root = temp_repo("dedup");
+        let common = root.join(".git");
+        write_fact_for(&common, "s-1");
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let first = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert!(first.is_empty(), "{first:?}");
+        let (id_first, _) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        // A later recording of the same observation keeps the id: recorded_at
+        // is adapter metadata, set aside by same_pointer (ARC-003).
+        let second = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T13:00:01Z",
+        );
+        assert!(second.is_empty(), "{second:?}");
+        let (id_second, _) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            id_first, id_second,
+            "an unchanged pointer keeps its head's id, whatever the clock"
+        );
+        assert_eq!(count_pointer_files(&common), 1, "nothing new was minted");
+        // A changed trailer is a new pointer; the index ref moves and the old
+        // file stays (immutable history, ARC-004).
+        let changed = vec![(
+            "claude s-1 (2 messages, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let third = pointer_notes(
+            &common,
+            HEAD,
+            &changed,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T14:00:01Z",
+        );
+        assert!(third.is_empty(), "{third:?}");
+        let (id_third, _) = crate::pointer::read_head_pointer(&common, HEAD, "claude", "s-1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(id_first, id_third);
+        assert_eq!(count_pointer_files(&common), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_broken_pointer_store_is_said_and_never_fatal() {
+        // V-9 mutation at the unit seam: the store cannot be created (a file
+        // blocks <git-common>/vessa), so every emission fails — each failure
+        // is said in the notes, never raised, never a panic.
+        let root = temp_repo("broken");
+        let common = root.join(".git");
+        std::fs::write(common.join("vessa"), "blocker").unwrap();
+        let values = vec![
+            (
+                "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            (
+                "claude s-2 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+        ];
+        let notes = pointer_notes(
+            &common,
+            HEAD,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        assert_eq!(notes.len(), 2, "each failure is said: {notes:?}");
+        assert!(
+            notes.iter().all(|note| note.contains("no pointer written")),
+            "{notes:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The test seam over the per-trailer loop: run it on a channel with
+    /// pinned timestamps and collect the notes, as the hook's main thread
+    /// would say them.
+    fn pointer_notes(
+        common: &Path,
+        head: &str,
+        values: &[(String, bool)],
+        observed_at: &str,
+        recorded_at: &str,
+    ) -> Vec<String> {
+        let (sent, received) = std::sync::mpsc::channel();
+        pointer_worker_body(common, head, values, observed_at, recorded_at, &sent);
+        drop(sent);
+        received
+            .iter()
+            .filter_map(|message| match message {
+                PointerProgress::Note(note) => Some(note),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Review round 1 (vessa#88), blocking: the worker reports each
+    /// trailer's outcome as it happens — Started, one message per valid
+    /// trailer, then Done — so a timeout can say what was answered. Drives
+    /// the production entry (pointer_run), so the production ordering is
+    /// what this pins (review round 3, look).
+    #[test]
+    fn the_worker_reports_each_trailers_outcome_as_it_happens() {
+        let (root, head) = temp_repo_with_commit("progress");
+        let common = root.join(".git");
+        write_fact_for(&common, "s-1");
+        let values = vec![
+            (
+                "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            (
+                "claude s-2 (2 messages, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            ("claude".to_owned(), true),
+        ];
+        let (sent, received) = std::sync::mpsc::channel();
+        pointer_run(&common, &head, &values, &sent);
+        drop(sent);
+        let messages: Vec<PointerProgress> = received.iter().collect();
+        // The malformed trailer is not counted; both valid ones answered
+        // (s-1 resolved, s-2 written unresolved), then Done.
+        assert_eq!(
+            messages,
+            vec![
+                PointerProgress::Started(2),
+                PointerProgress::Answered,
+                PointerProgress::Answered,
+                PointerProgress::Done,
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_worker_says_each_failure_as_it_happens() {
+        let (root, head) = temp_repo_with_commit("progress-broken");
+        let common = root.join(".git");
+        std::fs::write(common.join("vessa"), "blocker").unwrap();
+        let values = vec![
+            (
+                "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+            (
+                "claude s-2 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+                true,
+            ),
+        ];
+        let (sent, received) = std::sync::mpsc::channel();
+        pointer_run(&common, &head, &values, &sent);
+        drop(sent);
+        let messages: Vec<PointerProgress> = received.iter().collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(messages[0], PointerProgress::Started(2));
+        assert!(
+            matches!(&messages[1], PointerProgress::Note(note) if note.contains("no pointer written for claude s-1"))
+        );
+        assert!(
+            matches!(&messages[2], PointerProgress::Note(note) if note.contains("no pointer written for claude s-2"))
+        );
+        assert_eq!(messages[3], PointerProgress::Done);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Review round 1 (vessa#88), blocking: a timeout must not claim no
+    /// pointers were written when earlier trailers already answered, and
+    /// must not discard their diagnostics — the notes are said as they
+    /// arrive, and the timeout says the count.
+    #[test]
+    fn a_timeout_says_what_was_answered_and_keeps_the_earlier_diagnostics() {
+        let (sent, received) = std::sync::mpsc::channel();
+        sent.send(PointerProgress::Started(3)).unwrap();
+        sent.send(PointerProgress::Answered).unwrap();
+        sent.send(PointerProgress::Note(
+            "no pointer written for claude s-2: why".to_owned(),
+        ))
+        .unwrap();
+        // The worker stalls here: no Done, the sender kept alive.
+        let mut said: Vec<String> = Vec::new();
+        collect_pointer_progress(
+            &received,
+            Instant::now() + Duration::from_millis(50),
+            &mut |message| said.push(message.to_owned()),
+        );
+        assert_eq!(
+            said,
+            vec![
+                "no pointer written for claude s-2: why".to_owned(),
+                "post-commit timed out; 2 of 3 trailers answered, the rest not answered".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worker_that_dies_mid_stream_is_said_with_the_count() {
+        let (sent, received) = std::sync::mpsc::channel();
+        sent.send(PointerProgress::Started(2)).unwrap();
+        sent.send(PointerProgress::Answered).unwrap();
+        drop(sent);
+        // The worker died without Done.
+        let mut said: Vec<String> = Vec::new();
+        collect_pointer_progress(
+            &received,
+            Instant::now() + Duration::from_secs(5),
+            &mut |message| said.push(message.to_owned()),
+        );
+        assert_eq!(
+            said,
+            vec![
+                "1 of 2 trailers answered before vessa failed while reading, the rest not answered"
+                    .to_owned()
+            ]
+        );
+    }
+
+    /// Review round 2 (vessa#88), blocking: the deadline check must not
+    /// return before consuming already queued outcomes — a queued note is a
+    /// diagnostic that must be said, and a queued answer must be counted.
+    /// Review round 2 (vessa#88), blocking: the deadline check must not
+    /// return before consuming already queued outcomes — a queued note is a
+    /// diagnostic that must be said, and a queued answer must be counted.
+    #[test]
+    fn a_timeout_drains_queued_outcomes_before_saying() {
+        let (sent, received) = std::sync::mpsc::channel();
+        sent.send(PointerProgress::Started(2)).unwrap();
+        sent.send(PointerProgress::Note(
+            "no pointer written for claude s-1: why".to_owned(),
+        ))
+        .unwrap();
+        sent.send(PointerProgress::Answered).unwrap();
+        // The deadline has already passed, with outcomes still queued.
+        let mut said: Vec<String> = Vec::new();
+        collect_pointer_progress(&received, Instant::now(), &mut |message| {
+            said.push(message.to_owned())
+        });
+        assert_eq!(
+            said,
+            vec![
+                "no pointer written for claude s-1: why".to_owned(),
+                "post-commit timed out; 2 of 2 trailers answered".to_owned(),
+            ]
+        );
+    }
+
+    /// Review round 3 (vessa#88), look: a timeout before the worker's first
+    /// message must not report a misleading zero of zero.
+    #[test]
+    fn a_timeout_before_the_worker_started_says_so() {
+        let (sent, received) = std::sync::mpsc::channel();
+        // Nothing sent; the sender kept alive; the deadline passes.
+        let mut said: Vec<String> = Vec::new();
+        collect_pointer_progress(
+            &received,
+            Instant::now() + Duration::from_millis(50),
+            &mut |message| said.push(message.to_owned()),
+        );
+        assert_eq!(
+            said,
+            vec![
+                "post-commit timed out before the worker started; no trailer was answered"
+                    .to_owned()
+            ]
+        );
+        drop(sent);
+    }
+
+    /// Review round 3 (vessa#88), look: the sequence tests drive the
+    /// production worker entry (pointer_run), so the production ordering —
+    /// Started before the slow reads — is what they pin.
+    fn git_at(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A repository with one real commit, so the worker's commit-time read
+    /// succeeds; returns the root and the commit's id.
+    fn temp_repo_with_commit(name: &str) -> (PathBuf, String) {
+        let root = temp_repo(name);
+        std::fs::write(root.join("f"), "x").unwrap();
+        git_at(&root, &["add", "f"]);
+        git_at(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let head = git_at(&root, &["rev-parse", "HEAD"]);
+        (root, head)
+    }
+
+    /// Review round 4 (vessa#88), look: with a head git cannot read, the
+    /// commit-time read fails — Started must still come first, before the
+    /// failure notes, so a timeout always knows the trailer count.
+    #[test]
+    fn started_precedes_the_slow_reads() {
+        let (root, _head) = temp_repo_with_commit("started-first");
+        let common = root.join(".git");
+        // HEAD names no object in this repository, so the commit-time read
+        // fails.
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let (sent, received) = std::sync::mpsc::channel();
+        pointer_run(&common, HEAD, &values, &sent);
+        drop(sent);
+        let messages: Vec<PointerProgress> = received.iter().collect();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[0], PointerProgress::Started(1));
+        assert!(
+            matches!(&messages[1], PointerProgress::Note(note) if note.contains("the commit's time cannot be read")),
+            "{messages:?}"
+        );
+        assert_eq!(messages[2], PointerProgress::Done);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Review round 4 (vessa#88), look: an index failure after a successful
+    /// publication says the pointer is written but unindexed — and the file
+    /// really is at its content-addressed path. The refs tree is made
+    /// read-only, so `update-ref` cannot lock the ref while the store stays
+    /// writable.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_failure_says_the_pointer_is_written_but_unindexed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, head) = temp_repo_with_commit("index-fails");
+        let common = root.join(".git");
+        let refs_vessa = common.join("refs/vessa");
+        std::fs::create_dir_all(&refs_vessa).unwrap();
+        std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // If the platform ignores the permission bits (a privileged
+        // container), the precondition does not hold; say so and skip
+        // (review round 5, vessa#88).
+        if std::fs::write(refs_vessa.join("probe"), b"x").is_ok() {
+            let _ = std::fs::remove_file(refs_vessa.join("probe"));
+            std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("an_index_failure_says_the_pointer_is_written_but_unindexed: skipping — the platform ignores permission bits (privileged user)");
+            std::fs::remove_dir_all(&root).ok();
+            return;
+        }
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let notes = pointer_notes(
+            &common,
+            &head,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("is written but its index ref could not be updated"),
+            "the note acknowledges the written file: {notes:?}"
+        );
+        assert!(
+            !notes[0].contains("no pointer written"),
+            "the note must not contradict the written file: {notes:?}"
+        );
+        assert_eq!(
+            count_pointer_files(&common),
+            1,
+            "the pointer file really is at its content-addressed path"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -48,6 +48,9 @@ impl World {
             "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
             "XDG_DATA_HOME",
+            // The shadow gate is set explicitly by the tests that need it;
+            // every other test pins the default-off path (X-2).
+            "VESSA_ENVELOPES",
         ] {
             command.env_remove(name);
         }
@@ -1042,6 +1045,80 @@ fn post_commit_stops_waiting_for_a_stalled_git() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     assert!(stderr(&out).contains("did not answer"), "{}", stderr(&out));
     assert!(!widget.join(".git/false/occurrences").exists());
+}
+
+/// Review round 5 (vessa#88), look: with the emission's commit-time read
+/// stalled, the timeout must still know the trailer count — Started goes
+/// out before the slow read, not after it. A git stub that sleeps only on
+/// the commit-time call (%ct) isolates that read from the occurrence pass,
+/// which delegates to the real git.
+#[cfg(unix)]
+#[test]
+fn post_commit_timeout_knows_the_trailer_count_while_the_read_stalls() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("pointer-timeout");
+    let widget = world.clone("widget");
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Trace",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let real_git = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("git"))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect("git on PATH");
+    let stub = world.root.join("git");
+    // Single-quoted for the shell, as hook.rs's shell_word quotes a path:
+    // a git installation under a directory with spaces must not break the
+    // stub (review round 6, vessa#88).
+    let quoted = format!("'{}'", text(&real_git).replace('\'', "'\\''"));
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *%ct*) exec /bin/sleep 6 ;;\n  *) exec {quoted} \"$@\" ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        text(&world.root),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let started = std::time::Instant::now();
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("PATH", &path)
+        .env("VESSA_ENVELOPES", "1")
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "V-9: {}", stderr(&out));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "the hook does not wait out the stalled read"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("post-commit timed out; 0 of 1 trailers answered"),
+        "the timeout knows the trailer count — Started preceded the stalled read: {err}"
+    );
+    // The existing artifact is unaffected by the stalled emission.
+    assert!(widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-native-{head}.json"))
+        .is_file());
 }
 
 #[test]
@@ -2413,5 +2490,222 @@ fn a_transcript_controlled_session_id_cannot_forge_occurrences() {
     assert!(
         !names.iter().any(|name| name.contains("forged")),
         "V1: an occurrence names a session the transcript injected: {names:?}"
+    );
+}
+
+// ---- the gated pointer emission (CL-02-V V-4, vessa#88) -------------------
+
+/// The pointer files of a clone's store, as (aa folder, file name) pairs.
+fn pointer_files(widget: &Path) -> Vec<(String, String)> {
+    let store = widget.join(".git/vessa/pointers");
+    let mut files = Vec::new();
+    for aa in std::fs::read_dir(&store).into_iter().flatten().flatten() {
+        for file in std::fs::read_dir(aa.path()).into_iter().flatten().flatten() {
+            files.push((
+                aa.file_name().to_string_lossy().into_owned(),
+                file.file_name().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn post_commit_emits_no_pointer_without_the_gate() {
+    // X-2/V-8, the default-path pin: without VESSA_ENVELOPES=1 the hook's
+    // artifacts are byte-identical — no pointer store is created, nothing
+    // pointer-shaped is said, and the occurrence is exactly as before.
+    let world = World::new("gate-off");
+    let widget = world.clone("widget");
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Trace",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world.vessa(&widget, &["hook", "post-commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        !widget.join(".git/vessa").exists(),
+        "no pointer store without the gate"
+    );
+    assert!(
+        !stderr(&out).contains("pointer"),
+        "nothing pointer-shaped is said: {}",
+        stderr(&out)
+    );
+    let path = widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-native-{head}.json"));
+    let occurrence: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(occurrence["type"], "session.traced");
+    assert_eq!(
+        occurrence["data"],
+        json!({"agent":"claude", "session":"native", "commit":head})
+    );
+}
+
+#[test]
+fn prepare_commit_msg_writes_byte_identical_messages_under_the_gate() {
+    // V-8: the gate changes no trailer byte. The same message and sessions
+    // read with the gate off and on produce the same message file, and the
+    // prepare path creates no pointer store either way.
+    let world = World::new("prepare-gate");
+    let widget = world.clone("widget");
+    let folder = world.sessions(
+        "sessions",
+        &[(
+            "in-repo.jsonl",
+            claude("in-repo", &widget, &[("10:05:00", "Run the checks.")]),
+        )],
+    );
+    let message = "Fix the widget.\n";
+    let (after_off, out_off) = world.prepare(&widget, &folder, message, &["message"]);
+    let (after_on, out_on) = world.prepare_env(
+        &widget,
+        &folder,
+        message,
+        &["message"],
+        &[("VESSA_ENVELOPES", "1")],
+    );
+    assert_eq!(out_off.status.code(), Some(0), "{}", stderr(&out_off));
+    assert_eq!(out_on.status.code(), Some(0), "{}", stderr(&out_on));
+    assert!(
+        trailers(&after_off).len() == 1,
+        "the fixture gains a trailer: {after_off:?}"
+    );
+    assert_eq!(
+        after_off, after_on,
+        "the gate changes no trailer byte (V-8)"
+    );
+    assert!(!widget.join(".git/vessa").exists());
+}
+
+#[test]
+fn post_commit_emits_an_unresolved_pointer_under_the_gate() {
+    // Under VESSA_ENVELOPES=1, a commit whose trailer names a session with
+    // no head fact emits a `vessa-pointer.v1` envelope, content-addressed at
+    // the ratified path and indexed under its single-segment ref; the
+    // resolution is said unresolved with its gap, never guessed.
+    let world = World::new("gate-on");
+    let widget = world.clone("widget");
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Trace",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("VESSA_ENVELOPES", "1")
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("no pointer"),
+        "the emission succeeded silently: {}",
+        stderr(&out)
+    );
+    // The store layout: <git-common>/vessa/pointers/<aa>/<sha256>.json,
+    // where <aa> is the id's first two hex digits.
+    let files = pointer_files(&widget);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let (aa, name) = &files[0];
+    let hex = name.strip_suffix(".json").expect("a .json pointer file");
+    assert_eq!(hex.len(), 64, "the file name is the id's full hex");
+    assert_eq!(aa, &hex[..2], "the folder is the id's first two hex digits");
+    let pointer: Value = serde_json::from_slice(
+        &std::fs::read(widget.join(".git/vessa/pointers").join(aa).join(name)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pointer["schema"], "vessa-pointer.v1");
+    assert_eq!(pointer["id"], format!("sha256:{hex}"));
+    assert_eq!(pointer["subject"]["type"], "commit");
+    assert_eq!(pointer["subject"]["id"], head);
+    assert_eq!(pointer["payload"]["agent"], "claude");
+    assert_eq!(pointer["payload"]["session_id"], "native");
+    assert_eq!(pointer["payload"]["resolution"], "unresolved");
+    assert!(
+        pointer["payload"].get("fact_id").is_none(),
+        "an unresolved pointer names no fact, never a guess"
+    );
+    let trailer_sha = pointer["payload"]["trailer_sha256"].as_str().unwrap();
+    assert!(
+        trailer_sha.starts_with("sha256:") && trailer_sha.len() == 71,
+        "the trailer is referenced by content hash: {trailer_sha:?}"
+    );
+    assert_eq!(pointer["coverage"]["state"], "partial");
+    assert_eq!(pointer["coverage"]["gaps"][0]["code"], "unresolved_pointer");
+    assert_eq!(pointer["coverage"]["gaps"][0]["scope"], "commit");
+    // The single-segment index ref points at the pointer's blob.
+    let reference = format!("refs/vessa/pointers/{head}/claude+native");
+    assert_eq!(world.git(&widget, &["rev-parse", &reference]).len(), 40);
+    // The existing artifact is untouched (V-8): the occurrence is written.
+    assert!(widget
+        .join(".git/false/occurrences")
+        .join(format!("claude-native-{head}.json"))
+        .is_file());
+}
+
+#[test]
+fn post_commit_exits_zero_when_pointer_emission_fails() {
+    // V-9, mutation-tested: the pointer store cannot be created (a file
+    // blocks <git-common>/vessa), so the emission fails — the hook still
+    // exits 0, says so on stderr, and the existing occurrence is written.
+    let world = World::new("gate-broken");
+    let widget = world.clone("widget");
+    world.git(
+        &widget,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Trace",
+            "-m",
+            "Agent-Session: claude native",
+        ],
+    );
+    let head = world.git(&widget, &["rev-parse", "HEAD"]);
+    std::fs::write(widget.join(".git/vessa"), "blocker").unwrap();
+    let out = world
+        .command(env!("CARGO_BIN_EXE_vessa"), &widget)
+        .env("VESSA_ENVELOPES", "1")
+        .args(["hook", "post-commit"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "V-9: the hook exits 0 on every path; {}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("no pointer written"),
+        "the emission failure is said on stderr: {}",
+        stderr(&out)
+    );
+    assert!(
+        widget
+            .join(".git/false/occurrences")
+            .join(format!("claude-native-{head}.json"))
+            .is_file(),
+        "the existing artifact is unaffected by the pointer failure"
     );
 }

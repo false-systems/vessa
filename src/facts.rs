@@ -54,7 +54,8 @@ pub enum PlacementClass {
     Folder,
     /// It recorded none inside, but its structured tool calls named a file
     /// or folder inside one.
-    #[allow(dead_code)] // constructed by the gated collect wiring (X-2)
+    #[allow(dead_code)]
+    // no producer constructs it yet — the gated collect records Folder placements; kept for the files-placed session a later gated wiring records (V-2), pinned by the token tests
     Files,
 }
 
@@ -68,7 +69,7 @@ impl PlacementClass {
     }
 
     /// Read a token back, fail-closed (X-5).
-    #[allow(dead_code)] // consumed by the new readers (cursor v3, collected v5)
+    #[allow(dead_code)] // no binary reader reads placement_class back yet; kept for the cursor-v3/collected-v5 readers, pinned by the token round-trip tests
     pub fn from_token(token: &str) -> Option<Self> {
         match token {
             "folder" => Some(PlacementClass::Folder),
@@ -312,6 +313,7 @@ pub fn write_fact(common: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
 /// content). Any failure is a corrupt fact — quarantined by the reader
 /// with an `unreadable_fact` gap, never silently promoted or dropped
 /// (ARC-009/D-13).
+#[allow(dead_code)] // the store's content-addressed reader: no binary caller yet — the gated wiring resolves through the index ref (read_head_fact); pinned by the unit tests and kept for the coming team/leon readers
 pub fn read_fact(common: &Path, id: &str) -> Result<Value, String> {
     let path = fact_path(common, id).ok_or_else(|| format!("not an envelope id: {id:?}"))?;
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -332,7 +334,11 @@ const GIT_WAITS: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Run one bounded git call in the clone's common folder, answering its
 /// stdout trimmed; a failure is said, never guessed.
-fn git_common(common: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+pub(crate) fn git_common(
+    common: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<String, String> {
     use std::io::Write as _;
     let mut command = std::process::Command::new("git");
     command
@@ -394,7 +400,7 @@ pub fn index_fact(
 
 /// Run one bounded git call in the clone's common folder, answering its
 /// raw stdout bytes; a failure is said, never guessed.
-fn git_common_bytes(common: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git_common_bytes(common: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut command = std::process::Command::new("git");
     command
         .arg(format!("--git-dir={}", common.display()))
@@ -418,6 +424,43 @@ fn git_common_bytes(common: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+/// `git rev-parse --verify --quiet <reference>` in the clone's common
+/// folder: the object id the ref names, `None` when the ref is
+/// authoritatively absent, and an error for any other failure — a timeout,
+/// a corrupt repository, a broken ref — which is never treated as absent:
+/// writing over a head that could not be read would replace it without
+/// linking its history, and a false absence would mint an `unresolved`
+/// pointer (review round 1, vessa#88: a broken loose ref exits 1 with empty
+/// stdout but a warning on stderr, which is not the silence of absence).
+pub(crate) fn rev_parse_quiet(common: &Path, reference: &str) -> Result<Option<String>, String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg(format!("--git-dir={}", common.display()))
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .env("LC_ALL", "C");
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("git cannot run: {error}"))?;
+    let output = crate::digest::wait_bounded(child, "git", GIT_WAITS, 1 << 20)?;
+    match output.status.code() {
+        Some(0) => {
+            let blob = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            Ok((!blob.is_empty()).then_some(blob))
+        }
+        // --verify --quiet exits 1 saying nothing at all when the ref is
+        // absent; a word on stderr means a broken ref, an error.
+        Some(1) if output.stdout.is_empty() && output.stderr.is_empty() => Ok(None),
+        code => Err(format!(
+            "git rev-parse exited {}: {}",
+            code.unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
 /// The current head fact of a session, read through its index ref (V-3):
 /// the ref's blob, verified. `Ok(None)` only when the ref is authoritatively
 /// absent (git says so, exit 1); any other lookup failure — a timeout, a
@@ -432,35 +475,21 @@ pub fn read_head_fact(
 ) -> Result<Option<(String, Value)>, String> {
     let reference = fact_ref(agent, session_id)
         .ok_or_else(|| "the session id is outside the grammar".to_owned())?;
-    let mut command = std::process::Command::new("git");
-    command
-        .arg(format!("--git-dir={}", common.display()))
-        .args(["rev-parse", "--verify", "--quiet", &reference])
-        .env("LC_ALL", "C");
-    let child = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("git cannot run: {error}"))?;
-    let output = crate::digest::wait_bounded(child, "git", GIT_WAITS, 1 << 20)?;
-    let blob = match output.status.code() {
-        Some(0) => String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        // --verify --quiet exits 1, saying nothing, when the ref is absent.
-        Some(1) if output.stdout.is_empty() => return Ok(None),
-        code => {
-            return Err(format!(
-                "git rev-parse exited {}: {}",
-                code.unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
-    };
-    if blob.is_empty() {
+    let Some(blob) = rev_parse_quiet(common, &reference)? else {
         return Ok(None);
-    }
+    };
     let bytes = git_common_bytes(common, &["cat-file", "blob", &blob])?;
     let value = envelope::verify(&bytes, FACT_SCHEMA)?;
+    // The ref is an index, never the record: the fact must name the session
+    // the ref names — a fact indexed under the wrong name is refused, never
+    // accepted as this session's head (review round 1, vessa#88).
+    if value["subject"]["agent"].as_str() != Some(agent)
+        || value["subject"]["id"].as_str() != Some(session_id)
+    {
+        return Err(format!(
+            "the head fact at {reference} names another session, not {agent}/{session_id}"
+        ));
+    }
     let id = value["id"]
         .as_str()
         .ok_or_else(|| "the head fact carries no id".to_owned())?
@@ -847,6 +876,95 @@ mod tests {
         assert!(read_fact(&root, &id).is_err());
         // Another schema fails closed (X-5).
         assert!(envelope::verify(&bytes, "vessa-pointer.v1").is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Review round 1 (vessa#88), look: a broken loose ref makes git exit 1
+    /// with a warning on stderr and empty stdout — not the silence of an
+    /// authoritatively absent ref. Treating it as absence would mint a false
+    /// `unresolved` pointer or write over an unreadable head.
+    #[test]
+    fn a_broken_ref_is_an_error_not_an_absent_ref() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-facts-brokenref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let common = root.join(".git");
+        // An absent ref is authoritatively absent: exit 1, saying nothing.
+        assert!(matches!(read_head_fact(&common, "claude", "s-1"), Ok(None)));
+        // A corrupt loose ref: exit 1, empty stdout, a warning on stderr.
+        let ref_dir = common.join("refs/vessa/facts/claude");
+        std::fs::create_dir_all(&ref_dir).unwrap();
+        std::fs::write(ref_dir.join("s-1"), "garbage-not-hex\n").unwrap();
+        assert!(
+            read_head_fact(&common, "claude", "s-1").is_err(),
+            "a broken ref is an error, never an absent ref"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Review round 1 (vessa#88), look: the ref is an index, never the
+    /// record — a fact indexed under the wrong session's name is refused,
+    /// never accepted as that session's head.
+    #[test]
+    fn a_head_fact_naming_another_session_is_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "vessa-facts-wrongname-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "."])
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let common = root.join(".git");
+        // A fact for s-2, indexed under s-1's ref name.
+        let mut given = input();
+        given.session_id = "s-2";
+        let (value, bytes) = fact_envelope(&given).unwrap();
+        let id = value["id"].as_str().unwrap().to_owned();
+        write_fact(&common, &id, &bytes).unwrap();
+        let blob = git_common(&common, &["hash-object", "-w", "--stdin"], Some(&bytes)).unwrap();
+        git_common(
+            &common,
+            &["update-ref", "refs/vessa/facts/claude/s-1", &blob],
+            None,
+        )
+        .unwrap();
+        assert!(
+            read_head_fact(&common, "claude", "s-1").is_err(),
+            "a fact naming another session is refused, never accepted"
+        );
+        // Under its own name it reads.
+        git_common(
+            &common,
+            &["update-ref", "refs/vessa/facts/claude/s-2", &blob],
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_head_fact(&common, "claude", "s-2"),
+            Ok(Some(_))
+        ));
         std::fs::remove_dir_all(&root).ok();
     }
 }
