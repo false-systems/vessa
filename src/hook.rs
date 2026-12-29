@@ -2286,4 +2286,74 @@ mod tests {
         let head = git_at(&root, &["rev-parse", "HEAD"]);
         (root, head)
     }
+
+    /// Review round 4 (vessa#88), look: with a head git cannot read, the
+    /// commit-time read fails — Started must still come first, before the
+    /// failure notes, so a timeout always knows the trailer count.
+    #[test]
+    fn started_precedes_the_slow_reads() {
+        let (root, _head) = temp_repo_with_commit("started-first");
+        let common = root.join(".git");
+        // HEAD names no object in this repository, so the commit-time read
+        // fails.
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let (sent, received) = std::sync::mpsc::channel();
+        pointer_run(&common, HEAD, &values, &sent);
+        drop(sent);
+        let messages: Vec<PointerProgress> = received.iter().collect();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(messages[0], PointerProgress::Started(1));
+        assert!(
+            matches!(&messages[1], PointerProgress::Note(note) if note.contains("the commit's time cannot be read")),
+            "{messages:?}"
+        );
+        assert_eq!(messages[2], PointerProgress::Done);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Review round 4 (vessa#88), look: an index failure after a successful
+    /// publication says the pointer is written but unindexed — and the file
+    /// really is at its content-addressed path. The refs tree is made
+    /// read-only, so `update-ref` cannot lock the ref while the store stays
+    /// writable.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_failure_says_the_pointer_is_written_but_unindexed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, head) = temp_repo_with_commit("index-fails");
+        let common = root.join(".git");
+        let refs_vessa = common.join("refs/vessa");
+        std::fs::create_dir_all(&refs_vessa).unwrap();
+        std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let values = vec![(
+            "claude s-1 (1 message, 2026-12-28 12:00 UTC)".to_owned(),
+            true,
+        )];
+        let notes = pointer_notes(
+            &common,
+            &head,
+            &values,
+            "2026-12-28T12:00:00Z",
+            "2026-12-28T12:00:01Z",
+        );
+        std::fs::set_permissions(&refs_vessa, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("is written but its index ref could not be updated"),
+            "the note acknowledges the written file: {notes:?}"
+        );
+        assert!(
+            !notes[0].contains("no pointer written"),
+            "the note must not contradict the written file: {notes:?}"
+        );
+        assert_eq!(
+            count_pointer_files(&common),
+            1,
+            "the pointer file really is at its content-addressed path"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
