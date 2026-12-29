@@ -15,6 +15,8 @@ mod line;
 mod model;
 mod occurrence;
 mod opencode;
+#[allow(dead_code)]
+mod pointer;
 mod render;
 mod scrub;
 mod session_id;
