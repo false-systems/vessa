@@ -290,7 +290,13 @@ fn vibe(id: &str, cwd: &Path, time: &str, words: &str) -> Vec<(String, String)> 
         "record_sha256": "abc",
         "recovery_journal_record_version": 1,
     });
+    let current = json!({
+        "session_id": id,
+        "snapshot_sequence": 1,
+        "store_format": "mistral.vibe.unified-session-store/v1",
+    });
     vec![
+        (format!("{id}/CURRENT"), current.to_string()),
         (format!("{id}/meta.json"), meta.to_string()),
         (format!("{id}/listing-summary.json"), listing.to_string()),
         (format!("{id}/chunks/aaaa.json"), json!([user]).to_string()),

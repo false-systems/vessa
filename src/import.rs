@@ -1980,7 +1980,7 @@ fn turns(path: &Path, s: &Session, scrub: bool) -> Result<Turns> {
         ));
     }
     if s.agent == "vibe" {
-        return vibe_turns(path, scrub);
+        return vibe_turns(path, s, scrub);
     }
     let file = BufReader::new(std::fs::File::open(path)?);
     let mut read = Turns::default();
@@ -2305,9 +2305,12 @@ fn opencode_turns(records: Vec<(usize, Value)>, scrub: bool, subagent: bool) -> 
 /// `source` is `turn_steer`, typed while the agent worked and handed to it
 /// mid-turn, is a `queued` message, as Claude Code's queued commands are;
 /// role `assistant` is an agent turn. Reasoning and tool effects are not
-/// prose, as with the other agents.
-fn vibe_turns(dir: &Path, scrub: bool) -> Result<Turns> {
-    let mut limitations = Vec::new();
+/// prose, as with the other agents. The header read's own limitations (an
+/// unreadable meta.json, say) stay with the session's turns, as an opencode
+/// store's notes do, so `messages` never reports complete coverage of a
+/// session whose identity or placement evidence is missing.
+fn vibe_turns(dir: &Path, s: &Session, scrub: bool) -> Result<Turns> {
+    let mut limitations = s.limitations.clone();
     let entries = crate::vibe::entries(dir, &mut limitations)?;
     let mut read = Turns {
         limitations,

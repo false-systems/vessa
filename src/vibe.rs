@@ -32,10 +32,15 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// The store format every session directory's `CURRENT` file declares.
+const STORE_FORMAT: &str = "mistral.vibe.unified-session-store/";
+
 /// Whether `path` is a Vibe session directory: a directory whose `journal/`
-/// holds at least one `.jsonl` record file. Every session of the unified
-/// store has one; a folder that has none is not a session and is searched
-/// through, as any other directory is.
+/// holds at least one `.jsonl` record file and whose `CURRENT` file declares
+/// the unified store's format. Both are checked without following symbolic
+/// links, as every reader here refuses them: a directory that merely has a
+/// `journal/` folder is not claimed, and stays searchable for the
+/// transcripts it may really hold.
 pub fn is_session_dir(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -43,11 +48,36 @@ pub fn is_session_dir(path: &Path) -> bool {
     if !meta.is_dir() {
         return false;
     }
+    // The format marker: CURRENT declares the store format. A symlinked
+    // CURRENT is not followed.
+    let current = path.join("CURRENT");
+    let Ok(meta) = std::fs::symlink_metadata(&current) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let declared = std::fs::read_to_string(&current)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value["store_format"].as_str().map(str::to_owned))
+        .is_some_and(|format| format.starts_with(STORE_FORMAT));
+    if !declared {
+        return false;
+    }
     let journal = path.join("journal");
+    let Ok(meta) = std::fs::symlink_metadata(&journal) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(&journal) else {
         return false;
     };
     entries.filter_map(|entry| entry.ok()).any(|entry| {
+        // file_type does not follow symbolic links: a symlinked record file
+        // is not a record file here.
         entry.file_type().is_ok_and(|kind| kind.is_file())
             && entry.path().extension().is_some_and(|ext| ext == "jsonl")
     })
@@ -55,9 +85,15 @@ pub fn is_session_dir(path: &Path) -> bool {
 
 /// When the session directory was last written: the newest of its metadata
 /// files, its journal record files, and its `chunks/` folder (a sealed chunk
-/// added there is a write). Only metadata is read.
+/// added there is a write). Only metadata is read, and symbolic links are
+/// not followed, as everywhere here.
 pub fn last_written(dir: &Path) -> Option<std::time::SystemTime> {
-    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let modified = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| !meta.file_type().is_symlink())
+            .and_then(|meta| meta.modified().ok())
+    };
     let mut newest = modified(&dir.join("meta.json"))
         .into_iter()
         .chain(modified(&dir.join("listing-summary.json")))
@@ -65,7 +101,10 @@ pub fn last_written(dir: &Path) -> Option<std::time::SystemTime> {
         .max();
     if let Ok(entries) = std::fs::read_dir(dir.join("journal")) {
         for entry in entries.filter_map(|entry| entry.ok()) {
-            if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+            // file_type does not follow symbolic links.
+            if entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.path().extension().is_some_and(|ext| ext == "jsonl")
+            {
                 newest = newest.max(modified(&entry.path()));
             }
         }
@@ -231,19 +270,31 @@ impl Identity {
 }
 
 /// A JSON file read, or none when it is absent; one that is present but
-/// unreadable or not JSON is said in `limitations`.
+/// unreadable or not JSON is said in `limitations`. A symbolic link is not
+/// followed: it is said, as the directory search says one.
 fn read_json(path: &Path, limitations: &mut Vec<String>) -> Option<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(value) => Some(value),
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            limitations.push(format!("{}: symlink not followed", path.display()));
+            None
+        }
+        Ok(meta) if !meta.is_file() => None,
+        Ok(_) => match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    limitations.push(format!("{}: not JSON: {error}", path.display()));
+                    None
+                }
+            },
             Err(error) => {
-                limitations.push(format!("{}: not JSON: {error}", path.display()));
+                limitations.push(format!("{}: cannot be read: {error}", path.display()));
                 None
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            limitations.push(format!("{}: cannot be read: {error}", path.display()));
+            limitations.push(format!("{}: cannot be looked at: {error}", path.display()));
             None
         }
     }
@@ -264,47 +315,66 @@ pub fn header(dir: &Path) -> Result<Session> {
 /// their zero-padded sequence names sort as the records were written — each
 /// record's `projection_delta` deltas in order. An entry carried twice (a
 /// sealed copy and a live one, or a `replace_entry`) keeps its first
-/// position and its last value. The result is sorted by creation time, then
-/// id, so the order is total and deterministic; an entry with no time sorts
-/// last. Only `projection_delta` records are read for entries: a request
-/// record (`command_reserved`, `core_input`) carries the same turn the
-/// projection carries, and the projection is the history.
+/// position and its last value. The result is sorted by creation time — a
+/// stable sort, so entries sharing a millisecond keep their read order,
+/// which within the journal is the records' own sequence; an entry with no
+/// time sorts last. Only `projection_delta` records are read for entries: a
+/// request record (`command_reserved`, `core_input`) carries the same turn
+/// the projection carries, and the projection is the history. Symbolic links
+/// are not followed anywhere, as everywhere here; a symlinked file is said
+/// and skipped.
 pub fn entries(dir: &Path, limitations: &mut Vec<String>) -> Result<Vec<Entry>> {
     let mut collected: Vec<Entry> = Vec::new();
     // Sealed history.
     let mut chunks: Vec<(String, Vec<Value>)> = Vec::new();
     let chunks_dir = dir.join("chunks");
-    match std::fs::read_dir(&chunks_dir) {
-        Ok(entries) => {
-            for entry in entries.filter_map(|entry| entry.ok()) {
-                let path = entry.path();
-                if !path.extension().is_some_and(|ext| ext == "json") {
-                    continue;
-                }
-                let name = path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => match serde_json::from_str::<Value>(&text) {
-                        Ok(Value::Array(items)) => chunks.push((name, items)),
-                        Ok(_) => {
-                            limitations.push(format!("{}: not an array of entries", path.display()))
+    match std::fs::symlink_metadata(&chunks_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            limitations.push(format!("{}: symlink not followed", chunks_dir.display()))
+        }
+        Ok(meta) if meta.is_dir() => match std::fs::read_dir(&chunks_dir) {
+            Ok(entries) => {
+                for entry in entries.filter_map(|entry| entry.ok()) {
+                    let path = entry.path();
+                    // file_type does not follow symbolic links.
+                    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                            limitations.push(format!("{}: symlink not followed", path.display()));
                         }
+                        continue;
+                    }
+                    if !path.extension().is_some_and(|ext| ext == "json") {
+                        continue;
+                    }
+                    let name = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => match serde_json::from_str::<Value>(&text) {
+                            Ok(Value::Array(items)) => chunks.push((name, items)),
+                            Ok(_) => limitations
+                                .push(format!("{}: not an array of entries", path.display())),
+                            Err(error) => {
+                                limitations.push(format!("{}: not JSON: {error}", path.display()))
+                            }
+                        },
                         Err(error) => {
-                            limitations.push(format!("{}: not JSON: {error}", path.display()))
+                            limitations.push(format!("{}: cannot be read: {error}", path.display()))
                         }
-                    },
-                    Err(error) => {
-                        limitations.push(format!("{}: cannot be read: {error}", path.display()))
                     }
                 }
             }
-        }
+            Err(error) => limitations.push(format!(
+                "{}: cannot be listed: {error}",
+                chunks_dir.display()
+            )),
+        },
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => limitations.push(format!(
-            "{}: cannot be listed: {error}",
+            "{}: cannot be looked at: {error}",
             chunks_dir.display()
         )),
     }
@@ -322,14 +392,33 @@ pub fn entries(dir: &Path, limitations: &mut Vec<String>) -> Result<Vec<Entry>> 
     }
     // The live journal.
     let journal = dir.join("journal");
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(&journal) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-            .collect(),
+    let mut files: Vec<PathBuf> = match std::fs::symlink_metadata(&journal) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("{}: symlink not followed", journal.display())
+        }
+        Ok(meta) if meta.is_dir() => match std::fs::read_dir(&journal) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    // file_type does not follow symbolic links; a symlinked
+                    // record file is said and skipped.
+                    if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                        limitations
+                            .push(format!("{}: symlink not followed", entry.path().display()));
+                        return false;
+                    }
+                    entry.file_type().is_ok_and(|kind| kind.is_file())
+                        && entry.path().extension().is_some_and(|ext| ext == "jsonl")
+                })
+                .map(|entry| entry.path())
+                .collect(),
+            Err(error) => {
+                anyhow::bail!("{}: cannot be listed: {error}", journal.display())
+            }
+        },
+        Ok(_) => Vec::new(),
         Err(error) => {
-            anyhow::bail!("{}: cannot be listed: {error}", journal.display())
+            anyhow::bail!("{}: cannot be looked at: {error}", journal.display())
         }
     };
     files.sort();
@@ -386,12 +475,10 @@ pub fn entries(dir: &Path, limitations: &mut Vec<String>) -> Result<Vec<Entry>> 
             None => ordered.push(entry),
         }
     }
-    ordered.sort_by_key(|entry| {
-        (
-            entry.at.map(|at| at.timestamp_millis()).unwrap_or(i64::MAX),
-            entry.value["id"].as_str().unwrap_or_default().to_owned(),
-        )
-    });
+    // A stable sort by creation time alone: entries sharing a millisecond
+    // keep their read order, so a reply never sorts before the message that
+    // prompted it.
+    ordered.sort_by_key(|entry| entry.at.map(|at| at.timestamp_millis()).unwrap_or(i64::MAX));
     for (index, entry) in ordered.iter_mut().enumerate() {
         entry.line = index + 1;
     }
@@ -490,6 +577,13 @@ mod tests {
             std::fs::create_dir_all(dir.join("journal")).unwrap();
             std::fs::create_dir_all(dir.join("chunks")).unwrap();
             std::fs::write(
+                dir.join("CURRENT"),
+                json!({"session_id": id, "snapshot_sequence": 1,
+                    "store_format": "mistral.vibe.unified-session-store/v1"})
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
                 dir.join("meta.json"),
                 json!({
                     "session_id": id,
@@ -557,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_directory_is_known_by_its_journal() {
+    fn a_session_directory_is_known_by_its_journal_and_format_marker() {
         let fixture = Fixture::new("is-session");
         let dir = fixture.session("abc-123", "/work");
         assert!(is_session_dir(&dir));
@@ -566,6 +660,25 @@ mod tests {
         let plain = fixture.root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert!(!is_session_dir(&plain));
+        // A directory with a journal but no store format marker is not
+        // claimed: it stays searchable for the transcripts it may hold.
+        let unrelated = fixture.root.join("unrelated");
+        std::fs::create_dir_all(unrelated.join("journal")).unwrap();
+        std::fs::write(unrelated.join("journal/0000000000000001.jsonl"), "{}\n").unwrap();
+        assert!(!is_session_dir(&unrelated));
+        // A symlinked journal is not followed.
+        #[cfg(unix)]
+        {
+            let linked = fixture.root.join("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::fs::write(
+                linked.join("CURRENT"),
+                json!({"store_format": "mistral.vibe.unified-session-store/v1"}).to_string(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(dir.join("journal"), linked.join("journal")).unwrap();
+            assert!(!is_session_dir(&linked));
+        }
     }
 
     #[test]
@@ -596,6 +709,13 @@ mod tests {
         let fixture = Fixture::new("subagent");
         let dir = fixture.root.join("child-0123456789abcdef");
         std::fs::create_dir_all(dir.join("journal")).unwrap();
+        std::fs::write(
+            dir.join("CURRENT"),
+            json!({"session_id": "child-0123456789abcdef", "snapshot_sequence": 1,
+                "store_format": "mistral.vibe.unified-session-store/v1"})
+            .to_string(),
+        )
+        .unwrap();
         std::fs::write(
             dir.join("journal/0000000000000001.jsonl"),
             "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[]}}\n",
@@ -701,5 +821,86 @@ mod tests {
         let written = last_written(&dir).expect("a session was written");
         assert!(written <= std::time::SystemTime::now());
         assert!(last_written(&fixture.root.join("absent")).is_none());
+    }
+
+    #[test]
+    fn entries_sharing_a_millisecond_keep_their_read_order() {
+        let fixture = Fixture::new("same-ms");
+        let dir = fixture.session("abc-123", "/work");
+        // A user message and its reply created in the same millisecond, the
+        // reply appended after: the stable sort keeps the journal's order,
+        // so the reply follows the message that prompted it.
+        let same_ms = 1790849100000i64;
+        let user = json!({"type": "message", "id": "rs-zzz", "role": "user",
+            "source": "turn_start", "content": [{"type": "text", "text": "Later."}],
+            "createdAt": same_ms, "sessionId": "abc-123"});
+        let reply = json!({"type": "message", "id": "as-aaa", "role": "assistant",
+            "content": [{"type": "text", "text": "Done."}],
+            "createdAt": same_ms, "sessionId": "abc-123"});
+        let record = |sequence: i64, entry: Value| {
+            json!({
+                "type": "projection_delta",
+                "sequence": sequence,
+                "payload": {"delta": [{"op": "append_entry", "entry": entry}]},
+            })
+            .to_string()
+        };
+        std::fs::write(
+            dir.join("journal/0000000000000002.jsonl"),
+            format!("{}\n{}\n", record(2, user), record(3, reply)),
+        )
+        .unwrap();
+        let mut limitations = Vec::new();
+        let entries = entries(&dir, &mut limitations).unwrap();
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.value["id"].as_str().unwrap())
+            .collect();
+        let user_at = ids.iter().position(|id| *id == "rs-zzz").unwrap();
+        let reply_at = ids.iter().position(|id| *id == "as-aaa").unwrap();
+        assert!(user_at < reply_at, "{ids:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_files_are_said_and_not_followed() {
+        let fixture = Fixture::new("symlinks");
+        let dir = fixture.session("abc-123", "/work");
+        // A symlinked meta.json is not read; the limitation says so.
+        let outside = fixture.root.join("outside.json");
+        std::fs::write(&outside, json!({"session_id": "hostile"}).to_string()).unwrap();
+        std::fs::remove_file(dir.join("meta.json")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("meta.json")).unwrap();
+        let session = header(&dir).unwrap();
+        assert_ne!(session.id, "hostile", "a symlinked meta.json was followed");
+        assert!(
+            session
+                .limitations
+                .iter()
+                .any(|limitation| limitation.contains("symlink not followed")),
+            "{:?}",
+            session.limitations
+        );
+        // A symlinked journal record file is said and skipped.
+        let outside_journal = fixture.root.join("outside.jsonl");
+        std::fs::write(
+            &outside_journal,
+            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"append_entry\",\"entry\":{\"type\":\"message\",\"id\":\"rs-evil\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"evil\"}],\"createdAt\":1790849100000}}]}}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_journal, dir.join("journal/0000000000000009.jsonl"))
+            .unwrap();
+        let mut limitations = Vec::new();
+        let entries = entries(&dir, &mut limitations).unwrap();
+        assert!(
+            entries.iter().all(|entry| entry.value["id"] != "rs-evil"),
+            "a symlinked journal file was followed"
+        );
+        assert!(
+            limitations
+                .iter()
+                .any(|limitation| limitation.contains("symlink not followed")),
+            "{limitations:?}"
+        );
     }
 }

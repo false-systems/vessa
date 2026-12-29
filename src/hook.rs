@@ -1172,10 +1172,12 @@ fn pointers(file: &Path, paths: &[PathBuf]) -> Result<Found> {
                 import::widen(&mut span, last);
             }
             messages += typed.map_or(0, |t| t.0);
-            // A Codex subagent's turns are its parent's prompts, never read
-            // for messages; any other transcript not read leaves its count
-            // unknown.
-            let unread = !(s.agent == "codex" && s.subagent);
+            // A subagent whose turns `messages` never reads for messages —
+            // a Codex subagent's, a Vibe child session's: they are its
+            // parent agent's prompts — is not left unknown by that; any
+            // other transcript not read leaves its count unknown. The rule
+            // mirrors `messages`' own skip.
+            let unread = !(s.subagent && !matches!(s.agent.as_str(), "claude" | "opencode"));
             partial |= read
                 .get(&(s.agent.as_str(), s.id.as_str()))
                 .map_or(unread, |limited| *limited);
