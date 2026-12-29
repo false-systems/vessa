@@ -1079,11 +1079,14 @@ fn post_commit_timeout_knows_the_trailer_count_while_the_read_stalls() {
         })
         .expect("git on PATH");
     let stub = world.root.join("git");
+    // Single-quoted for the shell, as hook.rs's shell_word quotes a path:
+    // a git installation under a directory with spaces must not break the
+    // stub (review round 6, vessa#88).
+    let quoted = format!("'{}'", text(&real_git).replace('\'', "'\\''"));
     std::fs::write(
         &stub,
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n  *%ct*) exec /bin/sleep 6 ;;\n  *) exec {} \"$@\" ;;\nesac\n",
-            text(&real_git)
+            "#!/bin/sh\ncase \"$*\" in\n  *%ct*) exec /bin/sleep 6 ;;\n  *) exec {quoted} \"$@\" ;;\nesac\n"
         ),
     )
     .unwrap();
