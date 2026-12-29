@@ -30,7 +30,7 @@ hash.
 | `producer` | `{domain: "false-systems/vessa", instance: "vessa/<version>"}` |
 | `subject` | `{type: "session", agent, id, grammar: "vessa-session-id.v1"}` — the structured, grammar-versioned identity; the legitimate compound Claude `<session>/<agentId>` form is carried as written; an identity outside the grammar is refused, never repaired |
 | `observed_at` / `recorded_at` | RFC 3339 UTC, normalized to one spelling per instant (`Z` offset); `recorded_at` is adapter metadata, never an authority or ordering input (ARC-003) |
-| `payload.source_sha256` | `sha256:<hex>` of the source transcript's bytes — the source reference, without its path |
+| `payload.source_sha256` | `sha256:<hex>` of the source transcript's bytes — the source reference, without its path. A session family of one transcript uses that transcript's hash as-is; a family of several hashed transcripts (a session with subagents) uses the `sha256:<hex>` of the members' hashes concatenated in sorted order, so the hash substantiates all the activity the fact records; members read without a hash (a shared store) contribute nothing |
 | `payload.first_at` / `payload.last_at` | activity ordering, RFC 3339; **absent when no record places the session in time** — the unknown is preserved, never zeroed, and coverage carries `unplaced_session` |
 | `payload.placement_class` | `folder` (the session recorded inside a worktree of the clone) or `files` (its structured tool calls named a file inside one) — mirrors `team::Placed` |
 | `payload.repo_sha256` | `sha256:<hex>` of the repository identity string: the clone's origin URL when git reads one (the identity two clones of one repository share), else the common folder's path; only the hash ever leaves the machine |

@@ -5402,6 +5402,15 @@ mod cl02v_tests {
             sessions[0].coverage.as_ref().unwrap()["state"],
             serde_json::Value::String("complete".to_owned())
         );
+        // CL-02-V review round 3, blocking: the fact's source_sha256 is the
+        // digest of the original transcript bytes — a single transcript's
+        // hash used as-is, never re-hashed as text.
+        let expected_source = crate::envelope::content_digest(&std::fs::read(&source).unwrap());
+        assert_eq!(
+            fact["payload"]["source_sha256"],
+            serde_json::Value::String(expected_source),
+            "source_sha256 is the transcript bytes' own digest"
+        );
         // The index ref points at the fact's blob.
         let reference = crate::facts::fact_ref("claude", "s-1").unwrap();
         let out = std::process::Command::new("git")
