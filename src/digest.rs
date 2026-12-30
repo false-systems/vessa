@@ -5297,6 +5297,7 @@ mod cl02v_tests {
             read_with_gate(&dir, true),
             SnapshotState::Unreadable(_)
         ));
+        std::fs::remove_dir_all(&dir).ok();
         let dir = temp("v5-bad-coverage");
         let mut v5 = v4_snapshot();
         v5["schema"] = serde_json::Value::String(COLLECTED_V5_SCHEMA.to_owned());
@@ -5552,6 +5553,7 @@ mod cl02v_tests {
             read_cursor_with_gate(&dir, true),
             CursorState::Unreadable(_)
         ));
+        std::fs::remove_dir_all(&dir).ok();
         let dir = temp("v3-bad-store");
         let mut bad = v3_cursor(&[]);
         bad["store"] = serde_json::Value::String("elsewhere".to_owned());

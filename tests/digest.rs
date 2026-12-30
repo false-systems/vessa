@@ -754,6 +754,7 @@ fn the_digest_names_the_work_and_what_waits() {
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
     std::fs::remove_dir_all(repo).unwrap();
+    std::fs::remove_dir_all(fake).unwrap();
 }
 
 /// What waits is counted as `ohjaa review --list` lists it: the `.md` files
@@ -1077,6 +1078,7 @@ fn a_missing_sykli_is_said_not_guessed() {
     std::fs::remove_dir_all(state).unwrap();
     std::fs::remove_dir_all(given).unwrap();
     std::fs::remove_dir_all(repo).unwrap();
+    std::fs::remove_dir_all(fake).unwrap();
 }
 
 /// The commit the fake sykli names as origin's default branch: an empty
@@ -3364,7 +3366,16 @@ impl Drop for Collects {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        // The stub of a killed collect is nobody's child here and may write its
+        // last marker while the directory is being removed: try again then.
+        for _ in 0..50 {
+            match std::fs::remove_dir_all(&self.root) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -3853,6 +3864,8 @@ fn a_publication_leftover_is_said_and_left_in_place() {
         serde_json::from_str(&std::fs::read_to_string(vessa_dir.join("collected.json")).unwrap())
             .unwrap();
     assert_eq!(snapshot["schema"], "vessa-collected.v4");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
 }
 
 /// WP-07B, LOCK-004 with D-16: a render that cannot reach its output is
@@ -3922,6 +3935,8 @@ fn a_broken_stdout_is_said_and_never_a_panic() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("cursor did not move"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
 }
 
 /// First independent review, blocking: the publication warning scrubs what
@@ -3955,4 +3970,6 @@ fn a_publication_warning_scrubbs_what_it_reads() {
         !err.contains('\u{1b}'),
         "raw control character reached stderr: {err:?}"
     );
+    std::fs::remove_dir_all(state).unwrap();
+    std::fs::remove_dir_all(given).unwrap();
 }
