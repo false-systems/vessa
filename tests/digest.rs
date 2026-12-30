@@ -3366,7 +3366,16 @@ impl Drop for Collects {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        // The stub of a killed collect is nobody's child here and may write its
+        // last marker while the directory is being removed: try again then.
+        for _ in 0..50 {
+            match std::fs::remove_dir_all(&self.root) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
     }
 }
 
