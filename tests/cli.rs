@@ -171,6 +171,7 @@ fn unknown_pi_versions_are_partial() {
         assert!(report["sessions"][0]["limitations"]
             .to_string()
             .contains("unsupported pi session version"));
+        std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -605,6 +606,8 @@ fn a_session_says_how_it_was_started_and_is_dated_past_untimed_header_records() 
     let v = value(cli(&["sessions", "--json", "--input", "examples/pi.jsonl"]));
     let pi = v["sessions"][0].as_object().unwrap();
     assert!(pi.contains_key("entrypoint") && pi.contains_key("originator"));
+    std::fs::remove_file(claude).unwrap();
+    std::fs::remove_file(codex).unwrap();
 }
 
 /// The record Claude Code writes in the main transcript when it launches a
@@ -669,6 +672,7 @@ fn copied_launch_records_do_not_invent_a_missing_subagent() {
     let out = read();
     assert_eq!(out.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&out.stderr).contains("copy/subagent-demo"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -704,6 +708,7 @@ fn nested_codex_threads_are_selected_with_the_root_but_cannot_replace_it() {
     let out = read();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("only 2 of its subagents"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A session header's fields: `vessa-session-headers.v1` has these and no
